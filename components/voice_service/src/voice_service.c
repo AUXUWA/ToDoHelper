@@ -994,6 +994,8 @@ static esp_err_t voice_service_speak_ex(const char *text, const char *extra_json
     cJSON_AddStringToObject(root, "text", text);
     cJSON_AddNumberToObject(root, "sample_rate", VOICE_SAMPLE_RATE);
     char *json = cJSON_PrintUnformatted(root);
+    SYS_LOGI(TAG, "speak_ex: extra_json=%s body=%s",
+             extra_json ? extra_json : "(null)", json ? json : "?");
     cJSON_Delete(root);
     if (json == NULL) {
         return ESP_ERR_NO_MEM;
@@ -1284,9 +1286,13 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
 
     /* Optional TTS tuning (v2.2.0): tone / text_lang / split_method are passed
      * through verbatim to the endpoint (the gateway maps them to GPT-SoVITS
-     * parameters). Unknown/missing keys are simply absent. */
-    char extra[192] = { 0 };
-    size_t extra_used = 0;
+     * parameters). Unknown/missing keys are simply absent.
+     *
+     * 构造的是**完整 JSON 对象**（含花括号）——v2.2.0 首版是裸片段
+     * （"tone":…,…），speak_ex 里的 sys_json_parse 解析失败，字段全部
+     * 静默丢失（真机取证：extra_used=52 而 body 一个 extra 字段都没有）。 */
+    char extra[194] = "{";
+    size_t extra_used = 1;
     static const char *const extra_keys[] = { "tone", "text_lang", "split_method" };
     for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
         const cJSON *f = cJSON_GetObjectItemCaseSensitive(root, extra_keys[i]);
@@ -1294,17 +1300,24 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
             continue;
         }
         const int n = snprintf(extra + extra_used, sizeof(extra) - extra_used,
-                               "%s\"%s\":\"%s\"", (extra_used ? "," : ""),
+                               "%s\"%s\":\"%s\"", (extra_used > 1 ? "," : ""),
                                extra_keys[i], f->valuestring);
         if (n < 0 || (size_t)n >= sizeof(extra) - extra_used) {
             break;   /* over-long input: keep what fits, drop the rest */
         }
         extra_used += (size_t)n;
     }
+    if (extra_used > 1) {
+        extra[extra_used++] = '}';
+        extra[extra_used] = '\0';
+    }
     cJSON_Delete(root);
 
+    /* 取证日志保留（语音请求频率低）：区分「路由没提取到」和「合成端丢」。 */
+    SYS_LOGI(TAG, "speak req: text='%s' extra='%s'", text_copy, extra);
+
     const esp_err_t err = voice_service_speak_async_ex(text_copy,
-                                                       (extra_used ? extra : NULL));
+                                                       (extra_used > 1 ? extra : NULL));
     if (err != ESP_OK) {
         return http_reply_esp_error(req, err, "start speak");
     }
