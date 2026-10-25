@@ -113,6 +113,7 @@ static int16_t s_play_buf[VOICE_PLAY_CHUNK];
 
 static void ensure_audio(void);
 static void audio_init_task(void *arg);
+static esp_err_t voice_service_speak_ex(const char *text, const char *extra_json);
 
 bool voice_service_microphone_available(void)
 {
@@ -958,6 +959,11 @@ esp_err_t voice_service_transcribe_last(void)
 
 esp_err_t voice_service_speak(const char *text)
 {
+    return voice_service_speak_ex(text, NULL);
+}
+
+static esp_err_t voice_service_speak_ex(const char *text, const char *extra_json)
+{
     if (text == NULL || text[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
@@ -969,6 +975,21 @@ esp_err_t voice_service_speak(const char *text)
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return ESP_ERR_NO_MEM;
+    }
+    /* Extra fields first (tone / text_lang / split_method ...), then text and
+     * sample_rate last so they cannot be overridden by a hostile extra. */
+    if (extra_json != NULL && extra_json[0] != '\0') {
+        cJSON *extra_root = sys_json_parse(extra_json, 8);
+        if (cJSON_IsObject(extra_root)) {
+            cJSON *field = extra_root->child;
+            while (field != NULL) {
+                cJSON *next = field->next;
+                cJSON_DetachItemViaPointer(extra_root, field);
+                cJSON_AddItemToObject(root, field->string, field);
+                field = next;
+            }
+        }
+        cJSON_Delete(extra_root);
     }
     cJSON_AddStringToObject(root, "text", text);
     cJSON_AddNumberToObject(root, "sample_rate", VOICE_SAMPLE_RATE);
@@ -1039,6 +1060,12 @@ esp_err_t voice_service_start_transcribe(void)
     return ESP_OK;
 }
 
+/** Speak job: the text plus optional extra TTS fields, both heap-owned. */
+typedef struct {
+    char *text;
+    char *extra;   /* JSON object string with tone/lang/split fields, may be NULL */
+} speak_job_t;
+
 /**
  * The TTS request in this component's own task.
  *
@@ -1047,14 +1074,30 @@ esp_err_t voice_service_start_transcribe(void)
  */
 static void tts_task(void *arg)
 {
-    char *text = (char *)arg;
-    (void)voice_service_speak(text);
-    /* The text was copied for us by voice_service_speak_async(). */
-    free(text);
+    speak_job_t *job = (speak_job_t *)arg;
+    (void)voice_service_speak_ex(job->text, job->extra);
+    /* Both strings were copied for us by voice_service_speak_async_ex(). */
+    free(job->text);
+    free(job->extra);
+    free(job);
     vTaskDelete(NULL);
 }
 
 esp_err_t voice_service_speak_async(const char *text)
+{
+    return voice_service_speak_async_ex(text, NULL);
+}
+
+/**
+ * speak_async with extra fields for the TTS endpoint (v2.2.0).
+ *
+ * @p extra_json is a full JSON **object** string (e.g.
+ * `{"tone":"angry","text_lang":"zh","split_method":"cut3"}`); its fields are
+ * merged into the request body next to "text". NULL means no extras. Both
+ * strings are copied onto the heap: the caller's buffers may be gone by the
+ * time the task runs.
+ */
+esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json)
 {
     if (text == NULL || text[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
@@ -1063,19 +1106,40 @@ esp_err_t voice_service_speak_async(const char *text)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* The text has to outlive this call, so it gets its own copy. */
-    const size_t len = strlen(text) + 1;
-    char *copy = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-    if (copy == NULL) {
-        copy = malloc(len);
+    speak_job_t *job = heap_caps_malloc(sizeof(speak_job_t), MALLOC_CAP_SPIRAM);
+    if (job == NULL) {
+        job = malloc(sizeof(speak_job_t));
     }
-    if (copy == NULL) {
+    if (job == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    memcpy(copy, text, len);
+    job->text = NULL;
+    job->extra = NULL;
 
-    if (xTaskCreate(tts_task, "th_tts", VOICE_HTTP_TASK_STACK, copy, 4, NULL) != pdPASS) {
-        free(copy);
+    const size_t len = strlen(text) + 1;
+    job->text = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+    if (job->text == NULL) {
+        job->text = malloc(len);
+    }
+    if (job->text == NULL) {
+        free(job);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(job->text, text, len);
+
+    if (extra_json != NULL && extra_json[0] != '\0') {
+        job->extra = strdup(extra_json);
+        if (job->extra == NULL) {
+            free(job->text);
+            free(job);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    if (xTaskCreate(tts_task, "th_tts", VOICE_HTTP_TASK_STACK, job, 4, NULL) != pdPASS) {
+        free(job->text);
+        free(job->extra);
+        free(job);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -1217,9 +1281,30 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
     }
     char text_copy[VOICE_TEXT_MAX];
     strlcpy(text_copy, text->valuestring, sizeof(text_copy));
+
+    /* Optional TTS tuning (v2.2.0): tone / text_lang / split_method are passed
+     * through verbatim to the endpoint (the gateway maps them to GPT-SoVITS
+     * parameters). Unknown/missing keys are simply absent. */
+    char extra[192] = { 0 };
+    size_t extra_used = 0;
+    static const char *const extra_keys[] = { "tone", "text_lang", "split_method" };
+    for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
+        const cJSON *f = cJSON_GetObjectItemCaseSensitive(root, extra_keys[i]);
+        if (!cJSON_IsString(f) || f->valuestring[0] == '\0') {
+            continue;
+        }
+        const int n = snprintf(extra + extra_used, sizeof(extra) - extra_used,
+                               "%s\"%s\":\"%s\"", (extra_used ? "," : ""),
+                               extra_keys[i], f->valuestring);
+        if (n < 0 || (size_t)n >= sizeof(extra) - extra_used) {
+            break;   /* over-long input: keep what fits, drop the rest */
+        }
+        extra_used += (size_t)n;
+    }
     cJSON_Delete(root);
 
-    const esp_err_t err = voice_service_speak_async(text_copy);
+    const esp_err_t err = voice_service_speak_async_ex(text_copy,
+                                                       (extra_used ? extra : NULL));
     if (err != ESP_OK) {
         return http_reply_esp_error(req, err, "start speak");
     }

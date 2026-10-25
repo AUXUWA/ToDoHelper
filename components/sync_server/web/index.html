@@ -81,7 +81,7 @@
   }
 
   /* ---------- 顶栏 ---------- */
-  .topbar{position:sticky;top:0;z-index:6;background:rgba(22,28,36,.97);border-bottom:1px solid var(--line)}
+  .topbar{position:sticky;top:0;z-index:6;background:#161c24;border-bottom:1px solid var(--line)}
   .topbar .wrap{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:10px;padding-bottom:10px}
   .brand{display:flex;align-items:center;gap:10px;min-width:0}
   .mark{width:34px;height:34px;flex:0 0 auto;border-radius:10px;background:var(--primary);color:var(--on-primary);
@@ -290,6 +290,17 @@
 .ai-out{margin:8px 0 0;padding:10px 12px;background:var(--surface);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;font-size:13px}
   #maimemo>summary::marker{content:""}
   .mm-sub{font-size:13px;margin:12px 0 6px;color:var(--muted)}
+  /* 卡片内子分区（v2.2.0 重构）：可点击的分组标题，点开才是那一组的控件 ——
+     面板里不再整屏平铺说明文字，先看到分组、再看到控件。 */
+  .sub{border:1px solid var(--line);border-radius:var(--radius);margin-top:10px;background:var(--bg)}
+  .sub>summary{list-style:none;cursor:pointer;padding:9px 12px;font-weight:600;font-size:14px;
+               display:flex;align-items:center;gap:8px}
+  .sub>summary::-webkit-details-marker{display:none}
+  .sub>summary::after{content:"▸";margin-left:auto;color:var(--muted);transition:transform .15s}
+  .sub[open]>summary::after{transform:rotate(90deg)}
+  .sub>summary .stamp{margin-left:auto}
+  .sub>.fields{padding:2px 12px 12px;border-top:1px solid var(--line)}
+  .sub>.fields>.mm-sub:first-child{margin-top:8px}
   /* 今日词表：设备最多返回 64 条，这里再截断到 50 行并说明省略了多少。 */
   .mm-list{list-style:none;margin:0;padding:0;max-height:280px;overflow:auto}
   .mm-word{display:flex;align-items:center;gap:8px;padding:7px 10px;margin-bottom:5px;
@@ -490,14 +501,16 @@
         <span class="stamp" id="auth-state">鉴权状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <p class="small muted">
-          设备开启鉴权后，所有请求（包括读取列表这类 GET）都要带请求头 <code>X-Auth-Token</code>；
+        <details class="more"><summary>设备开启鉴权后，这里怎么工作？</summary>
+          <p class="small muted" style="padding-top:6px">
+          所有请求（包括读取列表这类 GET）都要带请求头 <code>X-Auth-Token</code>；
           实时推送那条长连接也会带上同一个令牌。令牌只保存在本机浏览器的 localStorage 里，
           不会发往设备以外的任何地方。<br>
           下面两个按钮会<strong>改设备上的鉴权状态</strong>：「让设备用这个令牌」把填好的令牌写进设备
           （写完起，设备上<strong>包括读取在内</strong>的每个请求都要带它）；「关闭设备鉴权」把设备恢复成
           不校验。改了之后本页会自动用新的令牌重连。设备自己的「设置」页也能生成/关闭令牌，两边等效。
-        </p>
+          </p>
+        </details>
         <label class="field"><span>访问令牌（X-Auth-Token）</span>
           <input type="password" id="token-input" autocomplete="new-password" placeholder="留空 = 设备未开启鉴权"></label>
         <div class="row-actions">
@@ -517,10 +530,10 @@
         <span class="stamp" id="mm-state">状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <p class="small muted" id="mm-help">
-          令牌是<strong>只写</strong>的 —— 填进来之后设备只会回一个打码的提示（如 <code>g_zV****</code>），
-          本页永远不会把完整令牌显示出来，也不写进 localStorage。
-        </p>
+        <details class="more"><summary>令牌是「只写」的，怎么理解？</summary>
+          <p class="small muted" style="padding-top:6px">填进来之后设备只会回一个打码的提示（如 <code>g_zV****</code>），
+          本页永远不会把完整令牌显示出来，也不写进 localStorage。</p>
+        </details>
 
         <!-- 获取令牌向导（v1.15.0；v1.16.0 加一键浏览器流程） -->
         <details class="more" id="mm-token-guide">
@@ -608,14 +621,15 @@
           <button class="btn primary" type="button" id="mm-save">保存并校验</button>
           <button class="btn danger" type="button" id="mm-clear">清除令牌</button>
         </div>
-        <p class="small muted">
+        <details class="more"><summary>「保存并校验」与「回传学习情况」说明</summary>
+          <p class="small muted" style="padding-top:6px">
           「保存并校验」会带着令牌当场访问一次墨墨接口，正常需要 5–15 秒，请耐心等按钮恢复。
           校验失败不一定代表令牌无效 —— 只有学习权限的令牌读不到助记 / 例句，属于正常现象，
-          用上面的<strong>「探测令牌能力」</strong>可以看到逐条结果。<br>
+          用<strong>「探测令牌能力」</strong>可以看到逐条结果。<br>
           <strong>关于「回传学习情况」</strong>：墨墨开放 API <strong>没有</strong>提交复习评分的接口，
           所以设备上背完的词<strong>不会</strong>让墨墨 App 的「今日 N/M」增加。开启上面的开关后，
-          设备会把学过的词用 <code>advance_study</code> 排回复习计划，让云端继续安排它们。
-        </p>
+          设备会把学过的词用 <code>advance_study</code> 排回复习计划，让云端继续安排它们。</p>
+        </details>
 
         <div id="mm-today-box" hidden>
           <h3 class="mm-sub" id="mm-today-head">今日词表</h3>
@@ -701,91 +715,133 @@
         <span class="stamp" id="ai-state">状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <p class="small muted" id="ai-help">
-          设备本身没有键盘（中文用软键盘打不了几个字），所以 <strong>DeepSeek 的 API Key
-          只能在这里填</strong>。Key 是<strong>只写</strong>的：填进去之后设备只回一个
-          「已配置 / 未配置」，本页永远不会把完整 Key 显示出来，也不写进 localStorage。
-        </p>
 
-        <label class="field"><span>DeepSeek API Key（只写，保存后不再回显）</span>
-          <input type="password" id="ai-key" autocomplete="new-password" placeholder="sk-..."></label>
+        <!-- 子块 1：AI 对话设置（配一次就不动，默认收起） -->
+        <details class="sub">
+          <summary>AI 对话设置（DeepSeek）<span class="stamp" id="ai-sub-stamp">—</span></summary>
+          <div class="fields">
+            <label class="field"><span>DeepSeek API Key（只写，保存后不再回显）</span>
+              <input type="password" id="ai-key" autocomplete="new-password" placeholder="sk-..."></label>
+            <label class="field"><span>模型</span>
+              <select id="ai-model">
+                <option value="deepseek-chat">deepseek-chat（日常对话，快）</option>
+                <option value="deepseek-reasoner">deepseek-reasoner（会推理，慢一些）</option>
+              </select></label>
+            <label class="field"><span>系统提示词（留空 = 不改；<strong>改了会清空设备上的对话历史</strong>）</span>
+              <input type="text" id="ai-prompt" placeholder="例如：你是一个记单词的助手，回答简短一些"></label>
+            <label class="field"><span>保留对话轮数</span>
+              <input type="number" id="ai-rounds" min="1" max="12" step="1" placeholder="10"></label>
+            <label class="inline-check"><input type="checkbox" id="ai-save-hist">
+              <span>把对话历史存到 SD 卡（换设备或清历史后还能接着聊）</span></label>
+            <div class="row-actions">
+              <button class="btn primary" type="button" id="ai-save">保存设置</button>
+              <button class="btn danger" type="button" id="ai-clear">清除 Key</button>
+              <button class="btn" type="button" id="ai-test">试一下</button>
+            </div>
+            <div id="ai-test-box" hidden>
+              <h3 class="mm-sub">试问结果</h3>
+              <pre id="ai-test-out" class="ai-out">（还没有试问）</pre>
+            </div>
+            <details class="more"><summary>为什么 Key 只能在这里填？</summary>
+              <p class="small muted">设备本身没有键盘（中文用软键盘打不了几个字），所以 DeepSeek 的
+              API Key 只能在本页填。Key 是<strong>只写</strong>的：填进去之后设备只回一个
+              「已配置 / 未配置」，本页永远不会把完整 Key 显示出来，也不写进 localStorage。</p>
+            </details>
+          </div>
+        </details>
 
-        <label class="field"><span>模型</span>
-          <select id="ai-model">
-            <option value="deepseek-chat">deepseek-chat（日常对话，快）</option>
-            <option value="deepseek-reasoner">deepseek-reasoner（会推理，慢一些）</option>
-          </select></label>
+        <!-- 子块 2：语音端点（收起；协议说明再收一层） -->
+        <details class="sub">
+          <summary>语音端点（ASR / TTS / 唤醒）</summary>
+          <div class="fields">
+            <label class="field"><span>语音识别端点（ASR）</span>
+              <input type="url" id="ai-asr" placeholder="https://…"></label>
+            <label class="field"><span>语音合成端点（TTS）</span>
+              <input type="url" id="ai-tts" placeholder="https://…"></label>
+            <label class="field"><span>唤醒方式</span>
+              <select id="ai-wake">
+                <option value="button">按屏幕上的麦克风按钮</option>
+                <option value="none">关闭语音输入</option>
+                <option value="keyword">关键词唤醒（你好小智，本地 esp-sr）</option>
+              </select></label>
+            <div class="row-actions">
+              <button class="btn" type="button" id="ai-voice-save">保存语音配置</button>
+              <button class="btn danger" type="button" id="ai-voice-clear">清除两个端点</button>
+              <button class="btn" type="button" id="ai-voice-refresh">刷新语音状态</button>
+            </div>
+            <p class="small muted" id="ai-voice-state">语音状态未知</p>
+            <details class="more"><summary>协议说明（想自建/换服务商时看）</summary>
+              <p class="small muted">设备不做离线识别（唤醒词除外），识别与合成都走<strong>你指定的
+              端点</strong>：<br>· ASR：<code>POST</code> 原始 PCM（16 kHz / 16 bit / 单声道），
+              返回 <code>{"text":"…"}</code>；<br>· TTS：<code>POST {"text":"…"}</code>，
+              返回裸 PCM（16 kHz / 16 bit / 单声道）。<br>
+              端点没配时设备只走文字：识别提示不可用，合成安静跳过。</p>
+            </details>
+          </div>
+        </details>
 
-        <label class="field"><span>系统提示词（留空 = 不改；<strong>改了会清空设备上的对话历史</strong>）</span>
-          <input type="text" id="ai-prompt" placeholder="例如：你是一个记单词的助手，回答简短一些"></label>
+        <!-- 子块 3：本地语音服务（默认展开 —— 当前主力） -->
+        <details class="sub" open>
+          <summary>本地语音服务（电脑网关）<span class="pill" id="voice-gw-pill" style="cursor:default"><i class="dot"></i><span id="voice-gw-state">未检测</span></span></summary>
+          <div class="fields">
+            <div class="row-actions">
+              <button class="btn small" type="button" id="voice-gw-check">检测</button>
+              <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进语音端点并保存">一键填写并保存</button>
+              <button class="btn small danger" type="button" id="voice-gw-stop" title="让电脑上的 GPT-SoVITS 与网关都退出，并清空设备端点">关闭本地语音服务</button>
+              <button class="btn small" type="button" id="voice-gw-cmd" title="服务没起来时，在电脑上手动启动用的命令">复制启动命令</button>
+            </div>
+            <details class="more"><summary>部署 / 自启 / 关闭说明</summary>
+              <p class="small muted">电脑侧部署与启动见
+              <code>D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\</code>
+              （start_voice.bat）。开机自启是登录文件夹里的快捷方式
+              <code>Startup\ToDoHelperVoice.lnk</code>（删掉它即取消自启）。<br>
+              「检测」走浏览器直连网关，不经过设备 —— 灯亮只代表电脑侧服务在；
+              「一键填写」保存后设备才会真正使用它。「关闭」会让 GPT-SoVITS 与网关
+              一起退出，并清空设备端点；重新启动点「复制启动命令」或重启电脑。</p>
+            </details>
+          </div>
+        </details>
 
-        <label class="field"><span>保留对话轮数</span>
-          <input type="number" id="ai-rounds" min="1" max="12" step="1" placeholder="10"></label>
-
-        <label class="inline-check"><input type="checkbox" id="ai-save-hist">
-          <span>把对话历史存到 SD 卡（换设备或清历史后还能接着聊）</span></label>
-
-        <div class="row-actions">
-          <button class="btn primary" type="button" id="ai-save">保存设置</button>
-          <button class="btn danger" type="button" id="ai-clear">清除 Key</button>
-          <button class="btn" type="button" id="ai-test">试一下</button>
-        </div>
-
-        <div id="ai-test-box" hidden>
-          <h3 class="mm-sub">试问结果</h3>
-          <pre id="ai-test-out" class="ai-out">（还没有试问）</pre>
-        </div>
-
-        <h3 class="mm-sub">语音（云端识别 / 合成）</h3>
-        <p class="small muted">
-          设备本地不做语音识别（没有离线识别模型），识别与合成都走<strong>你自己指定的
-          云端端点</strong>。协议：<br>
-          · 识别（ASR）：<code>POST</code> 端点，body 是原始 PCM（16 kHz / 16 bit / 单声道），
-          期望返回 <code>{"text":"识别结果"}</code>；<br>
-          · 合成（TTS）：<code>POST</code> 端点，body 是 <code>{"text":"要念的内容"}</code>，
-          期望返回 <code>audio/pcm</code>（16 kHz / 16 bit / 单声道）。<br>
-          端点没配的时候，设备就只走文字：识别那半边会提示不可用，合成那半边安静跳过。
-        </p>
-
-        <label class="field"><span>语音识别端点（ASR）</span>
-          <input type="url" id="ai-asr" placeholder="https://…"></label>
-        <label class="field"><span>语音合成端点（TTS）</span>
-          <input type="url" id="ai-tts" placeholder="https://…"></label>
-        <label class="field"><span>唤醒方式</span>
-          <select id="ai-wake">
-            <option value="button">按屏幕上的麦克风按钮</option>
-            <option value="none">关闭语音输入</option>
-            <option value="keyword">关键词唤醒（你好小智，本地 esp-sr）</option>
-          </select></label>
-
-        <div class="row-actions">
-          <button class="btn" type="button" id="ai-voice-save">保存语音配置</button>
-          <button class="btn danger" type="button" id="ai-voice-clear">清除两个端点</button>
-          <button class="btn" type="button" id="ai-voice-refresh">刷新语音状态</button>
-        </div>
-        <p class="small muted" id="ai-voice-state">语音状态未知</p>
-
-        <!-- 本地语音服务（电脑上的 GPT-SoVITS 网关）：状态灯 + 一键接入 -->
-        <h3 class="mm-sub">本地语音服务（电脑网关）</h3>
-        <div class="row-actions">
-          <span class="pill" id="voice-gw-pill" style="cursor:default"><i class="dot"></i><span id="voice-gw-state">未检测</span></span>
-          <button class="btn small" type="button" id="voice-gw-check">检测</button>
-          <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进上面两个端点框并保存">一键填写并保存</button>
-          <button class="btn small" type="button" id="voice-gw-cmd" title="服务没起来时，在电脑上手动启动用的命令">复制启动命令</button>
-        </div>
-        <p class="small muted">
-          电脑侧部署与启动见 <code>D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\</code>
-          （start_voice.bat / 计划任务 ToDoHelperVoice）。检测走浏览器直连网关，
-          不经过设备 —— 灯亮只代表电脑侧服务在；「一键填写」保存后设备才会真正使用它。
-        </p>
-
-        <!-- 文本转语音：把一段话发到设备，用配置的 TTS 端点合成并从喇叭播放 -->
-        <h3 class="mm-sub">文本转语音（设备喇叭播放）</h3>
-        <div class="add-row">
-          <input type="text" id="voice-speak-text" maxlength="511" placeholder="输入一段话，让设备念出来…" aria-label="要朗读的文本">
-          <button class="btn primary" type="button" id="voice-speak-send">播放</button>
-        </div>
-        <p class="small muted" id="voice-speak-state">用上面配置的 TTS 端点合成；结果在语音状态行里反馈。</p>
+        <!-- 子块 4：文本转语音（默认展开 —— 高频操作） -->
+        <details class="sub" open>
+          <summary>文本转语音（设备喇叭播放）</summary>
+          <div class="fields">
+            <div class="grid2">
+              <label class="field"><span>语气（参考音频决定情绪）</span>
+                <select id="voice-tone">
+                  <option value="calm">平稳（默认）</option>
+                  <option value="tsundere">傲娇</option>
+                  <option value="angry">生气</option>
+                  <option value="surprised">惊讶</option>
+                  <option value="proud">得意</option>
+                  <option value="mock">嘲讽</option>
+                  <option value="command">命令</option>
+                  <option value="quip">吐槽</option>
+                </select></label>
+              <label class="field"><span>语言</span>
+                <select id="voice-lang">
+                  <option value="zh">中文</option>
+                  <option value="ja">日文</option>
+                  <option value="en">英文</option>
+                  <option value="auto">自动</option>
+                </select></label>
+            </div>
+            <label class="field"><span>断句模式（长文本怎么切）</span>
+              <select id="voice-split">
+                <option value="cut5">按标点（默认）</option>
+                <option value="cut3">按中文句号</option>
+                <option value="cut4">按英文句号</option>
+                <option value="cut2">每 50 字一切</option>
+                <option value="cut1">凑四句一切</option>
+                <option value="cut0">不切（整段一次合成）</option>
+              </select></label>
+            <div class="add-row">
+              <input type="text" id="voice-speak-text" maxlength="511" placeholder="输入一段话，让设备念出来…" aria-label="要朗读的文本">
+              <button class="btn primary" type="button" id="voice-speak-send">播放</button>
+            </div>
+            <p class="small muted" id="voice-speak-state">语气由参考音频决定（8 种），语言/断句直接透传给 GPT-SoVITS。</p>
+          </div>
+        </details>
       </div>
     </details>
 
@@ -2645,12 +2701,15 @@ function aiForgetKey() {
 
 function aiRender(state) {
   var stamp = $("ai-state");
+  var subStamp = $("ai-sub-stamp");
   if (!state) {
     stamp.textContent = "状态未知";
+    if (subStamp) { subStamp.textContent = "—"; }
     return;
   }
   var hasKey = !!state.has_api_key;
   stamp.textContent = (hasKey ? "Key 已配置" : "未配置 Key") + " · " + (state.model || "?");
+  if (subStamp) { subStamp.textContent = hasKey ? "已配置" : "未配置 Key"; }
   $("ai-model").value = state.model || "deepseek-chat";
   if (state.history_rounds) { $("ai-rounds").value = state.history_rounds; }
   /* The checkbox has to reflect the device's real state, otherwise every
@@ -2824,11 +2883,17 @@ $("voice-speak-send").addEventListener("click", function () {
     input.focus();
     return;
   }
+  var body = {
+    text: text,
+    tone: $("voice-tone").value,
+    text_lang: $("voice-lang").value,
+    split_method: $("voice-split").value
+  };
   $("voice-speak-send").disabled = true;
   $("voice-speak-state").textContent = "正在发到设备合成播放…（TTS 往返需要几秒到十几秒）";
   api("/api/v1/voice/speak", {
     method: "POST",
-    body: JSON.stringify({ text: text }),
+    body: JSON.stringify(body),
     timeoutMs: 15000
   }).then(function () {
     $("voice-speak-state").textContent = "已受理：设备正在合成播放，播完会更新语音状态。";
@@ -2839,6 +2904,35 @@ $("voice-speak-send").addEventListener("click", function () {
   }).then(function () {
     $("voice-speak-send").disabled = false;
   });
+});
+
+$("voice-gw-stop").addEventListener("click", function () {
+  /* 两段式确认（AGENT.md 9.0.1.13：原生对话框不可靠）：第一次点变红上膛。 */
+  var btn = $("voice-gw-stop");
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "再点一次确认关闭";
+    var revert = function () { btn.dataset.armed = ""; btn.textContent = "关闭本地语音服务"; };
+    setTimeout(function () { if (btn.dataset.armed === "1") { revert(); } }, 5000);
+    return;
+  }
+  btn.dataset.armed = "";
+  btn.textContent = "正在关闭…";
+  btn.disabled = true;
+  fetch(voiceGwBase() + "/stop", { method: "POST" })
+    .then(function () {
+      voiceGwSetState("已关闭", "err");
+      toast("电脑侧服务已关闭；设备端点一并清空", "ok");
+      $("ai-voice-clear").click();   /* 设备不再指向网关（顺手清掉旧地址） */
+      btn.textContent = "关闭本地语音服务";
+    })
+    .catch(function () {
+      toast("网关不可达（可能已经关了）；设备端点仍会清空", "warn");
+      voiceGwSetState("已关闭", "err");
+      $("ai-voice-clear").click();
+      btn.textContent = "关闭本地语音服务";
+    })
+    .then(function () { btn.disabled = false; });
 });
 
 $("ai-voice-save").addEventListener("click", function () {

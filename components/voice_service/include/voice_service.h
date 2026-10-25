@@ -222,6 +222,16 @@ esp_err_t voice_service_start_transcribe(void);
 esp_err_t voice_service_speak_async(const char *text);
 
 /**
+ * @brief Synthesise and play with **extra fields** for the TTS endpoint.
+ *
+ * @p extra_json is a JSON object string whose fields are merged into the
+ * request body next to "text" (e.g. `{"tone":"angry","split_method":"cut3"}`).
+ * NULL behaves exactly like voice_service_speak_async(). Safe from the LVGL
+ * task; result arrives as VOICE_EVENT_PLAY_DONE.
+ */
+esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json);
+
+/**
  * @brief Synthesise @p text and play it.
  *
  * Blocking; degrades to ESP_ERR_NOT_SUPPORTED when TTS is not configured, which
