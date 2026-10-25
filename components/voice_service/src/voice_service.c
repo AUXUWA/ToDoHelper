@@ -658,6 +658,15 @@ static esp_err_t play_mono_pcm(const int16_t *mono, size_t count)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+    /*
+     * Set the flag BEFORE taking the lock: the wake listener yields on this
+     * flag chunk-by-chunk, so it must be visible while we are still *waiting*
+     * for the codec - after the take, it is too late (the listener would keep
+     * grabbing the lock for up to a second per batch and the 5 s wait below
+     * expired on the real board: "playback gave up waiting for the codec").
+     */
+    s_playing = true;
+
     esp_codec_dev_handle_t spk = speaker_handle();
     esp_codec_dev_sample_info_t fs = {
         .sample_rate = VOICE_CODEC_RATE,
@@ -668,6 +677,7 @@ static esp_err_t play_mono_pcm(const int16_t *mono, size_t count)
     /* Same chip as the microphone: take turns with the recorder. */
     if (s_codec_lock != NULL) {
         if (xSemaphoreTake(s_codec_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
+            s_playing = false;
             SYS_LOGW(TAG, "playback gave up waiting for the codec");
             return ESP_ERR_TIMEOUT;
         }
@@ -677,11 +687,11 @@ static esp_err_t play_mono_pcm(const int16_t *mono, size_t count)
         if (s_codec_lock != NULL) {
             xSemaphoreGive(s_codec_lock);
         }
+        s_playing = false;
         return ESP_FAIL;
     }
     (void)esp_codec_dev_set_out_vol(spk, 70);
 
-    s_playing = true;
     size_t done = 0;
     while (done < count && s_playing) {
         const size_t chunk = (count - done > 256) ? 256 : (count - done);
@@ -1174,6 +1184,60 @@ static esp_err_t voice_config_post_handler(httpd_req_t *req)
     return voice_status_get_handler(req);
 }
 
+/**
+ * POST /api/v1/voice/speak  {"text":"..."}
+ *
+ * 上位机的「文本转语音」：设备用配置的 tts_url 合成并从喇叭播放。
+ * voice_service_speak_async() 把 HTTPS 合成 + 播放都放到自己的任务里，
+ * handler 立刻返回 —— 决不能在 httpd 任务里等一次 TTS 往返
+ * （AGENT.md §9.0.1.4：长操作必须离开 httpd）。
+ * 结果通过 VOICE_EVENT_PLAY_DONE 到达（AI 页已订阅并显示）。
+ */
+static esp_err_t voice_speak_post_handler(httpd_req_t *req)
+{
+    if (!voice_service_tts_configured()) {
+        return http_reply_bad_request(req, "no tts endpoint configured (POST /api/v1/voice/config)");
+    }
+
+    char *body = NULL;
+    if (http_read_body(req, &body, NULL) != ESP_OK) {
+        return http_reply_bad_request(req, "missing body");
+    }
+    cJSON *root = sys_json_parse(body, 16);
+    free(body);
+    if (root == NULL) {
+        return http_reply_bad_request(req, "invalid json");
+    }
+
+    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+    if (!cJSON_IsString(text) || text->valuestring[0] == '\0' ||
+        strlen(text->valuestring) >= VOICE_TEXT_MAX) {
+        cJSON_Delete(root);
+        return http_reply_bad_request(req, "need non-empty \"text\" up to VOICE_TEXT_MAX chars");
+    }
+    char text_copy[VOICE_TEXT_MAX];
+    strlcpy(text_copy, text->valuestring, sizeof(text_copy));
+    cJSON_Delete(root);
+
+    const esp_err_t err = voice_service_speak_async(text_copy);
+    if (err != ESP_OK) {
+        return http_reply_esp_error(req, err, "start speak");
+    }
+
+    cJSON *obj = cJSON_CreateObject();
+    if (obj != NULL) {
+        cJSON_AddBoolToObject(obj, "started", true);
+    }
+    char *json = (obj != NULL) ? cJSON_PrintUnformatted(obj) : NULL;
+    cJSON_Delete(obj);
+    if (json == NULL) {
+        return http_reply_ok(req, NULL);
+    }
+    const esp_err_t reply = http_reply_ok(req, json);
+    cJSON_free(json);
+    return reply;
+}
+
 esp_err_t voice_service_register_http(void)
 {
     static const struct {
@@ -1183,6 +1247,7 @@ esp_err_t voice_service_register_http(void)
     } routes[] = {
         { "/api/v1/voice/status", HTTP_GET, voice_status_get_handler },
         { "/api/v1/voice/config", HTTP_POST, voice_config_post_handler },
+        { "/api/v1/voice/speak", HTTP_POST, voice_speak_post_handler },
     };
 
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

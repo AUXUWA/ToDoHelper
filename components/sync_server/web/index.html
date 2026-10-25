@@ -755,7 +755,7 @@
           <select id="ai-wake">
             <option value="button">按屏幕上的麦克风按钮</option>
             <option value="none">关闭语音输入</option>
-            <option value="keyword">关键词唤醒（本固件未实现离线识别）</option>
+            <option value="keyword">关键词唤醒（你好小智，本地 esp-sr）</option>
           </select></label>
 
         <div class="row-actions">
@@ -764,6 +764,28 @@
           <button class="btn" type="button" id="ai-voice-refresh">刷新语音状态</button>
         </div>
         <p class="small muted" id="ai-voice-state">语音状态未知</p>
+
+        <!-- 本地语音服务（电脑上的 GPT-SoVITS 网关）：状态灯 + 一键接入 -->
+        <h3 class="mm-sub">本地语音服务（电脑网关）</h3>
+        <div class="row-actions">
+          <span class="pill" id="voice-gw-pill" style="cursor:default"><i class="dot"></i><span id="voice-gw-state">未检测</span></span>
+          <button class="btn small" type="button" id="voice-gw-check">检测</button>
+          <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进上面两个端点框并保存">一键填写并保存</button>
+          <button class="btn small" type="button" id="voice-gw-cmd" title="服务没起来时，在电脑上手动启动用的命令">复制启动命令</button>
+        </div>
+        <p class="small muted">
+          电脑侧部署与启动见 <code>D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\</code>
+          （start_voice.bat / 计划任务 ToDoHelperVoice）。检测走浏览器直连网关，
+          不经过设备 —— 灯亮只代表电脑侧服务在；「一键填写」保存后设备才会真正使用它。
+        </p>
+
+        <!-- 文本转语音：把一段话发到设备，用配置的 TTS 端点合成并从喇叭播放 -->
+        <h3 class="mm-sub">文本转语音（设备喇叭播放）</h3>
+        <div class="add-row">
+          <input type="text" id="voice-speak-text" maxlength="511" placeholder="输入一段话，让设备念出来…" aria-label="要朗读的文本">
+          <button class="btn primary" type="button" id="voice-speak-send">播放</button>
+        </div>
+        <p class="small muted" id="voice-speak-state">用上面配置的 TTS 端点合成；结果在语音状态行里反馈。</p>
       </div>
     </details>
 
@@ -2735,6 +2757,87 @@ $("ai-test").addEventListener("click", function () {
     out.textContent = "失败：" + err.message;
   }).then(function () {
     $("ai-test").disabled = false;
+  });
+});
+
+/* ---------- 本地语音服务（电脑网关）与文本转语音（v2.1.0） ---------- */
+
+var VOICE_GW_KEY = "voice_gw_host";
+function voiceGwBase() {
+  var host = localStorage.getItem(VOICE_GW_KEY);
+  return "http://" + (host || "192.168.137.1:8081");
+}
+
+function voiceGwSetState(text, cls) {
+  var pill = $("voice-gw-pill");
+  $("voice-gw-state").textContent = text;
+  pill.classList.toggle("err", cls === "err");
+  pill.classList.toggle("ok", cls === "ok");
+}
+
+$("voice-gw-check").addEventListener("click", function () {
+  var host = prompt("网关地址（电脑IP:端口）", localStorage.getItem(VOICE_GW_KEY) || "192.168.137.1:8081");
+  if (host === null) { return; }
+  host = host.trim();
+  if (host) { localStorage.setItem(VOICE_GW_KEY, host); }
+  voiceGwSetState("检测中…");
+  fetch(voiceGwBase() + "/health", { signal: (new AbortController()).signal })
+    .then(function (r) { return r.json(); })
+    .then(function (h) {
+      if (h.ok && h.gptsovits) {
+        voiceGwSetState("在线（模型已加载）", "ok");
+      } else if (h.ok) {
+        voiceGwSetState("网关在线，但 GPT-SoVITS 未启动", "err");
+      } else {
+        voiceGwSetState("异常", "err");
+      }
+    })
+    .catch(function () {
+      voiceGwSetState("离线（电脑侧服务没起？）", "err");
+    });
+});
+
+$("voice-gw-apply").addEventListener("click", function () {
+  var base = voiceGwBase();
+  $("ai-asr").value = base + "/asr";
+  $("ai-tts").value = base + "/tts";
+  $("ai-voice-save").click();   /* 复用既有保存逻辑（含状态刷新） */
+  toast("端点已填写并保存到设备", "ok");
+});
+
+$("voice-gw-cmd").addEventListener("click", function () {
+  var cmd = 'schtasks /Run /TN ToDoHelperVoice   （或手动：D:\\project\\Voice\\GPT-SoVITS-v2pro-20261006\\gateway\\start_voice.bat）';
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(cmd).then(function () {
+      toast("启动命令已复制", "ok");
+    }).catch(function () { toast("复制失败，请手动选中", "warn"); });
+  } else {
+    toast("这个浏览器不让脚本复制，请手动选中", "warn");
+  }
+});
+
+$("voice-speak-send").addEventListener("click", function () {
+  var input = $("voice-speak-text");
+  var text = input.value.trim();
+  if (!text) {
+    toast("先输入要朗读的文本", "warn");
+    input.focus();
+    return;
+  }
+  $("voice-speak-send").disabled = true;
+  $("voice-speak-state").textContent = "正在发到设备合成播放…（TTS 往返需要几秒到十几秒）";
+  api("/api/v1/voice/speak", {
+    method: "POST",
+    body: JSON.stringify({ text: text }),
+    timeoutMs: 15000
+  }).then(function () {
+    $("voice-speak-state").textContent = "已受理：设备正在合成播放，播完会更新语音状态。";
+    input.value = "";
+    setTimeout(loadVoice, 3000);   /* 播放结束后顺带刷新状态行 */
+  }).catch(function (err) {
+    $("voice-speak-state").textContent = "失败：" + (err && err.message ? err.message : err);
+  }).then(function () {
+    $("voice-speak-send").disabled = false;
   });
 });
 

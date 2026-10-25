@@ -12,6 +12,43 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.1.0] — 2026-10-25
+
+**新功能：本地语音服务接入（ASR/TTS 网关 + 上位机文本播放）。**（MINOR）
+
+### 是什么
+
+设备端 ASR/TTS 端点（`voice/config`）接上电脑上的**明日香 GPT-SoVITS v2Pro**：
+
+- **电脑侧网关** `D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\voice_gateway.py`
+  （用整合包自带 runtime 跑，零新环境）：`/asr`（funasr 中文 paraformer，整合包
+  自带模型）+ `/tts`（转发本机 api_v2 :9880 明日香模型，32k→16k 重采样）+
+  `/health`（带 CORS，供上位机浏览器直测）；`start_voice.bat` 一键起两个服务。
+- **上位机**（AI 面板）新增「本地语音服务」卡片：状态灯（浏览器直测网关）、
+  「一键填写并保存」端点、「复制启动命令」兜底；新增**「文本转语音」输入框**：
+  输入一段话 → 设备用配置的 TTS 端点合成并从喇叭播放。
+- **设备固件**：新增 `POST /api/v1/voice/speak {"text"}` —— 把既有的
+  `voice_service_speak_async()`（AI 回复朗读路径）暴露成路由，受理即返回。
+- **开机自启**：登录文件夹快捷方式 `ToDoHelperVoice.lnk`（最小化启动两个服务），
+  删除即取消自启。
+
+### Verified（真机 COM34，2026-10-25）
+
+- 网关闭环：`/tts` 合成「你好，我是明日香…」→ 输出 4.5 s @16kHz 裸 PCM →
+  喂回 `/asr` **逐字识别还原**（9.4 s GPU 合成）。
+- 设备端 `voice/speak` 200 受理，串口见 I2S 切入 playback 模式，0 panic；
+  固件 `App version 2.1.0`；上位机新卡片元素全部在线（grep 计数 11）。
+- **调试中修掉的真 bug**：播放任务 5 s 拿不到 codec（"playback gave up
+  waiting for the codec"）——根因是 `s_playing` 在**拿到锁之后**才置位，
+  而唤醒监听看这个标志让路；标志晚到让监听在播放等锁期间继续批量霸锁。
+  修法：`s_playing` 提到**拿锁之前**置位（监听 chunk 级让路在等待期就生效）。
+
+### 剩余（需用户在场）
+
+喊「你好小智」的真声确认；对设备说话走本地 ASR 的识别质量确认。
+
+---
+
 ## [2.0.0] — 2026-10-24
 
 **新功能：本地关键词唤醒（esp-sr WakeNet10，离线）。** 「你好小智」喊一嗓子
