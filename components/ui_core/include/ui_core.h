@@ -259,6 +259,20 @@ lv_obj_t *ui_dialog_confirm(const char *title, const char *text,
 lv_obj_t *ui_dialog_secret(const char *title, const char *lead_in, const char *secret,
                            const char *note, const char *ok_text);
 
+/**
+ * @brief Hand the font manager an in-flash copy of the CJK TTF (optional).
+ *
+ * main/ passes the memory-mapped `assets` partition entry here right after
+ * ui_assets_init(). With it, FreeType is served the bytes straight from flash
+ * (zero copy) instead of the manager reading 1.25 MB off the SD card at every
+ * boot. The pointer must stay valid for the lifetime of the process; NULL (or
+ * a partition without the file, e.g. after an OTA that did not rewrite assets)
+ * keeps the storage path, which still works - it is just slower.
+ *
+ * Call before ui_core_init(); ui_fonts_reload() picks up a later change too.
+ */
+void ui_fonts_set_builtin_blob(const void *data, size_t len);
+
 /** @brief Screen size helpers (kept here so pages never hardcode 800x480). */
 int32_t ui_screen_width(void);
 int32_t ui_screen_height(void);

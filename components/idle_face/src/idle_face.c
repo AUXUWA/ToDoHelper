@@ -306,6 +306,18 @@ typedef struct {
     int32_t pupil_size;
     int32_t pupil_radius;
     lv_opa_t pupil_bg_opa;
+    /*
+     * 位置（lv_obj_align 的偏移）。每帧都在算，但整数像素往往几十帧才变一次：
+     * 一次 align 写 3 个样式属性（align/x/y），每个都会 invalidate 两次并把整棵
+     * 树的 layout 标脏，而 lv_refr 每帧都会因此跑一遍全树布局。这里和尺寸/描边
+     * 一样，值没变就不写 —— 位置静止的帧完全不会触发重排。
+     */
+    int32_t eye_ax;
+    int32_t eye_ay;
+    int32_t pupil_ax;
+    int32_t pupil_ay;
+    int32_t line_ax[2];
+    int32_t line_ay[2];
 } eye_style_cache_t;
 
 /**
@@ -837,7 +849,13 @@ static void apply_params(uint32_t now)
                                        : (int32_t)(s_eye_gap / 2 + s_eye_base_w / 2);
 
         eye_size_apply(eye, cache, eye_w, arc_mode ? eye_h_eye[i] / 2 : eye_h_eye[i]);
-        lv_obj_align(eye, LV_ALIGN_CENTER, eye_x + face_x, face_y);
+        const int32_t eye_ax = eye_x + face_x;
+        const int32_t eye_ay = face_y;
+        if (!cache->valid || cache->eye_ax != eye_ax || cache->eye_ay != eye_ay) {
+            cache->eye_ax = eye_ax;
+            cache->eye_ay = eye_ay;
+            lv_obj_align(eye, LV_ALIGN_CENTER, eye_ax, eye_ay);
+        }
 
         eye_outline_apply(eye, cache, border,
                           cross_mode ? LV_OPA_TRANSP : LV_OPA_COVER,
@@ -886,9 +904,13 @@ static void apply_params(uint32_t now)
                 dy = 0.75f * sinf(s_phase * 2.0f * (float)M_PI);
             }
 
-            lv_obj_align(pupil, LV_ALIGN_CENTER,
-                         (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0)),
-                         (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0)));
+            const int32_t pupil_ax = (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0));
+            const int32_t pupil_ay = (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0));
+            if (!cache->valid || cache->pupil_ax != pupil_ax || cache->pupil_ay != pupil_ay) {
+                cache->pupil_ax = pupil_ax;
+                cache->pupil_ay = pupil_ay;
+                lv_obj_align(pupil, LV_ALIGN_CENTER, pupil_ax, pupil_ay);
+            }
         }
 
         /* X strokes use the full eye box; show them only in ERROR. */
@@ -898,7 +920,14 @@ static void apply_params(uint32_t now)
                 continue;
             }
             line_style_apply(line, cache, k, cross_mode ? LV_OPA_COVER : LV_OPA_TRANSP, border);
-            lv_obj_align(line, LV_ALIGN_CENTER, eye_x + face_x, face_y);
+            /* 两条线共用偏移，但位置缓存必须分别记：第一趟写过 k=0 之后，
+             * 第二趟若共用一份缓存就会把 k=1 的 align 一起跳过。 */
+            if (!cache->valid || cache->line_ax[k] != eye_x + face_x ||
+                cache->line_ay[k] != face_y) {
+                cache->line_ax[k] = eye_x + face_x;
+                cache->line_ay[k] = face_y;
+                lv_obj_align(line, LV_ALIGN_CENTER, cache->line_ax[k], cache->line_ay[k]);
+            }
         }
 
         /* Everything of this eye has been written at least once now. */

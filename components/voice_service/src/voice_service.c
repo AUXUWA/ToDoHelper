@@ -994,7 +994,9 @@ static esp_err_t voice_service_speak_ex(const char *text, const char *extra_json
     cJSON_AddStringToObject(root, "text", text);
     cJSON_AddNumberToObject(root, "sample_rate", VOICE_SAMPLE_RATE);
     char *json = cJSON_PrintUnformatted(root);
-    SYS_LOGI(TAG, "speak_ex: extra_json=%s body=%s",
+    /* 取证日志（v2.2.1 查 extra 丢失时加的探针）留 DEBUG：它把整份 TTS 请求体
+     * 连同用户说的话打进串口，INFO 下既占 UART 时间也把用户内容留在日志里。 */
+    SYS_LOGD(TAG, "speak_ex: extra_json=%s body=%s",
              extra_json ? extra_json : "(null)", json ? json : "?");
     cJSON_Delete(root);
     if (json == NULL) {
@@ -1313,8 +1315,9 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
     }
     cJSON_Delete(root);
 
-    /* 取证日志保留（语音请求频率低）：区分「路由没提取到」和「合成端丢」。 */
-    SYS_LOGI(TAG, "speak req: text='%s' extra='%s'", text_copy, extra);
+    /* 取证日志保留（语音请求频率低）：区分「路由没提取到」和「合成端丢」。
+     * 同样是 DEBUG —— 它把用户说的话原样写进串口。 */
+    SYS_LOGD(TAG, "speak req: text='%s' extra='%s'", text_copy, extra);
 
     const esp_err_t err = voice_service_speak_async_ex(text_copy,
                                                        (extra_used > 1 ? extra : NULL));
@@ -1322,18 +1325,9 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
         return http_reply_esp_error(req, err, "start speak");
     }
 
-    cJSON *obj = cJSON_CreateObject();
-    if (obj != NULL) {
-        cJSON_AddBoolToObject(obj, "started", true);
-    }
-    char *json = (obj != NULL) ? cJSON_PrintUnformatted(obj) : NULL;
-    cJSON_Delete(obj);
-    if (json == NULL) {
-        return http_reply_ok(req, NULL);
-    }
-    const esp_err_t reply = http_reply_ok(req, json);
-    cJSON_free(json);
-    return reply;
+    /* 响应体是固定 18 字节：为它建一棵 cJSON 树（3 次堆操作 + 一次打印）
+     * 纯属浪费，且这棵树本来也不可能失败。 */
+    return http_reply_ok(req, "{\"started\":true}");
 }
 
 esp_err_t voice_service_register_http(void)

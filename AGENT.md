@@ -251,6 +251,9 @@ ToDoHelper/
 ├─ main/app_main.c             # 模块编排表（10 个模块，全部 after_ui）
 ├─ components/                 # 见 §2
 ├─ assets/ui/                  # 扁平 PNG（w_*.png）；**不能有子目录**
+│                              # （CJK TTF 不在这里：ui_assets 的 CMake 在构建期把
+│                              #  components/ui_core/fonts/ui_cjk.ttf 拷进 staging 目录
+│                              #  一起打包，见 CHANGELOG 2.2.2）
 ├─ tools/gen_cjk_font.py       # CJK 子集字体生成脚本（含 IPA 合并与产物校验）
 ├─ tools/build.sh / build.ps1  # Git-Bash → idf.py 的包装器（见 §4.2）
 ├─ managed_components/         # 托管依赖；除 §7 补丁外勿手改
@@ -353,6 +356,13 @@ Project build complete.
 
 **ToDoHelper 当前基线**（可作回归对比基准）：
 
+> **v2.2.2（2026-10-26，真机 COM34）** —— 最新一组实测，优先用这一组做回归：
+> `boot complete` **3611 ms**（v2.2.1 是 4218 ms）；`storage: init phases: ... total=262 ms`
+> （recover 85 ms）；字库 **10.8 ms / mmap 零拷贝**（原 429 ms 读 SD）；
+> PSRAM 空闲 **8257 KB**；`bench_font_ram.py` 单字 **614 µs**；
+> app bin `0x3c9030`，分区余量 `0x16fd0`（2%）；assets `1,258,503 B / 2 MB`。
+> 细节见 `CHANGELOG.md` 2.2.2。
+
 > **v1.3.0 注意**：下表的 `todohelper.bin` 是**离线构建产物**的尺寸 ——
 > 本轮**只构建、没有烧录**（详见 `CHANGELOG.md` 1.3.0 的 `### Verified（真机）`）。
 > 表中的内部 RAM 数字仍是 **v1.2.0 真机实测**的，v1.3.0 未在设备上复核。
@@ -363,7 +373,7 @@ Project build complete.
 | app 分区余量 | `0x800000` 分区，剩 **64%** |
 | bootloader | `build/bootloader/bootloader.bin`，`0x5a80`，余 6% |
 | 编译警告 | 0（`-Werror` 全开） |
-| 资源分区 | `build/mmap_build/ui/assets/assets.bin`（8 个 PNG，约 8.9 KB） |
+| 资源分区 | `build/mmap_build/asset_stage/assets/assets.bin`（8 个 PNG + `ui_cjk.ttf`，约 1.26 MB） |
 | 组件数 | 17 个自有组件 + 1 个本地覆盖组件（`esp_cam_sensor`） |
 
 **内部 RAM 预算（真机实测，插卡 `root=/sdcard`——这是本工程最紧张的资源）**
@@ -513,6 +523,18 @@ pwsh tools/flash.ps1              # 构建 + 快速烧录
 pwsh tools/flash.ps1 -NoBuild     # 只烧录
 pwsh tools/flash.ps1 -Monitor     # 烧完直接进监视器
 ```
+
+> **⚠️ 烧录地址永远不要手写（v2.2.2 修掉的 P0）。** 这个脚本原本硬编码
+> `0x10000 build\todohelper.bin` + 旧的 assets 产物目录 —— 那是**单 factory 分区
+> 时代**的布局。v1.11.0 改成两个 OTA 槽位后 app 在 `0x20000`，照旧脚本烧等于把固件
+> 写进 otadata/phy_init 区，**刷完起不来**，而且 assets/model 全是旧的。
+> 现在脚本只读构建系统生成的 **`build/flash_args`**（偏移 + 文件清单 + flash 参数），
+> 烧前还校验清单里的镜像都存在、app 装得进槽位。
+> 教训：**分区表是构建系统的事实，任何脚本里抄一份都会漂移**；要提速只能改
+> `-b`/stub（协议层），不能改地址。
+>
+> **v2.2.2 实测**：全量 6.1 MB（app + model 0.85 MB + assets 1.26 MB）**80.6 s**，
+> `Hash of data verified`。
 
 > **还能再快**：app 里 **1.2 MB 是内嵌的 CJK 字体**（占全镜像 30%），而这份字体
 > 已经在 SD 卡上（`/sdcard/todohelper/fonts/ui_cjk.ttf`）。不再内嵌它可把镜像压到
@@ -1892,10 +1914,11 @@ common_invalid_param: {base} must have required property 'advance'
 
 > **v1.8.5 之后最该做的三件事**（按收益排序，细节见 `docs/ROADMAP_v1.8.5.md`）：
 >
-> 1. **字库搬进内部 flash。** 现在光栅化一个字要 10 ms，其中约 9.8 ms 是
->    **从 SD 卡读 TTF**（FreeType 自己只要 100~200 µs）。字库进了内部 flash，
->    光栅化就能掉到 0.2 ms 上下 —— 缓存偶尔没命中也不卡，顺带解决
->    「SD 卡挂不上就满屏方块」。
+> 1. ~~**字库搬进内部 flash。**~~ —— ✅ **v2.2.2 已做**（做法见下一条「已完成」）：
+>    字库随 assets 分区一起烧进去，`ui_assets_blob()` 把 mmap 指针交给
+>    `ui_fonts_set_builtin_blob()`，开机不再读卡（429 ms → 10.8 ms），
+>    单字光栅 **614 µs**（与 v1.12.0 的 PSRAM 副本持平），同时不再占 1.25 MB PSRAM。
+>    比原计划的「内部 flash 副本」更进一步：连拷贝都不做。
 > 2. **页面控件别销毁重建。** v1.8.3 为了内存放弃了常驻。
 >    现在字形缓存不占内部堆了，账要重算：实测各页内容约
 >    todo 8 KB / calendar 23 KB / settings 28 KB / 其余 2~6 KB，全部常驻约 80~90 KB；
@@ -1909,6 +1932,11 @@ common_invalid_param: {base} must have required property 'advance'
 > - ~~把 1.2 MB 字库移出 app~~ —— 已做：app 4.16 MB → 2.94 MB，烧录 43.6 s → 31.6 s。
 >   字体改为只从 `<storage>/todohelper/fonts/ui_cjk.ttf` 加载；`ui_core/CMakeLists.txt`
 >   的注释写了如何恢复内嵌（需与 `ui_fonts.c` 的写入分支同时恢复，否则链接失败）。
+>   **v2.2.2 再进一步**：TTF 现在随 **assets 分区**烧录（构建期 staging，仓库不重复存），
+>   `ui_assets_blob("ui_cjk.ttf")` 返回 mmap 指针 → `ui_fonts_set_builtin_blob()` →
+>   登记进 `/ramfont` VFS，FreeType 直接读 flash 映射，**零拷贝**。
+>   若卡片上的 TTF 大小与内置副本不同，视为用户替换，仍走原来的 SD→PSRAM 路径；
+>   OTA 不会更新 assets，老分区上找不到该文件时同样自动回落。
 > - ~~删除天气页不可达的输入浮层代码~~ —— 已做：`page_weather.c` 里
 >   `lv_keyboard_create` / `s_input_overlay` / `s_input_area` / `input_*_cb` 全部清除，
 >   全工程只剩 `page_common.c` 的 `ui_keyboard_create()` 在创建键盘。

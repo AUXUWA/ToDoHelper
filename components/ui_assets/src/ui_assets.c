@@ -30,6 +30,7 @@ static const char *TAG = "ui_assets";
 typedef struct {
     char base[ASSET_NAME_MAX];   /**< file name without extension */
     char src[ASSET_SRC_MAX];     /**< LVGL source string, e.g. "A:w_sunny.png" */
+    int index;                   /**< position in the mmap table (for raw bytes) */
     bool used;
 } ui_asset_entry_t;
 
@@ -99,6 +100,7 @@ esp_err_t ui_assets_init(void)
         ui_asset_entry_t *entry = &s_entries[s_count];
         base_name(name, entry->base, sizeof(entry->base));
         snprintf(entry->src, sizeof(entry->src), ASSET_DRIVE_STR ":%s", name);
+        entry->index = i;
         entry->used = true;
         s_count++;
 
@@ -129,6 +131,37 @@ const char *ui_assets_src(const char *base_name)
         if (s_entries[i].used && strcmp(s_entries[i].base, base_name) == 0) {
             return s_entries[i].src;
         }
+    }
+    return NULL;
+}
+
+const uint8_t *ui_assets_blob(const char *file_name, size_t *out_len)
+{
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (!s_ready || file_name == NULL) {
+        return NULL;
+    }
+
+    for (int i = 0; i < s_count; i++) {
+        if (!s_entries[i].used) {
+            continue;
+        }
+        /* src is "A:<file name>": compare the file name as packed, so callers
+         * can address files whose extension the icon lookup strips. */
+        if (strcmp(s_entries[i].src + 2, file_name) != 0) {
+            continue;
+        }
+        const int size = mmap_assets_get_size(s_assets, s_entries[i].index);
+        const uint8_t *mem = mmap_assets_get_mem(s_assets, s_entries[i].index);
+        if (mem == NULL || size <= 0) {
+            return NULL;
+        }
+        if (out_len != NULL) {
+            *out_len = (size_t)size;
+        }
+        return mem;
     }
     return NULL;
 }

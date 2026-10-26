@@ -187,15 +187,14 @@ static void log_reset_reason(void)
  * is the moment the line was published, and the splash draws the newest line
  * every 250 ms, so a line that is older than that has been rendered.
  */
-static bool boot_log_on_screen(void)
+static uint32_t newest_log_uptime_ms(void)
 {
     sys_log_recent_info_t info;
     char line[SYS_LOG_RECENT_LINE_LEN];
     if (!sys_log_recent_get(0, line, sizeof(line), &info)) {
-        return false;   /* nothing published yet */
+        return 0;   /* nothing published yet */
     }
-    const uint32_t now = (uint32_t)sys_time_ms();
-    return (uint32_t)(now - info.uptime_ms) >= BOOT_LOG_ON_SCREEN_MS;
+    return info.uptime_ms;
 }
 
 /**
@@ -206,10 +205,29 @@ static bool boot_log_on_screen(void)
  * (or a slow splash) only costs the user the reading time, never the home
  * page.
  */
+/**
+ * Wait until the boot-log line that is on the splash has had time to be
+ * rendered, but never longer than @p max_wait_ms.
+ *
+ * The line is sampled **once**, before the loop. That is the whole point: the
+ * old version re-read the newest line on every poll, so any *unrelated*
+ * asynchronous log - WiFi "state -> disconnected", a failed weather refresh -
+ * restarted the 300 ms clock and pushed the home page out by hundreds of
+ * milliseconds. Measured on the bench board: boot-to-home 3807 ms with a WiFi
+ * status line landing in the window, 3530 ms without one, for identical
+ * firmware. The splash repaints every 250 ms, so 300 ms from a sample taken at
+ * hand-over time is enough for the line to reach the panel.
+ */
 static void wait_for_boot_log(uint32_t max_wait_ms)
 {
+    const uint32_t newest_ms = newest_log_uptime_ms();
     const int64_t deadline = sys_time_ms() + (int64_t)max_wait_ms;
-    while (!boot_log_on_screen()) {
+
+    while (newest_ms != 0) {
+        const uint32_t now = (uint32_t)sys_time_ms();
+        if ((uint32_t)(now - newest_ms) >= BOOT_LOG_ON_SCREEN_MS) {
+            return;
+        }
         if (sys_time_ms() >= deadline) {
             SYS_LOGD(TAG, "boot log not on screen after %u ms; home page anyway",
                      (unsigned)max_wait_ms);
@@ -265,9 +283,27 @@ void app_main(void)
     ESP_ERROR_CHECK(storage_manager_init());
     sys_heap_log("storage");
 
-    /* Packed icons (weather symbols). Missing assets only degrade the UI. */
+    /* Packed icons (weather symbols) and the CJK TTF. Missing assets only
+     * degrade the UI. */
     if (ui_assets_init() != ESP_OK) {
         SYS_LOGW(TAG, "UI assets unavailable, pages will use text fallbacks");
+    }
+
+    /*
+     * Hand the flashed font to the font manager before ui_core comes up.
+     *
+     * The assets partition is memory mapped, so this is a pointer, not a read:
+     * FreeType can then be served the .ttf straight out of flash instead of
+     * ui_fonts copying 1.25 MB off the SD card (429 ms measured on the bench
+     * board, 12 % of the boot). A partition written by an older firmware does
+     * not have the file; ui_fonts then keeps using storage, which still works.
+     */
+    size_t font_len = 0;
+    const uint8_t *font_blob = ui_assets_blob("ui_cjk.ttf", &font_len);
+    if (font_blob != NULL) {
+        ui_fonts_set_builtin_blob(font_blob, font_len);
+    } else {
+        SYS_LOGI(TAG, "no in-flash font (assets); ui_fonts will use storage");
     }
     sys_heap_log("ui_assets");
 

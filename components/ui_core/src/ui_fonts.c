@@ -97,6 +97,22 @@ static const uint16_t s_role_size[UI_FONT_ROLE_MAX] = {
 
 static esp_lv_adapter_ft_font_handle_t s_ft_handles[UI_FONT_ROLE_MAX];
 
+/** Optional in-flash TTF, owned by the caller (the mmap'd assets partition). */
+static const uint8_t *s_builtin_blob;
+static size_t s_builtin_len;
+
+void ui_fonts_set_builtin_blob(const void *data, size_t len)
+{
+    if (data == NULL || len <= 1024) {
+        s_builtin_blob = NULL;
+        s_builtin_len = 0;
+        return;
+    }
+    s_builtin_blob = (const uint8_t *)data;
+    s_builtin_len = len;
+    SYS_LOGI(TAG, "in-flash font available (%u bytes)", (unsigned)len);
+}
+
 #if CONFIG_TODOHELPER_FONT_IN_RAM
 /** Name the font file is published under in the RAM filesystem. */
 #define UI_FONT_RAMFS_NAME "ui_cjk.ttf"
@@ -231,11 +247,71 @@ static bool ft_publish_to_ram(void)
 }
 #endif /* CONFIG_TODOHELPER_FONT_IN_RAM */
 
+#if CONFIG_TODOHELPER_FONT_IN_RAM
+/**
+ * Should the in-flash copy be used instead of the card?
+ *
+ * Yes when there is no card font, or when the card font is byte-for-byte the
+ * one that was flashed (same size) - that is the stock file, and reading it
+ * costs 1.25 MB of SD traffic on every boot. A different size means the user
+ * dropped their own TTF there, and their choice wins (that is the documented
+ * "change the font without reflashing" path).
+ */
+static bool ft_should_prefer_builtin(void)
+{
+    if (s_builtin_blob == NULL) {
+        return false;
+    }
+    if (!storage_available()) {
+        return true;
+    }
+
+    size_t existing = 0;
+    if (storage_exists(UI_FONT_FILE_REL, &existing) != ESP_OK || existing <= 1024) {
+        return true;
+    }
+    return existing == s_builtin_len;
+}
+
+/** Publish the in-flash bytes in the RAM filesystem - no copy, no allocation. */
+static bool ft_publish_builtin(void)
+{
+    if (s_builtin_blob == NULL) {
+        return false;
+    }
+
+    const int64_t started = esp_timer_get_time();
+    if (ui_font_ramfs_add(UI_FONT_RAMFS_NAME, s_builtin_blob, s_builtin_len) != ESP_OK) {
+        SYS_LOGW(TAG, "cannot publish the in-flash font - falling back to storage");
+        return false;
+    }
+    SYS_LOGI(TAG, "font: %u bytes served from the memory-mapped assets partition "
+                  "(%lld us, zero copy)", (unsigned)s_builtin_len,
+             (long long)(esp_timer_get_time() - started));
+    return true;
+}
+#endif /* CONFIG_TODOHELPER_FONT_IN_RAM */
+
 static bool ft_load_from_file(void)
 {
-    const char *path = ft_ensure_file();
-    if (path == NULL) {
-        return false;
+    const char *use_path = NULL;
+
+#if CONFIG_TODOHELPER_FONT_IN_RAM
+    /* Fastest first: serve the flashed copy straight from memory-mapped flash.
+     * If that is not available (older assets partition after an OTA), copy the
+     * card file into RAM as before; the last resort is reading the card. */
+    if (ft_should_prefer_builtin() && ft_publish_builtin()) {
+        use_path = ui_font_ramfs_path(UI_FONT_RAMFS_NAME);
+    } else if (ft_publish_to_ram()) {
+        use_path = ui_font_ramfs_path(UI_FONT_RAMFS_NAME);
+    }
+#endif
+
+    if (use_path == NULL) {
+        use_path = ft_ensure_file();
+        if (use_path == NULL) {
+            return false;
+        }
     }
 
     /* The cache limit is read when the *first* font of this file is created -
@@ -257,23 +333,6 @@ static bool ft_load_from_file(void)
     }
     ui_font_mem_set_cache_cnt((uint32_t)limit);
     SYS_LOGI(TAG, "glyph cache limit: %d entries", (int)limit);
-
-    /* Same bytes, but served from RAM: FreeType reads the .ttf with
-     * fopen()/fread(), so the font file living on the SD card made every
-     * single glyph cost ~9.8 ms of card reads. Publishing the file in a
-     * read-only RAM filesystem turns that into a memcpy.
-     * If any of this fails the SD-card path still works - it is just slow. */
-#if CONFIG_TODOHELPER_FONT_IN_RAM
-    const char *use_path = path;
-    if (ft_publish_to_ram()) {
-        const char *ram_path = ui_font_ramfs_path(UI_FONT_RAMFS_NAME);
-        if (ram_path != NULL) {
-            use_path = ram_path;
-        }
-    }
-#else
-    const char *use_path = path;
-#endif
 
     for (int i = 0; i < UI_FONT_ROLE_MAX; i++) {
         const esp_lv_adapter_ft_font_config_t cfg =

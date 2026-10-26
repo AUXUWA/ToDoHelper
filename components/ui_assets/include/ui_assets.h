@@ -19,6 +19,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "esp_err.h"
 #include "lvgl.h"
@@ -61,6 +62,20 @@ lv_obj_t *ui_assets_image_create(lv_obj_t *parent, const char *base_name, int32_
  * @brief Weather icon name for a condition, falling back to "w_overcast".
  */
 const char *ui_assets_weather_src(const char *icon_base);
+
+/**
+ * @brief Read-only pointer to a packed file's bytes, or NULL.
+ *
+ * The partition is memory mapped, so the bytes are the file itself in flash:
+ * no copy, no read, no heap. main/ hands the CJK TTF to ui_fonts this way,
+ * which is what removes the 1.25 MB card read from every boot.
+ *
+ * @param file_name  File name including the extension ("ui_cjk.ttf").
+ * @param out_len    Receives the size in bytes when the file is found.
+ *
+ * The pointer stays valid until ui_assets_deinit() and must not be freed.
+ */
+const uint8_t *ui_assets_blob(const char *file_name, size_t *out_len);
 
 #ifdef __cplusplus
 }

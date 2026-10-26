@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_littlefs.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -324,8 +325,27 @@ static void storage_log_root_listing(void)
 /* Mount / unmount                                                           */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * 空闲空间探测的最短间隔。
+ *
+ * esp_vfs_fat_info() 是 FatFs 的 f_getfree()：卷的 free_clst 缓存有效时是一次
+ * 便宜的查询，失效时（脏挂载 / 没有 FSInfo）会退化成**整张 FAT 的遍历** ——
+ * 16 GB 卡上是几百毫秒。而 storage_free_bytes() 被设置页的 5 秒定时器调用，
+ * 那个回调在 LVGL 锁内跑（AGENT.md 9.0.1.1 第 1 条），所以一次退化的 f_getfree
+ * 就是一次整屏卡死。这个值本来就是「还剩多少」的展示量，30 秒的陈旧完全可以接受。
+ */
+#define STORAGE_PROBE_TTL_US (30 * 1000 * 1000)
+static int64_t s_probe_last_us;
+
 static void storage_probe_space(void)
 {
+    /* 启动期第一次一定要探测（s_probe_last_us == 0），之后按 TTL 复用。 */
+    const int64_t now_us = esp_timer_get_time();
+    if (s_probe_last_us != 0 && (now_us - s_probe_last_us) < STORAGE_PROBE_TTL_US) {
+        return;
+    }
+    s_probe_last_us = now_us;
+
     s_total_bytes = 0;
     s_free_bytes = 0;
 
@@ -367,7 +387,9 @@ static void storage_probe_space(void)
         size_t used = 0;
         if (esp_littlefs_info(STORAGE_INT_PARTITION, &total, &used) == ESP_OK) {
             const size_t freeb = (total > used) ? (total - used) : 0;
-            SYS_LOGI(TAG, "pinned partition: %u/%u KB used", (unsigned)(used / 1024),
+            /* DEBUG 而不是 INFO：这个函数现在被设置页的 5 秒定时器间接调用，
+             * 留 INFO 就是每 5 秒一行永远不变的串口输出。 */
+            SYS_LOGD(TAG, "pinned partition: %u/%u KB used", (unsigned)(used / 1024),
                      (unsigned)(total / 1024));
             if (freeb / 1024 < STORAGE_LOW_SPACE_KB) {
                 SYS_LOGW(TAG, "pinned partition low space: %u KB free",
@@ -571,10 +593,25 @@ static void storage_recover_tree(const char *dir, int depth)
     }
 
     char *names[STORAGE_SCAN_MAX];
+    bool is_dir[STORAGE_SCAN_MAX];
     size_t count = 0;
     struct dirent *entry = NULL;
     while ((entry = readdir(d)) != NULL && count < STORAGE_SCAN_MAX) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        /*
+         * 这一层只关心两件事：子目录（要递归）和 .new/.bak（要收敛）。其余
+         * 文件连复制都不必 —— 卡上的 ai/rec_*.pcm 动辄几十个，每个原本要一次
+         * PSRAM 分配 + 一次 stat()，实测这两项就是开机 249 ms 里的大头。
+         *
+         * d_type 两个后端都填（fatfs vfs_fat.c 的 DT_DIR/DT_REG，littlefs
+         * esp_littlefs.c 同理），所以不用再 stat()。只有 DT_UNKNOWN 才保守地
+         * 当成「可能是目录」——opendir() 对普通文件只会返回 NULL，无害。
+         */
+        const bool subdir = (entry->d_type != DT_REG);
+        if (!subdir && !has_suffix(entry->d_name, STORAGE_SUFFIX_NEW) &&
+            !has_suffix(entry->d_name, STORAGE_SUFFIX_BAK)) {
             continue;
         }
         const size_t len = strlen(entry->d_name);
@@ -585,20 +622,21 @@ static void storage_recover_tree(const char *dir, int depth)
             break;
         }
         memcpy(copy, entry->d_name, len + 1);
+        is_dir[count] = subdir;
         names[count++] = copy;
     }
     closedir(d);
 
     /* 子目录先扫（.new/.bak 都在文件那一层，这里只是保持顺序稳定）。 */
     for (size_t i = 0; i < count; i++) {
+        if (!is_dir[i]) {
+            continue;
+        }
         char path[STORAGE_PATH_MAX];
         if (join_path(path, sizeof(path), dir, names[i]) != ESP_OK) {
             continue;
         }
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-            storage_recover_tree(path, depth + 1);
-        }
+        storage_recover_tree(path, depth + 1);
     }
 
     /* 先处理 .new 再处理 .bak：新内容优先，只有没有新内容时才用备份顶。 */
@@ -748,11 +786,6 @@ static void storage_migrate_cache_to_pinned(void)
             continue;
         }
 
-        size_t size = 0;
-        if (!file_exists(src, &size) || size == 0) {
-            continue;
-        }
-
         /*
          * 片内已经有同名文件时**不覆盖**：「两份哪一份更新」不是存储层能回答的
          * 问题——两个后端的文件时间戳都不可靠（LittleFS 不保留源文件时间戳），
@@ -760,8 +793,16 @@ static void storage_migrate_cache_to_pinned(void)
          * “更新”而留了旧的那份）。
          * 合并两份的判断交给有领域知识的 todo_manager：清单自己带 updated_at
          * 与 next_id，它知道哪一份更「新」。它选中的那一份会被写回片内。
+         *
+         * 这个判断放在 src 的 stat() **之前**：稳态（已经迁移过）下它是唯一
+         * 需要的系统调用；反过来写就是每次开机对每个 cache 文件多一次卡上查找。
          */
         if (file_exists(dst, NULL)) {
+            continue;
+        }
+
+        size_t size = 0;
+        if (!file_exists(src, &size) || size == 0) {
             continue;
         }
 
@@ -819,10 +860,16 @@ esp_err_t storage_manager_init(void)
         }
     }
 
+    /* 各阶段的耗时都记下来：storage 是开机账单里第二贵的一项（~400 ms），
+     * 不拆开就分不清是挂载、目录扫描还是 f_getfree 在花时间。 */
+    const int64_t t_start = esp_timer_get_time();
+
     /* SD 优先做存储根；片内 LittleFS 一定要挂上——它要么是存储根，
      * 要么是待办清单的固定落点（pinned）。 */
     const esp_err_t sd_err = storage_try_sd();
+    const int64_t t_sd = esp_timer_get_time();
     const esp_err_t int_err = storage_try_internal();
+    const int64_t t_int = esp_timer_get_time();
 
     if (sd_err != ESP_OK) {
         if (int_err != ESP_OK) {
@@ -854,18 +901,30 @@ esp_err_t storage_manager_init(void)
 
     storage_prepare_tree();
     storage_prepare_pinned_tree();
+    const int64_t t_tree = esp_timer_get_time();
 
     /* 启动恢复：把上次掉电留下的 .new / .bak 收敛回正式文件。 */
     storage_recover_tree(s_app_dir, 0);
     if (s_pinned_ready && strcmp(s_pinned_dir, s_app_dir) != 0) {
         storage_recover_tree(s_pinned_dir, 0);
     }
+    const int64_t t_recover = esp_timer_get_time();
 
     /* 升级兼容：把 SD 上的旧 cache 搬到片内。 */
     storage_migrate_cache_to_pinned();
+    const int64_t t_migrate = esp_timer_get_time();
 
     storage_probe_space();
+    const int64_t t_probe = esp_timer_get_time();
     storage_publish_status();
+
+    SYS_LOGI(TAG, "init phases: sd=%lld ms internal=%lld ms tree=%lld ms "
+                  "recover=%lld ms migrate=%lld ms probe=%lld ms total=%lld ms",
+             (long long)((t_sd - t_start) / 1000), (long long)((t_int - t_sd) / 1000),
+             (long long)((t_tree - t_int) / 1000), (long long)((t_recover - t_tree) / 1000),
+             (long long)((t_migrate - t_recover) / 1000),
+             (long long)((t_probe - t_migrate) / 1000),
+             (long long)((t_probe - t_start) / 1000));
 
     sys_event_post_to(STORAGE_EVENT, STORAGE_EVENT_MOUNTED, s_root, strlen(s_root) + 1);
     sys_events_post(SYS_EVENT_STORAGE_READY, NULL, 0);

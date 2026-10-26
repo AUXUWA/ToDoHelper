@@ -12,6 +12,94 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.2.2] — 2026-10-26
+
+**性能：开机 4.22 s → 3.61 s（−14.4%）；字库不再每次开机读一遍 SD 卡；顺带修掉烧录脚本写错地址的 P0。**
+（PATCH：没有新功能/新页面，没有路由、存储格式、NVS 语义变化）
+
+### 开机：字库改由 assets 分区零拷贝提供（−419 ms，−1.25 MB PSRAM）
+
+- **证据**：每次开机都打一行 `font in RAM: 1249540 bytes, read in 429 ms` —— 1.25 MB 的
+  TTF 从 SD 卡读进 PSRAM，占整个 `app_main` 的 17%。而这份文件跟固件是同一份，
+  内容从没变过。
+- **做法**：把 `components/ui_core/fonts/ui_cjk.ttf` 在**构建期**staging 进 assets 分区
+  （`components/ui_assets/CMakeLists.txt`，仓库里不重复存一份 1.25 MB 的 TTF），
+  新增 `ui_assets_blob()` 直接返回 mmap 后的 flash 指针；`main` 在 `ui_core_init()` 前
+  调 `ui_fonts_set_builtin_blob()`，`ui_fonts` 把它登记进既有的 `/ramfont` VFS ——
+  **不拷贝、不分配、不读卡**。
+- **兼容**：卡片上用户自己换的字体仍然优先（大小与内置副本不同即视为「用户替换」）；
+  OTA 只写 app 槽位、不会更新 assets，所以老分区上没有这份 TTF 时自动回落到原来的
+  「SD → PSRAM」路径，功能不变。
+- **实测**：429 ms → **10.8 ms**；`bench_font_ram.py` 的单字光栅成本仍是 **614 µs**
+  （v1.12.0 引入字库进内存时的基线），即「从 flash 映射读」和「从 PSRAM 读」在这个
+  访问模式下等价 —— 省掉的是拷贝，不是光栅速度。
+
+### 开机：掉电恢复扫描不再逐项 `stat()`（−139 ms）
+
+- **证据**：新增的相位计时把 storage 的 401 ms 拆开：
+  `sd=84 internal=5 tree=65 recover=220 migrate=10 probe=12`。`recover` 只要「子目录」
+  和 `.new/.bak`，却给每个普通文件都做了一次 PSRAM 分配 + 一次 FAT `stat()`
+  （卡上 `ai/rec_*.pcm` 这类文件几十个）。
+- **做法**：用 `readdir()` 的 `d_type`（FATFS 与 LittleFS 都填）先过滤，
+  只保留目录与协议临时件；`DT_UNKNOWN` 仍保守递归。`recover` 220 → **85 ms**，
+  storage 401 → **262 ms**。同一窗口里还把 migrate 的「目标已存在」判断提到 src 的
+  `stat()` 之前（稳态少一次卡访问）。
+- 相位计时保留为一行 INFO（`storage: init phases: ...`），下次再查开机账单不用重新插桩。
+
+### 开机：交棒不再被无关的异步日志推迟（最坏 −700 ms，本次 −195 ms）
+
+- **证据**：`wait_for_boot_log()` 每次轮询都重读「最新一行」，于是等待窗口里任何异步日志
+  （WiFi `state -> disconnected`、天气刷新失败）都会重新计时；上限是 1000 ms，
+  也就是**纯等**。两次实测同一份固件：带一条 WiFi 日志 3807 ms，不带 3530 ms。
+- **做法**：进入等待时采样一次「当前最新一行」的时间戳，等它够 300 ms 即可
+  （splash 每 250 ms 重绘一次，足够画出来）。异步日志不再影响交棒时刻。
+
+### 修：`tools/flash.ps1` 烧的是 v1.10 时代的地址（P0，刷完起不来）
+
+- 脚本里硬编码 `0x10000 build\todohelper.bin` 和 `build/mmap_build/ui/assets/assets.bin`
+  —— 前者是**单 factory 分区时代**的 app 偏移，在现在两槽分区上落在 otadata/phy_init 区；
+  后者是旧的产物目录。而且它只烧 4 个镜像（没有 model/assets 的新路径，也没有 otadata）。
+  按它烧完，设备不可启动，且 assets/model 全是旧的。
+- **做法**：改成读构建系统自己生成的 **`build/flash_args`**（偏移、文件清单、flash 参数
+  都在里面），烧录前再校验清单里的镜像都存在、app 仍装得进 OTA 槽位。921600 + stub 的
+  提速保留：6.1 MB 全量 **80.6 s**，`Hash of data verified`，重启后 `App version 2.2.2`。
+
+### 其它（都已上机验证）
+
+- `idle_face`：眼睛 / 瞳孔 / X 线的 `lv_obj_align()` 加位置脏检查。原来 30 Hz 每帧写
+  24 个样式属性（align+x+y），每个属性都 invalidate 两次并把整棵控件树标成 layout 脏
+  —— `lv_refr` 每帧因此重排全树；位置（整数像素）没变的帧现在一个字节都不写。
+- `http_reply_json()`：≤512 B 的响应改走栈缓冲，不再为每个响应 malloc 一份正文再 free。
+- `voice_service`：两处把整份 TTS 请求体（**含用户说的话**）打进串口的取证日志降为
+  DEBUG（那个 bug 2.2.1 已修）；`/api/v1/voice/speak` 的固定响应体不再建 cJSON 树。
+- `storage_free_bytes()`：空闲空间探测加 30 s TTL。`f_getfree()` 在脏挂载/无 FSInfo 时
+  会退化成整张 FAT 遍历，而它被设置页的 5 s 定时器在 **LVGL 锁内**调用
+  （AGENT.md 9.0.1.1 第 1 条）；pinned 分区那行每 5 秒重复的 INFO 降为 DEBUG。
+
+### Verified（真机 COM34，2026-10-26，WiFi 已连 192.168.137.138）
+
+| 项 | 2.2.1 | 2.2.2 |
+|---|---|---|
+| `boot complete`（串口时间戳） | 4218 ms | **3611 ms** |
+| 字库就绪（读 TTF） | 429 ms（SD→PSRAM 1.25 MB） | **10.8 ms**（mmap，零拷贝） |
+| storage init | 401 ms（recover 220 ms） | **262 ms**（recover 85 ms） |
+| PSRAM 空闲（开机后） | 7106 KB | **8257 KB** |
+| 单个新字光栅（`bench_font_ram.py`） | 614 µs | 614 µs（不变） |
+| 整屏重绘（`bench_glyphs.py`，含 22 ms 刷屏） | — | 23.2 ms |
+| 页面进出 2 轮后的内部堆 | — | 82.9 → 82.8 KB（无泄漏） |
+| app bin | 0x3c8ea0 | 0x3c9030（分区余量 0x16fd0，2%） |
+
+- `storage: init phases: sd=84 ms internal=5 ms tree=65 ms recover=85 ms migrate=8 ms probe=12 ms total=262 ms`
+- `font: 1249540 bytes served from the memory-mapped assets partition (10805 us, zero copy)`
+- 68 条路由在线（`/api/v1/device/status` 的 `routes`）；HTTP 全动词冒烟：
+  `GET/POST/PUT/DELETE /api/v1/todos` 与 404/405 全部返回正确 JSON（**这直接验证了
+  `http_reply_json()` 的栈缓冲改动**：404/405 走栈，列表/详情走堆，两条路径都对），
+  `version` 已是 `2.2.2`；0 panic / 0 wdt。
+- 内部 RAM（WiFi 已连、页面进出两轮后）`internal 74 KB / largest 16 KB / int-low 23 KB`。
+  **`largest` 只有 16 KB 是既有问题**：WiFi 连上后 lwIP/mDNS 拿走约 46 KB 连续块，
+  而 AGENT.md 9.0.3 说 WiFi PHY 重新使能要 ~30 KB —— 掉线重连在高负载下仍有风险，
+  本轮没动它（属于「连接后的连续块预算」，不是这次优化的回退）。
+
 ## [2.2.1] — 2026-10-25
 
 **新功能：上位机语音重构（子块化布局）+ 本地语音服务可关闭 + 语气/语言/断句。**

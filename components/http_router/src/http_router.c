@@ -335,8 +335,15 @@ esp_err_t http_reply_json(httpd_req_t *req, int status, const char *msg,
     const char *data = (data_json != NULL) ? data_json : "null";
     const int code = (status == 200 || status == 201) ? 0 : status;
 
+    /*
+     * 小响应（所有错误、确认、状态查询 —— 也就是 76 个调用点里的绝大多数）
+     * 走栈：它们本来就要在内部堆上 malloc 一份自己的正文、复制一遍、再 free，
+     * 而 httpd 任务栈有 6 KB，这里只是一层很浅的调用。大响应照旧用堆。
+     */
     const size_t needed = strlen(safe_msg) + strlen(data) + 64;
-    char *body = malloc(needed);
+    char small_body[512];
+    const bool on_stack = (needed <= sizeof(small_body));
+    char *body = on_stack ? small_body : malloc(needed);
     if (body == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -350,8 +357,10 @@ esp_err_t http_reply_json(httpd_req_t *req, int status, const char *msg,
     snprintf(status_str, sizeof(status_str), "%d", status);
     httpd_resp_set_status(req, status_str);
 
-    const esp_err_t err = httpd_resp_send(req, body, strlen(body));
-    free(body);
+    const esp_err_t err = httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    if (!on_stack) {
+        free(body);
+    }
     return err;
 }
 
