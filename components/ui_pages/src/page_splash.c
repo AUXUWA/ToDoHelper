@@ -461,7 +461,9 @@ static esp_err_t splash_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(s_log_box, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_log_box, UI_CARD_RADIUS, 0);
     lv_obj_set_style_pad_all(s_log_box, UI_CARD_PAD, 0);
-    lv_obj_set_style_border_width(s_log_box, 0, 0);
+    lv_obj_set_style_border_width(s_log_box, 1, 0);
+    lv_obj_set_style_border_color(s_log_box, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_opa(s_log_box, LV_OPA_COVER, 0);
     lv_obj_set_scroll_dir(s_log_box, LV_DIR_VER);
     lv_obj_add_flag(s_log_box, LV_OBJ_FLAG_SCROLLABLE);
 

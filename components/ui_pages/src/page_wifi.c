@@ -326,9 +326,11 @@ static bool row_create(size_t slot)
     }
     lv_obj_set_width(row, LV_PCT(100));
     lv_obj_set_height(row, UI_LIST_ROW_HEIGHT);
-    lv_obj_set_style_bg_color(row, UI_COLOR_SURFACE, 0);
-    lv_obj_set_style_radius(row, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_pad_hor(row, 14, 0);
+    page_style_surface(row, UI_CARD_RADIUS - 2);
+    lv_obj_set_style_bg_color(row, UI_COLOR_SURFACE_ALT, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(row, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_hor(row, 16, 0);
+    lv_obj_set_style_pad_column(row, 12, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
@@ -350,6 +352,13 @@ static bool row_create(size_t slot)
     }
     lv_obj_set_style_text_font(meta, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(meta, UI_COLOR_TEXT_MUTED, 0);
+
+    lv_obj_t *chev = lv_label_create(row);
+    if (chev != NULL) {
+        lv_label_set_text(chev, LV_SYMBOL_RIGHT);
+        lv_obj_set_style_text_font(chev, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(chev, UI_COLOR_CHEVRON, 0);
+    }
 
     lv_obj_add_event_cb(row, ap_clicked_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)slot);
 
@@ -595,17 +604,20 @@ static esp_err_t wifi_create_scan_view(lv_obj_t *parent)
     lv_obj_set_height(scan, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(scan, 1);
     lv_obj_t *scan_label = lv_label_create(scan);
-    lv_label_set_text(scan_label, "重新扫描");
+    lv_label_set_text(scan_label, LV_SYMBOL_REFRESH "  重新扫描");
+    lv_obj_set_style_text_font(scan_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(scan_label);
+    page_style_button(scan, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
     lv_obj_add_event_cb(scan, scan_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *status = lv_button_create(bar);
     lv_obj_set_height(status, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(status, 1);
-    lv_obj_set_style_bg_color(status, UI_COLOR_SURFACE_ALT, 0);
     lv_obj_t *status_label = lv_label_create(status);
     lv_label_set_text(status_label, "连接状态");
+    lv_obj_set_style_text_font(status_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(status_label);
+    page_style_button(status, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, true);
     lv_obj_add_event_cb(status, open_status_cb, LV_EVENT_CLICKED, NULL);
 
     return ESP_OK;
@@ -659,6 +671,7 @@ static esp_err_t wifi_create_password_view(lv_obj_t *parent)
     lv_textarea_set_placeholder_text(s_pass_area, "密码（开放网络留空）");
     lv_obj_set_width(s_pass_area, LV_PCT(100));
     lv_obj_set_style_text_font(s_pass_area, ui_font(UI_FONT_BODY), 0);
+    page_style_textarea(s_pass_area);
 
     lv_obj_t *bar = lv_obj_create(s_view[WIFI_VIEW_PASSWORD]);
     lv_obj_remove_style_all(bar);
@@ -673,16 +686,19 @@ static esp_err_t wifi_create_password_view(lv_obj_t *parent)
     lv_obj_set_flex_grow(ok, 1);
     lv_obj_t *ok_label = lv_label_create(ok);
     lv_label_set_text(ok_label, "连接");
+    lv_obj_set_style_text_font(ok_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(ok_label);
+    page_style_button(ok, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
     lv_obj_add_event_cb(ok, connect_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *back = lv_button_create(bar);
     lv_obj_set_height(back, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(back, 1);
-    lv_obj_set_style_bg_color(back, UI_COLOR_SURFACE_ALT, 0);
     lv_obj_t *back_label = lv_label_create(back);
     lv_label_set_text(back_label, "返回列表");
+    lv_obj_set_style_text_font(back_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(back_label);
+    page_style_button(back, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, true);
     lv_obj_add_event_cb(back, pass_back_cb, LV_EVENT_CLICKED, NULL);
 
     /* Shared styling, so every keyboard in the app looks the same. */
@@ -762,36 +778,31 @@ static esp_err_t wifi_create_status_view(lv_obj_t *parent)
     lv_obj_t *disc = lv_button_create(bar);
     lv_obj_set_height(disc, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(disc, 1);
-    lv_obj_set_style_bg_color(disc, UI_COLOR_DANGER, 0);
     lv_obj_t *disc_label = lv_label_create(disc);
     lv_label_set_text(disc_label, "断开");
+    lv_obj_set_style_text_font(disc_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(disc_label);
+    page_style_button(disc, UI_COLOR_DANGER, UI_COLOR_DANGER, true);
     lv_obj_add_event_cb(disc, disconnect_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *back = lv_button_create(bar);
     lv_obj_set_height(back, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(back, 1);
-    lv_obj_set_style_bg_color(back, UI_COLOR_SURFACE_ALT, 0);
     lv_obj_t *back_label = lv_label_create(back);
     lv_label_set_text(back_label, "切换网络");
+    lv_obj_set_style_text_font(back_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(back_label);
+    page_style_button(back, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, true);
     lv_obj_add_event_cb(back, status_back_cb, LV_EVENT_CLICKED, NULL);
 
-    /*
-     * The escape hatch for a fixed address.
-     *
-     * A fixed address makes the web console's URL stop changing, but if the
-     * address is one the network does not route, the console can no longer be
-     * reached - and then the only way out is this button, on the device
-     * itself. So it lives here, not only in the web console.
-     */
     s_dhcp_button = lv_button_create(bar);
     lv_obj_set_height(s_dhcp_button, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(s_dhcp_button, 1);
-    lv_obj_set_style_bg_color(s_dhcp_button, UI_COLOR_SURFACE_ALT, 0);
     s_dhcp_label = lv_label_create(s_dhcp_button);
     lv_label_set_text(s_dhcp_label, "改回 DHCP");
+    lv_obj_set_style_text_font(s_dhcp_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(s_dhcp_label);
+    page_style_button(s_dhcp_button, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, true);
     lv_obj_add_event_cb(s_dhcp_button, dhcp_clicked_cb, LV_EVENT_CLICKED, NULL);
     /* Only shown when a fixed address is actually in use. */
     lv_obj_add_flag(s_dhcp_button, LV_OBJ_FLAG_HIDDEN);

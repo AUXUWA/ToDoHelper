@@ -31,6 +31,7 @@ extern const ui_page_t page_calendar;
 extern const ui_page_t page_word;
 extern const ui_page_t page_settings;
 extern const ui_page_t page_ai_chat;
+extern const ui_page_t page_focus;
 
 /**
  * @brief Select which todo the detail page should show.
@@ -69,6 +70,21 @@ lv_obj_t *page_back_button_create(lv_obj_t *parent);
 
 /** @brief Shared page header: title on the left, optional back button. */
 lv_obj_t *page_header_create(lv_obj_t *parent, const char *title);
+
+/**
+ * @brief Style a button in the unified dark-gallery design language.
+ *
+ * Removes default LVGL shadows, applies crisp 1 px hairline borders on dark
+ * buttons, subtle ruby outline styling on danger buttons, and obsidian text
+ * on crisp white primary CTAs.
+ */
+void page_style_button(lv_obj_t *btn, lv_color_t bg, lv_color_t fg, bool pill);
+
+/** @brief Style an lv_textarea to match the dark-gallery surface & border. */
+void page_style_textarea(lv_obj_t *ta);
+
+/** @brief Style a container as a dark-gallery hairline card surface. */
+void page_style_surface(lv_obj_t *obj, int32_t radius);
 
 /**
  * @brief Create an on-screen keyboard with the project's shared styling.

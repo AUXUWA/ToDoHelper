@@ -399,7 +399,19 @@ static lv_obj_t *add_slider(lv_obj_t *parent, const setting_slider_t *def)
 
     lv_obj_t *slider = lv_slider_create(row);
     lv_obj_set_flex_grow(slider, 1);
-    lv_obj_set_height(slider, 22);
+    lv_obj_set_height(slider, 10);
+    lv_obj_set_style_bg_color(slider, UI_COLOR_SURFACE_ALT, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(slider, UI_COLOR_PRIMARY, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(slider, UI_COLOR_PRIMARY, LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(slider, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_border_width(slider, 2, LV_PART_KNOB);
+    lv_obj_set_style_border_color(slider, UI_COLOR_BG, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(slider, 6, LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(slider, 0, LV_PART_KNOB);
     lv_slider_set_range(slider, def->min, def->max);
     lv_slider_set_value(slider, def->value, LV_ANIM_OFF);
     lv_obj_add_event_cb(slider, slider_changed_cb, LV_EVENT_VALUE_CHANGED, (void *)def);
@@ -785,12 +797,11 @@ static lv_obj_t *add_button(lv_obj_t *parent, const char *text, lv_event_cb_t cb
     lv_obj_t *btn = lv_button_create(parent);
     lv_obj_set_height(btn, UI_TOUCH_MIN);
     lv_obj_set_flex_grow(btn, 1);
-    lv_obj_set_style_bg_color(btn, color, 0);
     lv_obj_t *label = lv_label_create(btn);
     lv_label_set_text(label, text);
-    lv_obj_set_style_text_font(label, ui_font(UI_FONT_BODY), 0);
-    lv_obj_set_style_text_color(label, button_fg(color), 0);
+    lv_obj_set_style_text_font(label, ui_font(UI_FONT_SMALL), 0);
     lv_obj_center(label);
+    page_style_button(btn, color, button_fg(color), true);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)user_data);
     return btn;
 }
@@ -834,11 +845,7 @@ static void set_button_color(lv_obj_t *btn, lv_color_t color)
     if (btn == NULL) {
         return;
     }
-    lv_obj_set_style_bg_color(btn, color, 0);
-    lv_obj_t *label = lv_obj_get_child(btn, 0);
-    if (label != NULL) {
-        lv_obj_set_style_text_color(label, button_fg(color), 0);
-    }
+    page_style_button(btn, color, button_fg(color), true);
 }
 
 /** Change a button's caption, but only when it differs from the one on screen. */
@@ -1029,69 +1036,52 @@ static void reboot_cb(lv_event_t *e)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Cloud word book (continued)                                              */
+/* Self-maintained wordbook switcher                                         */
 /* ------------------------------------------------------------------------ */
 
-/** The worker finished: refresh the card in the LVGL task. */
-static void word_cloud_done_async(void *arg)
+static void word_book_cycle_done_async(void *arg)
 {
-    const bool enable = (arg != NULL);
+    char *msg = (char *)arg;
     refresh_word_card();
-    if (enable) {
-        ui_toast("已开启云端词库");
-    } else {
-        ui_toast("已关闭云端词库");
+    if (msg != NULL) {
+        ui_toast("%s", msg);
+        free(msg);
     }
 }
 
-static void word_cloud_worker(void *arg)
+static void word_book_cycle_worker(void *arg)
 {
-    const bool enable = (arg != NULL);
-
-    (void)word_set_cloud_mode(enable);
-    if (enable) {
-        /* Blocking TLS plus SD card writes - never in an LVGL callback. */
-        (void)word_cloud_refresh();
+    (void)arg;
+    word_book_info_t *books = calloc(16, sizeof(word_book_info_t));
+    size_t count = 0;
+    char *toast_msg = malloc(128);
+    if (books != NULL && word_list_books(books, 16, &count) == ESP_OK && count > 1) {
+        const char *cur = word_get_book();
+        size_t cur_i = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(books[i].name, cur) == 0) {
+                cur_i = i;
+                break;
+            }
+        }
+        const size_t next_i = (cur_i + 1) % count;
+        (void)word_set_book(books[next_i].name);
+        if (toast_msg != NULL) {
+            snprintf(toast_msg, 128, "已切换词书：%s", books[next_i].title);
+        }
+    } else if (toast_msg != NULL) {
+        snprintf(toast_msg, 128, "请在手机 App 或网页端上传更多词书");
     }
-
-    (void)ui_run_async(word_cloud_done_async, (void *)(uintptr_t)(enable ? 1 : 0));
+    free(books);
+    (void)ui_run_async(word_book_cycle_done_async, toast_msg);
     vTaskDelete(NULL);
 }
 
-/** The user confirmed the switch: hand the work to the worker thread. */
-static void word_cloud_confirm_cb(lv_event_t *e)
-{
-    /* The confirm button hands the message box over as its event user data
-     * (see ui_dialog_confirm); the payload rides on the box. */
-    lv_obj_t *mbox = (lv_obj_t *)lv_event_get_user_data(e);
-    if (mbox == NULL) {
-        return;
-    }
-    const bool enable = (lv_obj_get_user_data(mbox) != NULL);
-
-    /* Do the work first, close the box afterwards: lv_msgbox_close() deletes
-     * the box synchronously and LVGL then drops the rest of this click. */
-    if (xTaskCreate(word_cloud_worker, "th_word_mode", 6144,
-                    (void *)(uintptr_t)(enable ? 1 : 0), 3, NULL) != pdPASS) {
-        ui_toast("操作失败：无法创建任务");
-    }
-
-    lv_msgbox_close(mbox);
-}
-
-static void word_cloud_toggle_cb(lv_event_t *e)
+static void word_book_cycle_cb(lv_event_t *e)
 {
     (void)e;
-    const bool enable = !word_cloud_mode();
-
-    lv_obj_t *mbox = ui_dialog_confirm(
-        enable ? "开启云端词库" : "关闭云端词库",
-        enable ? "将从墨墨账号拉取今天的单词（需要联网）。确定开启？"
-               : "将改用本地词书。确定关闭？",
-        enable ? "开启" : "关闭", "取消",
-        word_cloud_confirm_cb, (void *)(uintptr_t)(enable ? 1 : 0));
-    if (mbox == NULL) {
-        ui_toast("无法打开确认框");
+    if (xTaskCreate(word_book_cycle_worker, "th_book_sw", 4096, NULL, 3, NULL) != pdPASS) {
+        ui_toast("切换失败：内存不足");
     }
 }
 
@@ -1232,21 +1222,19 @@ static void refresh_word_card(void)
     }
 
     label_set_cached(s_word_book_label, s_word_book_text, sizeof(s_word_book_text),
-                     word_get_book());
+                     word_get_book_title());
 
-    /* word_cloud_mode() is false while no cloud account is configured, so this
-     * shows the state that is actually in effect. */
     set_button_text(s_word_cloud_btn, s_word_cloud_text, sizeof(s_word_cloud_text),
-                    word_cloud_mode() ? "云端词库：开" : "云端词库：关");
+                    "切换下一本词书");
 
     word_stats_t stats;
     char text[96];
     if (word_stats(&stats) == ESP_OK) {
-        snprintf(text, sizeof(text), "已学 %u · 模糊 %u · 掌握 %u · 未记住 %u",
-                 (unsigned)stats.learned, (unsigned)stats.fuzzy_total,
-                 (unsigned)stats.known_total, (unsigned)stats.unknown_total);
+        snprintf(text, sizeof(text), "共 %u 词 · 掌握 %u · 生词本 %u · 每日新词 %u",
+                 (unsigned)stats.total, (unsigned)stats.learned,
+                 (unsigned)stats.notebook_count, (unsigned)word_get_daily_count());
     } else {
-        snprintf(text, sizeof(text), "学习统计暂不可用");
+        snprintf(text, sizeof(text), "词库载入中…");
     }
     label_set_cached(s_word_stats_label, s_word_stats_text, sizeof(s_word_stats_text), text);
 }
@@ -1405,6 +1393,9 @@ static int32_t s_scroll_y;
  * 如果留着，下一次重建时 label_set_cached() 会认为「文字没变」而跳过写入，
  * 新建的标签就一直是空的。所以销毁时必须一起清掉。
  */
+static lv_obj_t *s_night_toggle_btn;
+static lv_obj_t *s_night_brt_btn;
+
 static void settings_state_reset(void)
 {
     s_ai_key_label = NULL;
@@ -1427,6 +1418,8 @@ static void settings_state_reset(void)
 
     s_auth_label = NULL;
     s_url_label = NULL;
+    s_night_toggle_btn = NULL;
+    s_night_brt_btn = NULL;
 
     /* 滑块：控件没了，句柄也必须清掉，否则 settings_tick() 会去读野指针。 */
     s_slider_count = 0;
@@ -1500,6 +1493,59 @@ static setting_slider_t s_idle_timeout = {
  * 顺序、标题、每一行的键值、字体、颜色、间距都跟改动前一字不差 ——
  * 这一轮只改「什么时候建、什么时候拆」。
  */
+static void night_buttons_sync(void)
+{
+    const bool en = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
+    const int32_t brt = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    if (s_night_toggle_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_night_toggle_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text(l, en ? "夜间护眼 23-07：开" : "夜间护眼 23-07：关");
+        }
+        page_style_button(s_night_toggle_btn,
+                          en ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT,
+                          en ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT,
+                          true);
+        if (l != NULL) {
+            lv_obj_set_style_text_color(l, en ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT, 0);
+        }
+    }
+    if (s_night_brt_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_night_brt_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text_fmt(l, "夜间亮度：%ld%%", (long)brt);
+        }
+    }
+}
+
+static void night_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    const bool next = !sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
+    (void)sys_config_set_bool(SYS_KEY_NIGHT_EN, next);
+    ui_night_mode_refresh();
+    night_buttons_sync();
+    ui_toast(next ? "已开启夜间自动护眼 (23:00-07:00)" : "已关闭夜间自动护眼");
+}
+
+static void night_brt_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    static const int32_t steps[] = { 10, 20, 35, 50 };
+    const int32_t cur = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    int32_t next = steps[0];
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i] > cur) {
+            next = steps[i];
+            break;
+        }
+    }
+    (void)sys_config_set_i32(SYS_KEY_NIGHT_BRT, next);
+    ui_night_mode_refresh();
+    night_buttons_sync();
+    ui_toast("夜间亮度已设为 %ld%%", (long)next);
+}
+
 static esp_err_t settings_content_build(lv_obj_t *parent)
 {
     /* 上一次建到一半失败时留下的卡片先清掉，免得叠出两套。 */
@@ -1536,6 +1582,13 @@ static esp_err_t settings_content_build(lv_obj_t *parent)
         s_slider_values[s_slider_count] = (slider != NULL) ? lv_obj_get_user_data(slider) : NULL;
         s_slider_count++;
     }
+
+    lv_obj_t *night_row = add_row(display);
+    s_night_toggle_btn = add_button(night_row, "夜间护眼 23-07：关", night_toggle_cb,
+                                    NULL, UI_COLOR_SURFACE_ALT);
+    s_night_brt_btn = add_button(night_row, "夜间亮度：20%", night_brt_cycle_cb,
+                                 NULL, UI_COLOR_SURFACE_ALT);
+    night_buttons_sync();
 
     /* ---- AI ---- */
     lv_obj_t *ai_body = NULL;
@@ -1658,9 +1711,8 @@ static esp_err_t settings_content_build(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_word_book_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_set_style_text_color(s_word_book_label, UI_COLOR_PRIMARY, 0);
 
-    /* Cloud book switch: switching pulls a new queue, so it asks first. */
     lv_obj_t *cloud_row = add_row(word_card);
-    s_word_cloud_btn = add_button(cloud_row, "云端词库：关", word_cloud_toggle_cb,
+    s_word_cloud_btn = add_button(cloud_row, "切换下一本词书", word_book_cycle_cb,
                                   NULL, UI_COLOR_SURFACE_ALT);
 
     lv_obj_t *word_row = add_row(word_card);

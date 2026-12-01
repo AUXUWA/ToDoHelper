@@ -6,7 +6,14 @@
 
 #include "ui_pages.h"
 
+#include <stdio.h>
+#include <string.h>
+
+#include "focus_service.h"
 #include "pages_internal.h"
+#include "th_bsp.h"
+#include "todo_manager.h"
+#include "word_service.h"
 
 /**
  * The page table.
@@ -26,7 +33,207 @@ static const ui_page_t *const s_pages[] = {
     &page_word,
     &page_ai_chat,
     &page_settings,
+    &page_focus,
 };
+
+/* ------------------------------------------------------------------------ */
+/* Global due-reminder & focus-completed modal alerts                        */
+/* ------------------------------------------------------------------------ */
+
+static lv_obj_t *s_alert_overlay;
+static uint32_t s_alert_todo_id;
+
+static void alert_close(void)
+{
+    if (s_alert_overlay != NULL) {
+        lv_obj_delete(s_alert_overlay);
+        s_alert_overlay = NULL;
+    }
+    s_alert_todo_id = 0;
+}
+
+static void alert_dismiss_cb(lv_event_t *e)
+{
+    (void)e;
+    (void)th_bsp_led_set(TH_BSP_LED_OFF);
+    alert_close();
+}
+
+static void alert_done_todo_cb(lv_event_t *e)
+{
+    (void)e;
+    const uint32_t id = s_alert_todo_id;
+    alert_close();
+    if (id > 0) {
+        if (todo_set_done(id, true) == ESP_OK) {
+            ui_toast("已完成待办 #%lu", (unsigned long)id);
+        }
+    }
+}
+
+static void alert_snooze_cb(lv_event_t *e)
+{
+    (void)e;
+    const uint32_t id = s_alert_todo_id;
+    alert_close();
+    if (id > 0) {
+        if (todo_snooze(id, 15) == ESP_OK) {
+            ui_toast("已延后 15 分钟提醒");
+        }
+    }
+}
+
+static void alert_start_break_cb(lv_event_t *e)
+{
+    (void)e;
+    alert_close();
+    (void)focus_start(0, FOCUS_PHASE_BREAK, 0, "短休息");
+    (void)ui_page_switch(UI_PAGE_FOCUS);
+}
+
+static lv_obj_t *alert_card_begin(const char *eyebrow, const char *title, const char *body,
+                                  lv_color_t accent)
+{
+    alert_close();
+
+    lv_obj_t *ov = lv_obj_create(lv_layer_top());
+    if (ov == NULL) {
+        return NULL;
+    }
+    lv_obj_remove_style_all(ov);
+    lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(ov, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(ov, LV_OPA_70, 0);
+    lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);
+    s_alert_overlay = ov;
+
+    lv_obj_t *card = lv_obj_create(ov);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_width(card, 480);
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    page_style_surface(card, UI_CARD_RADIUS + 2);
+    lv_obj_set_style_border_color(card, accent, 0);
+    lv_obj_set_style_pad_all(card, 22, 0);
+    lv_obj_set_style_pad_row(card, 12, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(card);
+
+    lv_obj_t *eb = lv_label_create(card);
+    lv_label_set_text(eb, eyebrow);
+    lv_obj_set_style_text_font(eb, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(eb, accent, 0);
+
+    lv_obj_t *tl = lv_label_create(card);
+    lv_label_set_text(tl, title);
+    lv_obj_set_width(tl, LV_PCT(100));
+    lv_label_set_long_mode(tl, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(tl, ui_font(UI_FONT_TITLE), 0);
+    lv_obj_set_style_text_color(tl, UI_COLOR_TEXT, 0);
+
+    if (body != NULL && body[0] != '\0') {
+        lv_obj_t *bl = lv_label_create(card);
+        lv_label_set_text(bl, body);
+        lv_obj_set_width(bl, LV_PCT(100));
+        lv_label_set_long_mode(bl, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_font(bl, ui_font(UI_FONT_BODY), 0);
+        lv_obj_set_style_text_color(bl, UI_COLOR_TEXT_SUB, 0);
+    }
+
+    lv_obj_t *row = lv_obj_create(card);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(row, 10, 0);
+    lv_obj_set_style_pad_top(row, 6, 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    return row;
+}
+
+static void alert_add_btn(lv_obj_t *row, const char *text, lv_color_t bg, lv_color_t fg,
+                          lv_event_cb_t cb)
+{
+    lv_obj_t *btn = lv_button_create(row);
+    lv_obj_set_height(btn, UI_TOUCH_MIN);
+    lv_obj_set_flex_grow(btn, 1);
+    page_style_button(btn, bg, fg, true);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(lbl, fg, 0);
+    lv_obj_center(lbl);
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+}
+
+static esp_err_t on_todo_due_reminder(int32_t event_id, void *data)
+{
+    (void)event_id;
+    const todo_reminder_t *rem = (const todo_reminder_t *)data;
+    if (rem == NULL) {
+        return ESP_OK;
+    }
+    if (ui_night_mode_is_quiet()) {
+        ui_toast("待办到期：%s", rem->title);
+        return ESP_OK;
+    }
+
+    lv_obj_t *row = alert_card_begin("待办到期提醒", rem->title,
+                                     "任务已到设定时间，可直接勾选或延后。",
+                                     UI_COLOR_WARNING);
+    if (row == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_alert_todo_id = rem->id;
+    alert_add_btn(row, "已完成", UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, alert_done_todo_cb);
+    alert_add_btn(row, "延后 15 分", UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, alert_snooze_cb);
+    alert_add_btn(row, "知道了", UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB, alert_dismiss_cb);
+    return ESP_OK;
+}
+
+static esp_err_t on_focus_completed(int32_t event_id, void *data)
+{
+    (void)event_id;
+    const focus_completed_t *done = (const focus_completed_t *)data;
+    if (done == NULL) {
+        return ESP_OK;
+    }
+
+    char body[128];
+    if (done->was_work) {
+        snprintf(body, sizeof(body), "已完成 %u 分钟专注（%s），休息一下吧！",
+                 (unsigned)done->minutes, done->label[0] ? done->label : "专注时光");
+    } else {
+        snprintf(body, sizeof(body), "短休息结束（%u 分钟），准备好继续专注了吗？",
+                 (unsigned)done->minutes);
+    }
+
+    lv_obj_t *row = alert_card_begin(done->was_work ? "番茄专注完成" : "休息结束",
+                                     done->was_work ? "太棒了，专注达成" : "回到工作节奏",
+                                     body, UI_COLOR_SUCCESS);
+    if (row == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_alert_todo_id = done->todo_id;
+    if (done->was_work && done->todo_id > 0) {
+        alert_add_btn(row, "勾完待办", UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, alert_done_todo_cb);
+    }
+    if (done->was_work) {
+        alert_add_btn(row, "开始休息", UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, alert_start_break_cb);
+    }
+    alert_add_btn(row, "好的", done->was_work ? UI_COLOR_SURFACE_ALT : UI_COLOR_PRIMARY,
+                  done->was_work ? UI_COLOR_TEXT_SUB : UI_COLOR_ON_PRIMARY, alert_dismiss_cb);
+    return ESP_OK;
+}
+
+static esp_err_t on_word_card_pushed(int32_t event_id, void *data)
+{
+    (void)event_id;
+    (void)data;
+    th_bsp_report_activity();
+    (void)ui_page_switch(UI_PAGE_WORD);
+    return ESP_OK;
+}
 
 esp_err_t ui_pages_init(void)
 {
@@ -37,5 +244,14 @@ esp_err_t ui_pages_init(void)
         table[i] = *s_pages[i];
     }
 
-    return ui_page_register(table, count);
+    esp_err_t err = ui_page_register(table, count);
+    if (err == ESP_OK) {
+        (void)ui_event_subscribe(TODO_EVENT, TODO_EVENT_DUE_REMINDER,
+                                 sizeof(todo_reminder_t), on_todo_due_reminder);
+        (void)ui_event_subscribe(FOCUS_EVENT, FOCUS_EVENT_COMPLETED,
+                                 sizeof(focus_completed_t), on_focus_completed);
+        (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_CARD_PUSHED,
+                                 sizeof(bool), on_word_card_pushed);
+    }
+    return err;
 }

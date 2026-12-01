@@ -66,10 +66,10 @@ lv_obj_t *ui_keyboard_create(lv_obj_t *parent, lv_obj_t *textarea)
     lv_obj_set_style_radius(keyboard, 6, LV_PART_ITEMS);
     /* Pressed feedback in the accent colour. */
     lv_obj_set_style_bg_color(keyboard, UI_COLOR_PRIMARY, LV_PART_ITEMS | LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(keyboard, lv_color_white(), LV_PART_ITEMS | LV_STATE_PRESSED);
+    lv_obj_set_style_text_color(keyboard, UI_COLOR_ON_PRIMARY, LV_PART_ITEMS | LV_STATE_PRESSED);
     /* Checked keys are the sticky ones (shift / layout switch). */
     lv_obj_set_style_bg_color(keyboard, UI_COLOR_PRIMARY, LV_PART_ITEMS | LV_STATE_CHECKED);
-    lv_obj_set_style_text_color(keyboard, lv_color_white(), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(keyboard, UI_COLOR_ON_PRIMARY, LV_PART_ITEMS | LV_STATE_CHECKED);
     /* The text area being typed into. */
     lv_obj_set_style_bg_color(keyboard, UI_COLOR_BG, LV_PART_ITEMS | LV_STATE_FOCUSED);
     lv_obj_set_style_text_color(keyboard, UI_COLOR_TEXT, LV_PART_ITEMS | LV_STATE_FOCUSED);
@@ -87,14 +87,20 @@ lv_obj_t *page_back_button_create(lv_obj_t *parent)
 
     lv_obj_set_height(btn, UI_TOUCH_MIN);
     lv_obj_set_width(btn, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(btn, UI_COLOR_SURFACE_ALT, 0);
-    lv_obj_set_style_radius(btn, UI_CARD_RADIUS, 0);
+    lv_obj_set_style_bg_color(btn, UI_COLOR_SURFACE, 0);
+    lv_obj_set_style_bg_color(btn, UI_COLOR_SURFACE_ALT, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_color(btn, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+    lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_pad_hor(btn, 16, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
 
     lv_obj_t *label = lv_label_create(btn);
-    lv_label_set_text(label, "返回");
-    lv_obj_set_style_text_font(label, ui_font(UI_FONT_BODY), 0);
+    lv_label_set_text(label, LV_SYMBOL_LEFT " 返回");
+    lv_obj_set_style_text_font(label, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(label, UI_COLOR_TEXT, 0);
     lv_obj_center(label);
 
@@ -128,6 +134,86 @@ lv_obj_t *page_header_create(lv_obj_t *parent, const char *title)
     return row;
 }
 
+void page_style_surface(lv_obj_t *obj, int32_t radius)
+{
+    if (obj == NULL) {
+        return;
+    }
+    lv_obj_set_style_bg_color(obj, UI_COLOR_SURFACE, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_border_color(obj, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(obj, radius, 0);
+    lv_obj_set_style_shadow_width(obj, 0, 0);
+}
+
+void page_style_button(lv_obj_t *btn, lv_color_t bg, lv_color_t fg, bool pill)
+{
+    if (btn == NULL) {
+        return;
+    }
+
+    const bool is_danger = lv_color_eq(bg, UI_COLOR_DANGER);
+    const bool is_primary = lv_color_eq(bg, UI_COLOR_PRIMARY);
+    const bool is_dark = lv_color_eq(bg, UI_COLOR_SURFACE) ||
+                         lv_color_eq(bg, UI_COLOR_SURFACE_ALT) ||
+                         lv_color_eq(bg, UI_COLOR_PILL_BG);
+
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_style_radius(btn, pill ? LV_RADIUS_CIRCLE : (UI_CARD_RADIUS - 4), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+
+    if (is_danger) {
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0x231417), 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0x361B20), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, UI_COLOR_DANGER, 0);
+        lv_obj_set_style_border_opa(btn, LV_OPA_70, 0);
+        fg = UI_COLOR_DANGER;
+    } else if (is_primary) {
+        lv_obj_set_style_bg_color(btn, UI_COLOR_PRIMARY, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0xD4D4D8), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(btn, 0, 0);
+        fg = UI_COLOR_ON_PRIMARY;
+    } else if (is_dark) {
+        lv_obj_set_style_bg_color(btn, bg, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0x26262E), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, UI_COLOR_BORDER, 0);
+        lv_obj_set_style_border_color(btn, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+        lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
+    } else {
+        lv_obj_set_style_bg_color(btn, bg, 0);
+        lv_obj_set_style_border_width(btn, 0, 0);
+    }
+
+    lv_obj_set_style_text_color(btn, fg, 0);
+    lv_obj_t *label = lv_obj_get_child(btn, 0);
+    if (label != NULL) {
+        lv_obj_set_style_text_color(label, fg, 0);
+    }
+}
+
+void page_style_textarea(lv_obj_t *ta)
+{
+    if (ta == NULL) {
+        return;
+    }
+    lv_obj_set_style_bg_color(ta, UI_COLOR_SURFACE, 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_border_color(ta, UI_COLOR_BORDER_STRONG, 0);
+    lv_obj_set_style_border_color(ta, UI_COLOR_PRIMARY, LV_STATE_FOCUSED);
+    lv_obj_set_style_border_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(ta, UI_CARD_RADIUS - 4, 0);
+    lv_obj_set_style_pad_hor(ta, 14, 0);
+    lv_obj_set_style_pad_ver(ta, 10, 0);
+    lv_obj_set_style_text_color(ta, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_text_color(ta, UI_COLOR_TEXT_MUTED, LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_style_border_color(ta, UI_COLOR_PRIMARY, LV_PART_CURSOR | LV_STATE_FOCUSED);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Home tiles                                                                */
 /* ------------------------------------------------------------------------- */
@@ -142,7 +228,12 @@ lv_obj_t *page_tile_create(lv_obj_t *parent, const char *title, const char *subt
 
     lv_obj_set_height(tile, 118);
     lv_obj_set_style_bg_color(tile, UI_COLOR_SURFACE, 0);
+    lv_obj_set_style_bg_color(tile, UI_COLOR_SURFACE_ALT, LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(tile, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(tile, 1, 0);
+    lv_obj_set_style_border_color(tile, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_color(tile, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+    lv_obj_set_style_border_opa(tile, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(tile, UI_CARD_RADIUS, 0);
     lv_obj_set_style_pad_all(tile, 14, 0);
     lv_obj_set_style_pad_row(tile, 6, 0);

@@ -54,6 +54,7 @@
 
 #include "pages_internal.h"
 
+#include "focus_service.h"
 #include "todo_manager.h"
 
 static const char *TAG = "page_todo";
@@ -519,10 +520,10 @@ static bool row_create(const todo_item_t *item, size_t slot)
     lv_obj_set_width(row, LV_PCT(100));
     lv_obj_set_height(row, LV_SIZE_CONTENT);
     lv_obj_set_style_min_height(row, UI_LIST_ROW_HEIGHT, 0);
-    lv_obj_set_style_bg_color(row, UI_COLOR_SURFACE, 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(row, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_pad_hor(row, 12, 0);
+    page_style_surface(row, UI_CARD_RADIUS - 2);
+    lv_obj_set_style_bg_color(row, UI_COLOR_SURFACE_ALT, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(row, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_hor(row, 14, 0);
     lv_obj_set_style_pad_ver(row, 6, 0);
     lv_obj_set_style_pad_column(row, 10, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -530,21 +531,19 @@ static bool row_create(const todo_item_t *item, size_t slot)
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 优先级色条：纯色小方块，零位图。普通优先级是不着色的透明占位。 */
+    /* 优先级色条：细长精致竖条，零位图。普通优先级是透明占位。 */
     prio = lv_obj_create(row);
     if (prio == NULL) {
         goto fail;
     }
     r->prio = prio;
     lv_obj_remove_style_all(prio);
-    lv_obj_set_size(prio, 8, 24);
+    lv_obj_set_size(prio, 4, 26);
     lv_obj_set_style_radius(prio, 2, 0);
     lv_obj_set_style_bg_opa(prio, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(prio, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* The checkbox *is* a control: marking a todo done is one tap.
-     * 44x44 (UI_TOUCH_MIN)：34x34 时手指落在下缘会滑到标题上，变成
-     * 「打开详情页」而不是勾选。 */
+    /* Dark-gallery styled 44x44 checkbox (replaces default LVGL blue). */
     checkbox = lv_checkbox_create(row);
     if (checkbox == NULL) {
         goto fail;
@@ -552,6 +551,14 @@ static bool row_create(const todo_item_t *item, size_t slot)
     r->checkbox = checkbox;
     lv_checkbox_set_text(checkbox, "");
     lv_obj_set_size(checkbox, UI_TOUCH_MIN, UI_TOUCH_MIN);
+    lv_obj_set_style_bg_color(checkbox, UI_COLOR_PILL_BG, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(checkbox, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_border_width(checkbox, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_border_color(checkbox, UI_COLOR_BORDER_STRONG, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(checkbox, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(checkbox, UI_COLOR_PRIMARY, LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_border_color(checkbox, UI_COLOR_PRIMARY, LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_text_color(checkbox, UI_COLOR_ON_PRIMARY, LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_add_flag(checkbox, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(checkbox, row_toggle_cb, LV_EVENT_VALUE_CHANGED,
                         (void *)(uintptr_t)slot);
@@ -584,24 +591,21 @@ static bool row_create(const todo_item_t *item, size_t slot)
     lv_obj_set_style_text_font(badge, ui_font(UI_FONT_SMALL), 0);
     lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
 
-    /* 删除按钮：同样要 >= 44px（原来是 52x34）。 */
+    /* 删除按钮：同样要 >= 44px，采用暗红描边胶囊风格。 */
     del = lv_button_create(row);
     if (del == NULL) {
         goto fail;
     }
     r->del_row = del;
-    lv_obj_set_size(del, 52, UI_TOUCH_MIN);
-    lv_obj_set_style_bg_color(del, UI_COLOR_DANGER, 0);
-    lv_obj_set_style_radius(del, UI_CARD_RADIUS - 4, 0);
-    lv_obj_set_style_shadow_width(del, 0, 0);
+    lv_obj_set_size(del, 56, UI_TOUCH_MIN);
     del_label = lv_label_create(del);
     if (del_label == NULL) {
         goto fail;
     }
     lv_label_set_text(del_label, "删除");
     lv_obj_set_style_text_font(del_label, ui_font(UI_FONT_SMALL), 0);
-    lv_obj_set_style_text_color(del_label, UI_COLOR_ON_PRIMARY, 0);
     lv_obj_center(del_label);
+    page_style_button(del, UI_COLOR_DANGER, UI_COLOR_DANGER, true);
     lv_obj_add_event_cb(del, row_delete_cb, LV_EVENT_CLICKED,
                         (void *)(uintptr_t)slot);
 
@@ -951,20 +955,16 @@ static void render_stats(size_t shown)
 /** refresh() 在下面定义，但筛选按钮要调用它。 */
 static void refresh(void);
 
-/** 选中态用主色，未选中用次要面色 —— 一眼能看出当前在看哪一档。 */
+/** 选中态用纯白高对比胶囊，未选中用暗面 1px 细线胶囊。 */
 static void filter_chip_style(lv_obj_t *btn, bool selected)
 {
     if (btn == NULL) {
         return;
     }
-    lv_obj_set_style_bg_color(btn, selected ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-
-    lv_obj_t *label = lv_obj_get_child(btn, 0);
-    if (label != NULL) {
-        lv_obj_set_style_text_color(label,
-                                    selected ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_MUTED, 0);
-    }
+    page_style_button(btn,
+                      selected ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE,
+                      selected ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_SUB,
+                      true);
 }
 
 static void filter_tab_cb(lv_event_t *e)
@@ -1489,11 +1489,31 @@ static void detail_refresh(void)
     char due[32];
     due_text_format(item.due_ts, due, sizeof(due));
 
-    char meta[160];
-    snprintf(meta, sizeof(meta), "#%lu · %s · 优先级%s · %s · 到期 %s",
+    const char *rep = "";
+    if (item.repeat == TODO_REPEAT_DAILY) {
+        rep = " · 每日重复";
+    } else if (item.repeat == TODO_REPEAT_WEEKDAYS) {
+        rep = " · 工作日重复";
+    } else if (item.repeat == TODO_REPEAT_WEEKLY) {
+        rep = " · 每周重复";
+    }
+
+    char meta[192];
+    snprintf(meta, sizeof(meta), "#%lu · %s · 优先级%s%s · %s · 到期 %s",
              (unsigned long)item.id, item.done ? "已完成" : "未完成",
-             priority_name(item.priority), sync, due);
+             priority_name(item.priority), rep, sync, due);
     detail_set_text(s_detail_meta, meta);
+}
+
+static void detail_focus_cb(lv_event_t *e)
+{
+    (void)e;
+    todo_item_t item;
+    if (todo_get(s_detail_id, &item) != ESP_OK) {
+        return;
+    }
+    (void)focus_start(0, FOCUS_PHASE_WORK, item.id, item.title);
+    (void)ui_nav_push(UI_PAGE_FOCUS);
 }
 
 /**
@@ -1565,6 +1585,19 @@ static esp_err_t todo_detail_create(lv_obj_t *parent)
     /* 外壳：卡片（内容容器）只建一次。 */
     if (ui_card_create(parent, NULL, &s_detail_body) == NULL) {
         return ESP_ERR_NO_MEM;
+    }
+
+    lv_obj_t *focus_btn = lv_button_create(parent);
+    if (focus_btn != NULL) {
+        lv_obj_set_width(focus_btn, LV_PCT(100));
+        lv_obj_set_height(focus_btn, UI_TOUCH_MIN);
+        page_style_button(focus_btn, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
+        lv_obj_t *fl = lv_label_create(focus_btn);
+        lv_label_set_text(fl, "对此待办开启番茄专注");
+        lv_obj_set_style_text_font(fl, ui_font(UI_FONT_BODY), 0);
+        lv_obj_set_style_text_color(fl, UI_COLOR_ON_PRIMARY, 0);
+        lv_obj_center(fl);
+        lv_obj_add_event_cb(focus_btn, detail_focus_cb, LV_EVENT_CLICKED, NULL);
     }
 
     /* The "完成/取消 / 优先级 / 删除" bar used to live here; the detail page is

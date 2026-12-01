@@ -134,10 +134,16 @@ static lv_obj_t *bubble_create(bool from_user, lv_obj_t **out_label)
     lv_obj_remove_style_all(bubble);
     lv_obj_set_width(bubble, LV_PCT(78));
     lv_obj_set_height(bubble, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(bubble, from_user ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT, 0);
-    lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, 0);
+    if (from_user) {
+        lv_obj_set_style_bg_color(bubble, UI_COLOR_PRIMARY, 0);
+        lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bubble, 0, 0);
+    } else {
+        page_style_surface(bubble, UI_CARD_RADIUS);
+    }
     lv_obj_set_style_radius(bubble, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_pad_all(bubble, 12, 0);
+    lv_obj_set_style_pad_hor(bubble, 16, 0);
+    lv_obj_set_style_pad_ver(bubble, 12, 0);
     lv_obj_remove_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
     /* Align left/right to make the speaker obvious without extra chrome. */
     lv_obj_set_style_align(bubble, from_user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, 0);
@@ -641,20 +647,26 @@ static void input_open(void)
     lv_textarea_set_placeholder_text(s_input_area, "输入问题（英文/数字；中文请用电脑网页）");
     lv_obj_set_flex_grow(s_input_area, 1);
     lv_obj_set_style_text_font(s_input_area, ui_font(UI_FONT_BODY), 0);
+    page_style_textarea(s_input_area);
 
     lv_obj_t *ok = lv_button_create(row);
     lv_obj_set_height(ok, UI_TOUCH_MIN);
+    lv_obj_set_style_pad_hor(ok, 18, 0);
     lv_obj_t *ok_label = lv_label_create(ok);
     lv_label_set_text(ok_label, "发送");
+    lv_obj_set_style_text_font(ok_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(ok_label);
+    page_style_button(ok, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
     lv_obj_add_event_cb(ok, input_submit_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *cancel = lv_button_create(row);
     lv_obj_set_height(cancel, UI_TOUCH_MIN);
-    lv_obj_set_style_bg_color(cancel, UI_COLOR_SURFACE_ALT, 0);
+    lv_obj_set_style_pad_hor(cancel, 18, 0);
     lv_obj_t *cancel_label = lv_label_create(cancel);
     lv_label_set_text(cancel_label, "取消");
+    lv_obj_set_style_text_font(cancel_label, ui_font(UI_FONT_BODY), 0);
     lv_obj_center(cancel_label);
+    page_style_button(cancel, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT, true);
     lv_obj_add_event_cb(cancel, input_cancel_cb, LV_EVENT_CLICKED, NULL);
 
     (void)ui_keyboard_create(s_input_overlay, s_input_area);
@@ -917,11 +929,11 @@ static esp_err_t ai_chat_create(lv_obj_t *parent)
         lv_obj_t *btn = lv_button_create(bar);
         lv_obj_set_height(btn, UI_TOUCH_MIN);
         lv_obj_set_flex_grow(btn, 1);
-        lv_obj_set_style_bg_color(btn, buttons[i].color, 0);
         lv_obj_t *label = lv_label_create(btn);
         lv_label_set_text(label, buttons[i].text);
-        lv_obj_set_style_text_font(label, ui_font(UI_FONT_BODY), 0);
+        lv_obj_set_style_text_font(label, ui_font(UI_FONT_SMALL), 0);
         lv_obj_center(label);
+        page_style_button(btn, buttons[i].color, UI_COLOR_TEXT, true);
         lv_obj_add_event_cb(btn, buttons[i].cb, LV_EVENT_CLICKED, NULL);
     }
 

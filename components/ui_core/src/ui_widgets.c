@@ -34,6 +34,9 @@ lv_obj_t *ui_card_create(lv_obj_t *parent, const char *title, lv_obj_t **out_bod
     lv_obj_set_height(card, LV_SIZE_CONTENT);
     lv_obj_set_style_bg_color(card, UI_COLOR_SURFACE, 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(card, UI_CARD_RADIUS, 0);
     lv_obj_set_style_pad_all(card, UI_CARD_PAD, 0);
     lv_obj_set_style_pad_row(card, 8, 0);
@@ -109,10 +112,14 @@ esp_err_t ui_toast(const char *fmt, ...)
         lv_obj_set_style_text_color(s_toast, UI_COLOR_TEXT, 0);
         lv_obj_set_style_bg_color(s_toast, UI_COLOR_SURFACE_ALT, 0);
         lv_obj_set_style_bg_opa(s_toast, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(s_toast, UI_CARD_RADIUS, 0);
-        lv_obj_set_style_pad_all(s_toast, 12, 0);
-        lv_obj_set_style_max_width(s_toast, LV_PCT(80), 0);
-        lv_obj_align(s_toast, LV_ALIGN_BOTTOM_MID, 0, -28);
+        lv_obj_set_style_border_width(s_toast, 1, 0);
+        lv_obj_set_style_border_color(s_toast, UI_COLOR_BORDER_STRONG, 0);
+        lv_obj_set_style_border_opa(s_toast, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_toast, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_pad_hor(s_toast, 22, 0);
+        lv_obj_set_style_pad_ver(s_toast, 10, 0);
+        lv_obj_set_style_max_width(s_toast, LV_PCT(82), 0);
+        lv_obj_align(s_toast, LV_ALIGN_BOTTOM_MID, 0, -24);
         lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_CLICKABLE);
 
         if (s_toast_timer == NULL) {
@@ -172,12 +179,13 @@ static void dialog_style(lv_obj_t *mbox)
 {
     lv_obj_set_style_bg_color(mbox, UI_COLOR_SURFACE, 0);
     lv_obj_set_style_bg_opa(mbox, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(mbox, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_border_width(mbox, 0, 0);
-    lv_obj_set_style_pad_all(mbox, 16, 0);
-    lv_obj_set_style_pad_row(mbox, 10, 0);
-    lv_obj_set_style_shadow_width(mbox, 24, 0);
-    lv_obj_set_style_shadow_opa(mbox, LV_OPA_50, 0);
+    lv_obj_set_style_radius(mbox, UI_CARD_RADIUS + 2, 0);
+    lv_obj_set_style_border_width(mbox, 1, 0);
+    lv_obj_set_style_border_color(mbox, UI_COLOR_BORDER_STRONG, 0);
+    lv_obj_set_style_border_opa(mbox, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(mbox, 18, 0);
+    lv_obj_set_style_pad_row(mbox, 12, 0);
+    lv_obj_set_style_shadow_width(mbox, 0, 0);
 
     /* The title/header and every label inherit the body font; without this the
      * Chinese text falls back to the ~2500-glyph built-in face and partially

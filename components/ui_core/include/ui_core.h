@@ -56,6 +56,7 @@ typedef enum {
     UI_PAGE_AI_CHAT,      /**< AI chat (P2) */
     UI_PAGE_SETTINGS,     /**< settings */
     UI_PAGE_IDLE_FACE,    /**< idle eyes animation */
+    UI_PAGE_FOCUS,        /**< pomodoro / focus timer */
     UI_PAGE_MAX,
 } ui_page_id_t;
 
@@ -294,6 +295,19 @@ esp_err_t ui_statusbar_refresh(void);
 
 /** @brief Text shown when the wall clock has never been synchronised. */
 #define UI_STATUS_TIME_UNSYNCED "时间未同步"
+
+/* ------------------------------------------------------------------------ */
+/* Night mode (auto-dim & quiet hours)                                       */
+/* ------------------------------------------------------------------------ */
+
+/** @brief True when night mode is enabled and the local clock is inside quiet hours. */
+bool ui_night_mode_is_quiet(void);
+
+/** @brief Re-evaluate night mode immediately (e.g. after settings/API update). */
+void ui_night_mode_refresh(void);
+
+/** @brief Mark that the user manually changed brightness during the current night window. */
+void ui_night_mode_note_manual_brightness(void);
 
 #ifdef __cplusplus
 }

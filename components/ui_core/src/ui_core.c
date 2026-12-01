@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_lv_adapter.h"
 
@@ -20,8 +21,8 @@
 static const char *TAG = "ui_core";
 
 #define UI_NAV_STACK_MAX      8
-#define UI_MAX_BINDINGS       40
-#define UI_MAX_EVENT_BASES    8
+#define UI_MAX_BINDINGS       56
+#define UI_MAX_EVENT_BASES    12
 /**
  * The biggest event payload.
  *
@@ -608,6 +609,8 @@ static void pages_show_only(ui_page_id_t keep)
     }
 }
 
+static void clock_timer_set_running(bool running);
+
 static esp_err_t page_switch_locked(ui_page_id_t id)
 {
     if (id >= UI_PAGE_MAX) {
@@ -657,6 +660,8 @@ static esp_err_t page_switch_locked(ui_page_id_t id)
         }
     }
 
+    const bool leaving_idle = (s_current == UI_PAGE_IDLE_FACE && id != UI_PAGE_IDLE_FACE);
+
     /* Show exactly this page, on top, with no leftover transform or opacity. */
     lv_obj_move_foreground(slot->container);
     lv_obj_set_style_translate_x(slot->container, 0, 0);
@@ -666,6 +671,14 @@ static esp_err_t page_switch_locked(ui_page_id_t id)
     pages_show_only(id);
 
     s_current = id;
+
+    if (leaving_idle) {
+        if (s_statusbar != NULL) {
+            lv_obj_remove_flag(s_statusbar, LV_OBJ_FLAG_HIDDEN);
+        }
+        clock_timer_set_running(true);
+        (void)ui_statusbar_refresh();
+    }
 
     if (slot->tick != NULL) {
         lv_timer_resume(slot->tick);
@@ -739,6 +752,21 @@ static esp_err_t on_status_changed(int32_t event_id, void *data)
     return ui_statusbar_refresh();
 }
 
+static void button_adjust_brightness(int delta)
+{
+    int cur = (int)th_bsp_get_brightness();
+    int next = cur + delta;
+    if (next < 5) {
+        next = 5;
+    } else if (next > 100) {
+        next = 100;
+    }
+    ui_night_mode_note_manual_brightness();
+    (void)sys_config_set_i32(SYS_KEY_BRIGHTNESS, next);
+    (void)th_bsp_set_brightness((uint8_t)next);
+    (void)ui_toast("屏幕亮度 %d%%", next);
+}
+
 static esp_err_t on_button(int32_t event_id, void *data)
 {
     (void)event_id;
@@ -747,21 +775,50 @@ static esp_err_t on_button(int32_t event_id, void *data)
         return ESP_OK;
     }
 
-    /* Wake first: a button press while idle must not also navigate. */
-    if (th_bsp_is_idle()) {
+    /* Long-press MODE while idle wakes immediately; short-press any key while
+     * idle also wakes without navigating, except VOLDOWN long-press plays a
+     * happy face expression right on the idle screen. */
+    if (th_bsp_is_idle() || s_current == UI_PAGE_IDLE_FACE) {
+        if (btn->id == SYS_BUTTON_VOLDOWN && btn->action == SYS_BUTTON_LONG_PRESS) {
+            (void)sys_notify("face_happy", NULL);
+            return ESP_OK;
+        }
         th_bsp_report_activity();
+        if (s_current == UI_PAGE_IDLE_FACE) {
+            (void)sys_events_post(SYS_EVENT_WAKEUP, NULL, 0);
+        }
         return ESP_OK;
     }
 
     switch (btn->id) {
+    case SYS_BUTTON_VOLUP:
+        if (btn->action == SYS_BUTTON_PRESS) {
+            button_adjust_brightness(+15);
+        } else if (btn->action == SYS_BUTTON_LONG_PRESS) {
+            (void)ui_nav_push(UI_PAGE_FOCUS);
+        }
+        break;
+    case SYS_BUTTON_VOLDOWN:
+        if (btn->action == SYS_BUTTON_PRESS) {
+            button_adjust_brightness(-15);
+        } else if (btn->action == SYS_BUTTON_LONG_PRESS) {
+            const bool next = !th_bsp_led_is_enabled();
+            (void)th_bsp_led_set_enabled(next);
+            (void)ui_toast(next ? "状态灯已开启" : "状态灯已关闭（再长按开启）");
+        }
+        break;
     case SYS_BUTTON_MODE:
         if (btn->action == SYS_BUTTON_PRESS) {
             (void)ui_page_switch(ui_page_current() == UI_PAGE_HOME ? UI_PAGE_TODO : UI_PAGE_HOME);
+        } else if (btn->action == SYS_BUTTON_LONG_PRESS) {
+            (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
         }
         break;
     case SYS_BUTTON_SET:
         if (btn->action == SYS_BUTTON_PRESS && ui_nav_can_back()) {
             (void)ui_nav_back();
+        } else if (btn->action == SYS_BUTTON_LONG_PRESS) {
+            (void)ui_nav_push(UI_PAGE_AI_CHAT);
         }
         break;
     default:
@@ -881,11 +938,102 @@ static esp_err_t on_brightness(int32_t event_id, void *data)
     return ESP_OK;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Night mode (auto-dim & quiet hours)                                       */
+/* ------------------------------------------------------------------------- */
+
+static bool s_night_active;
+static bool s_night_manual_override;
+static int s_night_last_min = -1;
+
+static bool hour_in_night_window(int hour, int start_h, int end_h)
+{
+    if (start_h == end_h) {
+        return false;
+    }
+    if (start_h < end_h) {
+        return hour >= start_h && hour < end_h;
+    }
+    /* Spans midnight, e.g. 23:00 .. 07:00. */
+    return hour >= start_h || hour < end_h;
+}
+
+static void night_mode_eval(bool force)
+{
+    const bool enabled = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
+    if (!enabled || !sys_time_synced()) {
+        if (s_night_active) {
+            s_night_active = false;
+            s_night_manual_override = false;
+            th_bsp_led_set_quiet(false);
+            if (s_current != UI_PAGE_IDLE_FACE) {
+                (void)th_bsp_restore_brightness();
+            }
+        }
+        return;
+    }
+
+    const time_t now = (time_t)sys_time_ts();
+    struct tm lt;
+    if (localtime_r(&now, &lt) == NULL) {
+        return;
+    }
+    const int min_key = lt.tm_hour * 60 + lt.tm_min;
+    if (!force && min_key == s_night_last_min) {
+        return;
+    }
+    s_night_last_min = min_key;
+
+    int32_t start_h = sys_config_get_i32_or(SYS_KEY_NIGHT_START, 23);
+    int32_t end_h = sys_config_get_i32_or(SYS_KEY_NIGHT_END, 7);
+    int32_t night_brt = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    if (start_h < 0 || start_h > 23) start_h = 23;
+    if (end_h < 0 || end_h > 23) end_h = 7;
+    if (night_brt < 5) night_brt = 5;
+    if (night_brt > 100) night_brt = 100;
+
+    const bool want = hour_in_night_window(lt.tm_hour, (int)start_h, (int)end_h);
+    if (want && (!s_night_active || force)) {
+        s_night_active = true;
+        th_bsp_led_set_quiet(true);
+        if (!s_night_manual_override && s_current != UI_PAGE_IDLE_FACE) {
+            (void)th_bsp_set_brightness((uint8_t)night_brt);
+        }
+    } else if (!want && s_night_active) {
+        s_night_active = false;
+        s_night_manual_override = false;
+        th_bsp_led_set_quiet(false);
+        if (s_current != UI_PAGE_IDLE_FACE) {
+            (void)th_bsp_restore_brightness();
+        }
+    }
+}
+
+bool ui_night_mode_is_quiet(void)
+{
+    return s_night_active;
+}
+
+void ui_night_mode_refresh(void)
+{
+    s_night_manual_override = false;
+    s_night_last_min = -1;
+    night_mode_eval(true);
+}
+
+void ui_night_mode_note_manual_brightness(void)
+{
+    if (s_night_active) {
+        s_night_manual_override = true;
+    }
+}
+
 static void clock_tick_cb(lv_timer_t *timer)
 {
     (void)timer;
     /* Runs in the LVGL task, so touching the status bar is safe. */
     (void)ui_statusbar_refresh();
+    night_mode_eval(false);
 
 #if CONFIG_TODOHELPER_FPS_PROBE
     /* Temporary diagnostic: report the measured refresh rate once a second so

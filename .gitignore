@@ -61,3 +61,15 @@ cal_review.diff
 
 # 一次性排障脚本留下的日志（仓库根目录）
 build_queue_probemock.log
+
+# 密钥 / 本地环境配置 / 打包安装包（严禁入库）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.keystore
+*.jks
+*.apk
+*.aab
+local.properties

@@ -11,6 +11,7 @@ idf_component_register(
         "src/page_word.c"
         "src/page_settings.c"
         "src/page_ai_chat.c"
+        "src/page_focus.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES
@@ -20,10 +21,10 @@ idf_component_register(
         storage_manager
         wifi_manager
         todo_manager
+        focus_service
         calendar_service
         weather_service
         word_service
-        maimemo_client
         sync_server
         ai_service
         # voice_service: the AI page's microphone / speak buttons.
