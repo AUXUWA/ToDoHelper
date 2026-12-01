@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/** @file word_default_book.h @brief Compiled-in starter wordbook. */
+/** @file word_default_book.h @brief Compiled-in starter wordbook (.jsonl). */
 
 #pragma once
 
@@ -12,8 +12,8 @@
 extern "C" {
 #endif
 
-/** JSON document in the same shape as a real wordbook file. */
-extern const char WORD_DEFAULT_BOOK_JSON[];
+/** JSONL document written to words/cet6.jsonl when no user wordbook exists. */
+extern const char WORD_DEFAULT_BOOK_JSONL[];
 
 #ifdef __cplusplus
 }

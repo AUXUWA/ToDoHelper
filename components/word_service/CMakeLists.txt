@@ -6,5 +6,5 @@ idf_component_register(
         "src/word_ssp.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
-    REQUIRES sys_utils storage_manager http_router cjson maimemo_client
+    REQUIRES sys_utils storage_manager http_router cjson
 )

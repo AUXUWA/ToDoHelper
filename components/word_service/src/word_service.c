@@ -4,13 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "word_service.h"
+/**
+ * @file word_service.c
+ * @brief Self-maintained SD-card wordbook engine (.jsonl / legacy .json),
+ *        PSRAM offset indexer (up to 12,000 words), cross-book spelling-keyed
+ *        SSP-MMC memory store, same-session re-queue, personal notebook, and
+ *        desktop push / SSE sync.
+ */
 
+#include "word_service.h"
+#include "word_default_book.h"
+#include "word_ssp.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #include "cJSON.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -18,250 +34,326 @@
 #include "freertos/task.h"
 
 #include "storage_manager.h"
-#include "word_default_book.h"
-#include "word_ssp.h"
+#include "sys_utils.h"
 
-#include "maimemo_client.h"
-#include "sys_keys.h"
-#include "esp_attr.h"
-
-static const char *TAG = "word";
+static const char *TAG = "word_service";
 
 ESP_EVENT_DEFINE_BASE(WORD_EVENT);
 
-#ifndef CONFIG_TODOHELPER_WORD_DAILY_COUNT
-#define CONFIG_TODOHELPER_WORD_DAILY_COUNT 10
-#endif
+#define WORD_DIR              "words"
+#define WORD_MEMORY_FILE      "words/memory.json"
+#define WORD_LEGACY_PROG_FILE "words/progress.json"
+#define WORD_HISTORY_FILE     "words/review_log.jsonl"
+#define WORD_NOTEBOOK_FILE    "words/" WORD_NOTEBOOK_NAME ".jsonl"
 
-#define WORD_PROGRESS_FILE "words/progress.json"
-#define WORD_BOOK_DIR "words"
+#define WORD_QUEUE_CAP        512
+#define WORD_CARD_CACHE_SLOTS 16
+#define WORD_MEM_MAX          16384
+#define WORD_NB_MAX           2048
+#define WORD_LEGACY_MAX       2000
+#define WORD_LINE_BUF_SIZE    2048
+#define WORD_REQUEUE_MAX      3
+#define WORD_HIST_PENDING_MAX 24
+
+#define WORD_BOOK_TASK_STACK  4608
+#define WORD_BOOK_TASK_PRIO   1
+#define WORD_SAVE_TASK_STACK  4608
+#define WORD_SAVE_TASK_PRIO   3
+#define WORD_SAVE_DEBOUNCE_MS 600
+
+#define WORD_OFFSET_LEGACY    0xFFFFFFFFu
 
 /* ------------------------------------------------------------------------ */
-/* State                                                                     */
+/* Data structures (all bulk tables live in PSRAM)                           */
 /* ------------------------------------------------------------------------ */
 
 typedef struct {
-    uint8_t level;           /**< 0 = new, up to 5 (display only since v1.15.0) */
-    uint8_t last_result;
+    uint32_t id;
+    uint32_t offset;         /* byte offset in .jsonl, or WORD_OFFSET_LEGACY */
+    uint16_t line_len;
+    uint32_t hash;           /* FNV-1a of lowercase spelling */
+    char     spelling[32];   /* truncated lowercase spelling for fast match */
+} word_index_t;
+
+typedef struct {
+    uint32_t hash;
+    char     spelling[WORD_SPELLING_MAX]; /* lowercase normalized */
+    uint8_t  level;
+    uint8_t  last_result;
+    uint8_t  difficulty;
     uint16_t review_count;
-    int64_t next_review_ts;
-    int64_t reviewed_at;
-    /* SSP-MMC memory state (v1.15.0). halflife 0 = not yet reviewed by the
-     * model; difficulty starts at WORD_SSP_D_DEFAULT and grows on lapses. */
-    uint8_t difficulty;
-    float halflife;
-} word_progress_t;
+    float    halflife;
+    int64_t  next_review_ts;
+    int64_t  reviewed_at;
+} word_mem_entry_t;
+
+typedef struct {
+    uint32_t idx;
+    uint8_t  requeue_count;
+    bool     is_requeue;
+} word_queue_slot_t;
+
+typedef struct {
+    uint32_t book_gen;
+    uint32_t idx;
+    bool     valid;
+    word_item_t item;
+} word_cache_slot_t;
+
+typedef struct {
+    uint32_t hash;
+    char     spelling[WORD_SPELLING_MAX];
+} word_nb_key_t;
+
+/* ------------------------------------------------------------------------ */
+/* Module state                                                              */
+/* ------------------------------------------------------------------------ */
 
 static bool s_initialized;
-static word_item_t *s_words;
-static word_progress_t *s_progress;
-static size_t s_count;
+static StaticSemaphore_t s_lock_buf;
+static SemaphoreHandle_t s_lock;
 
-/** Today's queue: indices into s_words. */
-static uint16_t *s_queue;
+static word_book_state_t s_book_state = WORD_BOOK_LOADING;
+static esp_err_t s_book_error = ESP_OK;
+static uint32_t s_book_gen;
+
+static char s_book[WORD_BOOK_NAME_MAX] = WORD_DEFAULT_BOOK;
+static char s_book_title[WORD_BOOK_TITLE_MAX] = WORD_DEFAULT_BOOK;
+static char s_book_relpath[96];
+static bool s_book_is_jsonl;
+
+static word_index_t *s_index;
+static size_t s_count;
+static word_item_t *s_legacy_items; /* non-NULL only for legacy .json books */
+
+static word_cache_slot_t *s_card_cache;
+static uint32_t s_cache_clock;
+
+/* Global cross-book spelling-keyed memory store */
+static word_mem_entry_t *s_mem;
+static size_t s_mem_count;
+static size_t s_mem_cap;
+static int32_t *s_mem_ht;
+static size_t s_mem_ht_cap; /* power of 2 */
+static bool s_mem_loaded;
+
+/* Personal notebook membership index */
+static word_nb_key_t *s_nb_keys;
+static size_t s_nb_count;
+
+/* Today's session queue */
+static word_queue_slot_t *s_queue;
 static size_t s_queue_len;
 static size_t s_queue_pos;
-/** Which day (now_stamp / 86400) the queue was built for; 0 = never built. */
-static int64_t s_queue_day;
+static word_queue_slot_t s_last_served;
+static bool s_have_last_served;
 
-static char s_book[32] = WORD_DEFAULT_BOOK;
-static uint32_t s_daily_count = CONFIG_TODOHELPER_WORD_DAILY_COUNT;
+/* Push-to-desktop card */
+static EXT_RAM_BSS_ATTR word_item_t s_pushed_card;
+static bool s_pushed_valid;
+static bool s_pushed_speak;
+
+/* Aggregates & quotas */
+static uint32_t s_daily_new = CONFIG_TODOHELPER_WORD_DAILY_COUNT;
+static uint32_t s_daily_review_max = WORD_DEFAULT_REVIEW_MAX;
 static uint32_t s_known_total;
 static uint32_t s_fuzzy_total;
 static uint32_t s_unknown_total;
 
-/* ------------------------------------------------------------------------ */
-/* Cloud queue (plan A)                                                      */
-/* ------------------------------------------------------------------------ */
-
-/*
- * When `SYS_KEY_MAIMEMO_MODE` is "cloud" and a token is configured, today's
- * queue is MaiMemo's study plan rather than the local book.
- *
- * The cloud words are held in their own array because they are *not* in s_words:
- * a word can be in the account's plan without being in the SD-card book, and the
- * reverse is also true.
- *
- * ## v1.4.0: the queue carries content, not just spellings
- *
- * MaiMemo's `/study/get_today_items` returns only `voc_id` + `voc_spelling`, so
- * a cloud word used to be matched back to the book by spelling and, when absent,
- * shown as a bare spelling with no meaning - which is what the user reported
- * ("单词背诵里面没有墨墨单词的单词 只有本地词库的"). The queue now holds a full
- * `word_item_t` per entry, filled in two stages:
- *
- *   - **at build time, without any network**: a word found in the local book
- *     (CET-6) gets its curated phonetic/meaning/example, and a cloud-only word
- *     gets whatever a previous view already cached (an in-PSRAM read);
- *   - **when the card is shown**: a cloud-only word with no cached text is
- *     enriched then, by page_word's per-card worker, and the result is cached on
- *     the SD card so later views are free.
- *
- * Fetching everything up front was the first attempt and it **broke the board**
- * (see cloud_fill_content); the lazy split is what makes the feature safe here.
- *
- * `s_cloud_map` still records the book index when there is one, so grading keeps
- * updating the same local record the local flow would.
- */
-static word_item_t *s_cloud_words;
-static size_t s_cloud_count;
-/** Book indices for the cloud queue: UINT16_MAX means "no local entry". */
-static uint16_t *s_cloud_map;
-static bool s_cloud_active;
-/**
- * MaiMemo's first_response per cloud word (v1.15.0): 0 none/unknown,
- * 1 FORGET, 2 FAMILIAR. This is the "今日易忘词" data - already fetched with
- * the queue, kept so the weak-word list costs no extra request.
- */
-static uint8_t *s_cloud_first;
-
-/*
- * ## The card currently on screen (v1.5.0 fix for the wrong spelling in the log)
- *
- * Every cloud-only card carries the **same** id, WORD_ID_CLOUD, so the id
- * cannot say which word the user just graded. `word_review()` used to answer
- * that question by scanning the queue for "the first entry whose id is
- * WORD_ID_CLOUD" - which is always the *first* cloud word of the day, never
- * the card that was on screen. Every line of `review_log.jsonl` therefore
- * carried the wrong spelling (roadmap B5).
- *
- * So the spelling of the card handed out by word_next() is remembered here and
- * handed to the history writer explicitly. The copy is taken while the lock is
- * held, because a sync replaces the whole cloud queue.
- */
-static char s_current_spelling[WORD_SPELLING_MAX];
-static uint32_t s_current_id;
-
-static StaticSemaphore_t s_lock_buf;
-static SemaphoreHandle_t s_lock;
-
-/* ------------------------------------------------------------------------ */
-/* Book loading state (v1.7.0 A2)                                            */
-/* ------------------------------------------------------------------------ */
-
-/*
- * ## Why the book is loaded in the background (v1.7.0, roadmap A2)
- *
- * `word_service_init()` used to read the 120 KB `words/cet6.json` and parse its
- * 833 words **synchronously on the main task**: 343 ms measured on the board
- * (build/after_ui.log, 6333 -> 6412 ms). At that moment the only thing on screen
- * is the splash log and nobody can ask for a word yet, so those 343 ms were
- * pure boot latency - and the roadmap's target is a boot under 5.0 s.
- *
- * The load now happens in a worker task and the public interfaces say
- * "not ready yet" until it is done, instead of handing out an empty list.
- *
- * The three states must be distinguishable, because the UI treats them
- * differently:
- *
- *   WORD_BOOK_LOADING  still loading - the page shows 「词库加载中…」;
- *   WORD_BOOK_READY    the book is there;
- *   WORD_BOOK_FAILED   the load failed - the page has to show the error.
- *
- * `word_book_state()` answers without listening to events; the events
- * (WORD_EVENT_BOOK_LOADING / _LOADED / _LOAD_FAILED) are the push variant.
- */
-static word_book_state_t s_book_state;
-static esp_err_t s_book_error;
-/** Cached cloud-mode switch: an event handler must not read NVS. */
-static bool s_cloud_mode_selected;
-
-/* Defined with the book-loading section below; the save path uses them too. */
-static esp_err_t book_guard(void);
-static bool book_settled(void);
-
-/* ------------------------------------------------------------------------ */
-/* Cloud queue bookkeeping (v1.7.0 C1)                                       */
-/* ------------------------------------------------------------------------ */
-
-/*
- * A request counter rather than a flag: the queue can be asked for from three
- * places (a finished sync, the station got an IP, the IP was already there at
- * boot). One worker must serve those requests with a single round, but a
- * request that arrives *while* it runs must not be lost.
- *
- * The variables are only touched through the __atomic builtins, which provide
- * the ordering - no volatile needed.
- */
-static uint32_t s_cloud_requests;
-/** Whether a worker is already running (never two TLS tasks at once). */
-static bool s_cloud_worker_running;
-
-/* ------------------------------------------------------------------------ */
-/* Deferred saving                                                           */
-/* ------------------------------------------------------------------------ */
-
-/*
- * word_save_progress() serialises every reviewed word and rewrites the whole
- * file on the SD card (open -> write -> remove -> rename). It used to be called
- * directly from two LVGL widget callbacks - grading a card and tapping the
- * daily-count buttons - which run *with the adapter lock held*, because the
- * adapter calls lv_timer_handler() under it (AGENT.md 9.0.1). Every tap
- * therefore stalled rendering for the duration of a FAT write.
- *
- * Requests now only wake a worker that coalesces them: tapping "+5" ten times
- * produces one write, and the UI never waits for the card.
- */
-#define WORD_SAVE_TASK_STACK 4096
-#define WORD_SAVE_TASK_PRIO  3
-/** Coalescing window: long enough to absorb a burst of taps, short enough that
- *  losing power right after grading costs at most this much. */
-#define WORD_SAVE_DEBOUNCE_MS 600
-
+/* Deferred writer & pending review log ring */
 static TaskHandle_t s_save_task;
 static StaticSemaphore_t s_save_lock_buf;
 static SemaphoreHandle_t s_save_lock;
 
-/* Defined with the study-history section below; the save worker drains it. */
-void word_history_flush_pending(void);
+static word_review_log_entry_t *s_hist_pending;
+static size_t s_hist_pending_count;
 
-static void word_save_worker(void *arg)
+/* Background reload coalescing */
+static volatile bool s_loader_running;
+static volatile bool s_loader_again;
+
+/* ------------------------------------------------------------------------ */
+/* PSRAM & string helpers                                                    */
+/* ------------------------------------------------------------------------ */
+
+static void *psram_malloc(size_t sz)
 {
-    (void)arg;
+    return heap_caps_malloc_prefer(sz ? sz : 1, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+}
 
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        /* Absorb a burst of requests before touching the card. */
-        vTaskDelay(pdMS_TO_TICKS(WORD_SAVE_DEBOUNCE_MS));
+static void *psram_calloc(size_t n, size_t sz)
+{
+    return heap_caps_calloc_prefer(n ? n : 1, sz ? sz : 1, 2,
+                                   MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+}
 
-        /* Study-history lines first: they are appended, so unlike progress.json
-         * there is nothing to coalesce - and draining them here means the UI
-         * path never touches the card itself. */
-        word_history_flush_pending();
-
-        esp_err_t err = word_save_progress();
-        if (err == ESP_ERR_NOT_FINISHED) {
-            /*
-             * The wordbook is still being parsed in the background (v1.7.0), and
-             * writing now would overwrite the progress on the card with an
-             * empty list. Wait for the loader - it is a fraction of a second -
-             * and try again.
-             */
-            for (int i = 0; i < 10 && err == ESP_ERR_NOT_FINISHED; i++) {
-                vTaskDelay(pdMS_TO_TICKS(200));
-                err = word_save_progress();
+static uint32_t fnv1a_lower(const char *s, char *out_lower, size_t out_sz)
+{
+    uint32_t h = 2166136261u;
+    size_t i = 0;
+    if (s != NULL) {
+        while (*s == ' ' || *s == '\t') {
+            s++;
+        }
+        while (*s != '\0') {
+            unsigned char c = (unsigned char)tolower((unsigned char)*s);
+            h ^= c;
+            h *= 16777619u;
+            if (out_lower != NULL && i + 1 < out_sz) {
+                out_lower[i++] = (char)c;
             }
+            s++;
         }
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            SYS_LOGW(TAG, "deferred progress save failed: %s", esp_err_to_name(err));
+        while (i > 0 && (out_lower[i - 1] == ' ' || out_lower[i - 1] == '\t')) {
+            i--;
         }
+    }
+    if (out_lower != NULL && out_sz > 0) {
+        out_lower[i] = '\0';
+        /* Re-hash trimmed string if trailing spaces were removed. */
+        h = 2166136261u;
+        for (size_t j = 0; j < i; j++) {
+            h ^= (unsigned char)out_lower[j];
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+static int64_t now_stamp(void)
+{
+    const int64_t ts = sys_time_ts();
+    return (ts > 0) ? ts : (sys_time_ms() / 1000);
+}
+
+static int64_t day_start_stamp(void)
+{
+    const int64_t ts = sys_time_ts();
+    if (ts <= 0) {
+        return 0;
+    }
+    return (ts / 86400) * 86400;
+}
+
+static uint32_t current_day_key(void)
+{
+    time_t now = 0;
+    time(&now);
+    if (now < 1700000000) {
+        return 0;
+    }
+    struct tm t;
+    localtime_r(&now, &t);
+    return (uint32_t)((t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday);
+}
+
+static void record_daily_activity(void)
+{
+    const uint32_t today = current_day_key();
+    if (today == 0) {
+        return;
+    }
+
+    int32_t saved_tday = 0;
+    int32_t saved_tcnt = 0;
+    (void)sys_config_get_i32(SYS_KEY_WORD_TDATE, &saved_tday);
+    (void)sys_config_get_i32(SYS_KEY_WORD_TCOUNT, &saved_tcnt);
+    if ((uint32_t)saved_tday == today) {
+        saved_tcnt++;
+    } else {
+        saved_tcnt = 1;
+        (void)sys_config_set_i32(SYS_KEY_WORD_TDATE, (int32_t)today);
+    }
+    (void)sys_config_set_i32(SYS_KEY_WORD_TCOUNT, saved_tcnt);
+
+    int32_t last_day = 0;
+    int32_t streak = 0;
+    (void)sys_config_get_i32(SYS_KEY_WORD_LASTDAY, &last_day);
+    (void)sys_config_get_i32(SYS_KEY_WORD_STREAK, &streak);
+    if ((uint32_t)last_day != today) {
+        time_t now = 0;
+        time(&now);
+        time_t yest_t = now - 86400;
+        struct tm yt;
+        localtime_r(&yest_t, &yt);
+        const uint32_t yest = (uint32_t)((yt.tm_year + 1900) * 10000 +
+                                         (yt.tm_mon + 1) * 100 + yt.tm_mday);
+        if ((uint32_t)last_day == yest && streak > 0) {
+            streak++;
+        } else {
+            streak = 1;
+        }
+        (void)sys_config_set_i32(SYS_KEY_WORD_LASTDAY, (int32_t)today);
+        (void)sys_config_set_i32(SYS_KEY_WORD_STREAK, streak);
     }
 }
 
-/* ------------------------------------------------------------------------ */
-/* Helpers                                                                   */
-/* ------------------------------------------------------------------------ */
+uint32_t word_get_streak_days(void)
+{
+    int32_t streak = 0;
+    int32_t last_day = 0;
+    (void)sys_config_get_i32(SYS_KEY_WORD_STREAK, &streak);
+    (void)sys_config_get_i32(SYS_KEY_WORD_LASTDAY, &last_day);
+    if (streak <= 0) {
+        return 0;
+    }
+    const uint32_t today = current_day_key();
+    if (today == 0 || (uint32_t)last_day == today) {
+        return (uint32_t)streak;
+    }
+    time_t now = 0;
+    time(&now);
+    time_t yest_t = now - 86400;
+    struct tm yt;
+    localtime_r(&yest_t, &yt);
+    const uint32_t yest = (uint32_t)((yt.tm_year + 1900) * 10000 +
+                                     (yt.tm_mon + 1) * 100 + yt.tm_mday);
+    return ((uint32_t)last_day == yest) ? (uint32_t)streak : 0;
+}
+
+uint32_t word_get_today_reviewed(void)
+{
+    const uint32_t today = current_day_key();
+    if (today == 0) {
+        return 0;
+    }
+    int32_t saved_tday = 0;
+    int32_t saved_tcnt = 0;
+    (void)sys_config_get_i32(SYS_KEY_WORD_TDATE, &saved_tday);
+    (void)sys_config_get_i32(SYS_KEY_WORD_TCOUNT, &saved_tcnt);
+    return ((uint32_t)saved_tday == today && saved_tcnt > 0) ? (uint32_t)saved_tcnt : 0;
+}
+
+bool word_book_name_valid(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    size_t len = 0;
+    for (const char *p = name; *p != '\0'; p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-')) {
+            return false;
+        }
+        if (++len >= WORD_BOOK_NAME_MAX) {
+            return false;
+        }
+    }
+    /* Reserved internal filenames */
+    if (strcmp(name, "memory") == 0 || strcmp(name, "progress") == 0 ||
+        strcmp(name, "review_log") == 0) {
+        return false;
+    }
+    return true;
+}
 
 const char *word_review_name(word_review_result_t result)
 {
     switch (result) {
-    case WORD_REVIEW_KNOWN:
-        return "known";
-    case WORD_REVIEW_FUZZY:
-        return "fuzzy";
+    case WORD_REVIEW_KNOWN:   return "known";
+    case WORD_REVIEW_FUZZY:   return "fuzzy";
     case WORD_REVIEW_UNKNOWN:
-    default:
-        return "unknown";
+    default:                  return "unknown";
     }
 }
 
@@ -282,673 +374,1573 @@ bool word_review_from_name(const char *name, word_review_result_t *out)
     return true;
 }
 
-/** Wall clock when synchronised, otherwise seconds since boot. */
-static int64_t now_stamp(void)
-{
-    const int64_t ts = sys_time_ts();
-    return (ts > 0) ? ts : (sys_time_ms() / 1000);
-}
-
-/**
- * Start of the current local day, for the "today only" history filter.
- *
- * `sys_time_ts()` is already UTC+offset because calendar_service applies the
- * configured timezone when it anchors the clock (see sys_config_get_str(
- * SYS_KEY_TZ)), so the day boundary is a plain integer division. Only valid when
- * the clock is synced; before that the history filter falls back to "everything
- * since boot", which is the same compromise the todo list makes.
- */
-static int64_t day_start_stamp(void)
-{
-    const int64_t ts = sys_time_ts();
-    if (ts <= 0) {
-        return 0;
-    }
-    return (ts / 86400) * 86400;
-}
-
-/**
- * Spaced repetition (v1.15.0: SSP-MMC).
- *
- * The interval comes from the SSP-MMC optimal policy (word_ssp.c): the memory
- * state (difficulty, halflife) is updated with the review outcome, then the
- * policy table says the next interval in whole days. The old 2^level heuristic
- * and the 10-minute re-quiz are gone; level is still bumped for display, but
- * nothing schedules off it any more.
- *
- * 模糊/不认识 both count as a lapse - that is SSP-MMC's own three-way mapping
- * (responses_dict '2' -> 0), fitted on their 220M review logs, not a local
- * invention.
- */
-static void schedule(word_progress_t *progress, word_review_result_t result, int64_t now)
-{
-    const int64_t previous_at = progress->reviewed_at;
-    progress->last_result = (uint8_t)result;
-    progress->review_count++;
-    progress->reviewed_at = now;
-
-    switch (result) {
-    case WORD_REVIEW_KNOWN:
-        if (progress->level < 5) {
-            progress->level++;
-        }
-        s_known_total++;
-        break;
-    case WORD_REVIEW_FUZZY:
-        s_fuzzy_total++;
-        break;
-    case WORD_REVIEW_UNKNOWN:
-    default:
-        progress->level = 0;
-        s_unknown_total++;
-        break;
-    }
-
-    float elapsed_days = 0.0f;
-    if (previous_at > 0 && now > previous_at) {
-        elapsed_days = (float)(now - previous_at) / 86400.0f;
-    }
-
-    if (progress->difficulty < WORD_SSP_D_MIN || progress->difficulty > WORD_SSP_D_MAX) {
-        progress->difficulty = WORD_SSP_D_DEFAULT;
-    }
-    word_ssp_review(&progress->difficulty, &progress->halflife,
-                    result == WORD_REVIEW_KNOWN, elapsed_days);
-    const int32_t days =
-        word_ssp_next_interval_days(progress->difficulty, progress->halflife);
-    progress->next_review_ts = now + (int64_t)days * 86400;
-}
-
-static void free_buffers(void)
-{
-    free(s_words);
-    free(s_progress);
-    heap_caps_free(s_queue);   /* PSRAM (see build_queue) */
-    s_words = NULL;
-    s_progress = NULL;
-    s_queue = NULL;
-    s_count = 0;
-    s_queue_len = 0;
-    s_queue_pos = 0;
-}
-
-/** Parse a book document into freshly allocated arrays. */
-static esp_err_t parse_book(const char *json)
-{
-    /*
-     * sys_json_parse(), not cJSON_Parse(): the book is a file the user can
-     * edit on the card, and cJSON recurses once per nesting level (~96 bytes
-     * of stack per level, up to 1000 levels). A malformed book would therefore
-     * blow the stack of whoever parses it - on the boot path that means the
-     * device reboots in a loop (roadmap B3). The depth limit turns that into a
-     * clean "cannot read the book".
-     */
-    cJSON *root = sys_json_parse(json, 32);
-    if (root == NULL) {
-        SYS_LOGW(TAG, "the wordbook is not valid JSON (or nests too deeply)");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    /*
-     * Diagnostics for the scarcest resource on this board. A full word book is
-     * ~7000 cJSON nodes, and *while the tree is alive* it holds all of them; if
-     * those come out of internal RAM the concurrently connecting WiFi driver
-     * cannot allocate and the boot aborts (AGENT.md 9.0.5). With the cJSON hooks
-     * from sys_json_use_psram() in place this number stays at its pre-parse
-     * value, which is exactly what makes the SD-card boot work.
-     */
-    SYS_LOGI(TAG, "book tree alive: internal %u KB free (largest %u KB)",
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(sys_heap_largest_internal() / 1024));
-
-    const cJSON *words = cJSON_GetObjectItemCaseSensitive(root, "words");
-    if (!cJSON_IsArray(words)) {
-        cJSON_Delete(root);
-        SYS_LOGE(TAG, "book has no 'words' array");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    size_t count = (size_t)cJSON_GetArraySize(words);
-    if (count == 0) {
-        cJSON_Delete(root);
-        return ESP_ERR_NOT_FOUND;
-    }
-    if (count > WORD_MAX_ITEMS) {
-        SYS_LOGW(TAG, "book truncated from %u to %d words", (unsigned)count, WORD_MAX_ITEMS);
-        count = WORD_MAX_ITEMS;
-    }
-
-    /*
-     * Word text is bulky: prefer PSRAM so internal RAM stays free for WiFi/HTTP.
-     * Both arrays are part of the same "bulk device data" rule as the cJSON hooks
-     * installed by sys_json_use_psram(): 833 words are ~546 KB of items and
-     * ~20 KB of progress, which must never land in the ~310 KB internal pool.
-     */
-    word_item_t *items = heap_caps_malloc_prefer(count * sizeof(word_item_t), 2,
-                                                 MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    word_progress_t *progress = heap_caps_calloc_prefer(count, sizeof(word_progress_t), 2,
-                                                        MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    if (items == NULL || progress == NULL) {
-        free(items);
-        free(progress);
-        cJSON_Delete(root);
-        return ESP_ERR_NO_MEM;
-    }
-
-    size_t index = 0;
-    const cJSON *entry = NULL;
-    cJSON_ArrayForEach(entry, words) {
-        if (index >= count) {
-            break;
-        }
-        if (!cJSON_IsObject(entry)) {
-            continue;
-        }
-
-        word_item_t *dst = &items[index];
-        memset(dst, 0, sizeof(*dst));
-
-        const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, "spelling");
-        if (!cJSON_IsString(field) || field->valuestring[0] == '\0') {
-            continue;   /* a word without a spelling is useless */
-        }
-        strlcpy(dst->spelling, field->valuestring, sizeof(dst->spelling));
-
-        if ((field = cJSON_GetObjectItemCaseSensitive(entry, "phonetic")) != NULL &&
-            cJSON_IsString(field)) {
-            strlcpy(dst->phonetic, field->valuestring, sizeof(dst->phonetic));
-        }
-        if ((field = cJSON_GetObjectItemCaseSensitive(entry, "meaning")) != NULL &&
-            cJSON_IsString(field)) {
-            strlcpy(dst->meaning, field->valuestring, sizeof(dst->meaning));
-        }
-        if ((field = cJSON_GetObjectItemCaseSensitive(entry, "example")) != NULL &&
-            cJSON_IsString(field)) {
-            strlcpy(dst->example, field->valuestring, sizeof(dst->example));
-        }
-
-        field = cJSON_GetObjectItemCaseSensitive(entry, "id");
-        dst->id = (field != NULL && cJSON_IsNumber(field)) ? (uint32_t)field->valuedouble
-                                                          : (uint32_t)(index + 1);
-        index++;
-    }
-
-    cJSON_Delete(root);
-
-    if (index == 0) {
-        free(items);
-        free(progress);
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    free_buffers();
-    s_words = items;
-    s_progress = progress;
-    s_count = index;
-    xSemaphoreGive(s_lock);
-
-    return ESP_OK;
-}
-
-/* ------------------------------------------------------------------------ */
-/* Progress persistence                                                      */
-/* ------------------------------------------------------------------------ */
-
-static void progress_key(char *out, size_t len, uint32_t id)
-{
-    /*
-     * Namespaced by book.
-     *
-     * Ids restart at 1 in every book, so the previous bare "w<id>" let CET-4 review
-     * state land on unrelated CET-6 words after a book switch: the key matched, the
-     * entry was an object, and the load path even logged "no saved progress for
-     * this book yet" while silently applying the stale state. Putting the book in
-     * the key makes progress per-book, so switching books starts clean and
-     * switching back restores the earlier progress.
-     *
-     * Both the save and the load path build the key through here, so the format
-     * stays consistent. Keys written by older firmware simply stop matching and are
-     * ignored (the file is device-private and is rewritten on the next save).
-     */
-    snprintf(out, len, "%s#w%lu", s_book, (unsigned long)id);
-}
-
-esp_err_t word_save_progress(void)
-{
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!storage_available()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!book_settled()) {
-        /*
-         * The book is still being parsed in the background (v1.7.0). Writing
-         * now would serialise an **empty** word list and overwrite the
-         * progress that is on the card - and the loader restores the progress
-         * right after the parse, so the old file is the truth. The honest
-         * answer is "not now"; the save worker waits and retries.
-         */
-        return ESP_ERR_NOT_FINISHED;
-    }
-
-    cJSON *root = cJSON_CreateObject();
-    cJSON *items = cJSON_CreateObject();
-    if (root == NULL || items == NULL) {
-        cJSON_Delete(root);
-        cJSON_Delete(items);
-        return ESP_ERR_NO_MEM;
-    }
-    cJSON_AddItemToObject(root, "items", items);
-    cJSON_AddNumberToObject(root, "version", 1);
-    cJSON_AddStringToObject(root, "book", s_book);
-    cJSON_AddNumberToObject(root, "daily_count", (double)s_daily_count);
-    cJSON_AddNumberToObject(root, "known_total", (double)s_known_total);
-    cJSON_AddNumberToObject(root, "fuzzy_total", (double)s_fuzzy_total);
-    cJSON_AddNumberToObject(root, "unknown_total", (double)s_unknown_total);
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (size_t i = 0; i < s_count; i++) {
-        const word_progress_t *p = &s_progress[i];
-        if (p->review_count == 0) {
-            continue;   /* untouched words stay out of the file */
-        }
-        /* Big enough for the longest possible key: s_book (31) + "#w" + 10 digits. */
-    char key[48];
-        progress_key(key, sizeof(key), s_words[i].id);
-
-        cJSON *entry = cJSON_CreateObject();
-        if (entry == NULL) {
-            continue;
-        }
-        cJSON_AddNumberToObject(entry, "level", p->level);
-        cJSON_AddNumberToObject(entry, "n", p->review_count);
-        cJSON_AddNumberToObject(entry, "last", p->last_result);
-        cJSON_AddNumberToObject(entry, "next", (double)p->next_review_ts);
-        cJSON_AddNumberToObject(entry, "at", (double)p->reviewed_at);
-        cJSON_AddNumberToObject(entry, "d", p->difficulty);
-        cJSON_AddNumberToObject(entry, "h", (double)p->halflife);
-        cJSON_AddItemToObject(items, key, entry);
-    }
-    xSemaphoreGive(s_lock);
-
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    const esp_err_t err = storage_write_file(WORD_PROGRESS_FILE, json, strlen(json));
-    cJSON_free(json);
-
-    if (err == ESP_OK) {
-        (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_PROGRESS_SAVED, NULL, 0);
-    }
-    return err;
-}
-
-/**
- * Mark the progress dirty and let the worker write it out. Never blocks on the
- * card, so it is safe to call from an LVGL callback. See the block comment at
- * word_save_worker().
- */
-esp_err_t word_save_progress_async(void)
-{
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if (s_save_lock == NULL) {
-        s_save_lock = xSemaphoreCreateMutexStatic(&s_save_lock_buf);
-        if (s_save_lock == NULL) {
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
-    xSemaphoreTake(s_save_lock, portMAX_DELAY);
-    if (s_save_task == NULL) {
-        const BaseType_t ok = xTaskCreate(word_save_worker, "th_word_save",
-                                          WORD_SAVE_TASK_STACK, NULL,
-                                          WORD_SAVE_TASK_PRIO, &s_save_task);
-        if (ok != pdPASS) {
-            s_save_task = NULL;
-            xSemaphoreGive(s_save_lock);
-            /*
-             * Could not start the writer.
-             *
-             * This used to be a hard ESP_ERR_NO_MEM, and because a task stack
-             * must come from **internal** RAM (AGENT.md 9.0.1) while this board
-             * runs with as little as ~13 KB of contiguous internal heap after
-             * boot (measured v1.3.1), grading a card intermittently failed with
-             * "记录失败：ESP_ERR_NO_MEM" - the grade itself was applied, only the
-             * persistence was refused, which reads as "the button is broken".
-             *
-             * So: fall back to writing inline. That is the slow path the async
-             * design exists to avoid, but a rare slow write beats losing the
-             * grade, and the write is what the user's tap was meant to cause.
-             * The WARN stays because a failure here means the board is under
-             * real internal-RAM pressure, which is worth seeing in the log.
-             */
-            SYS_LOGW(TAG, "no memory for the progress writer; saving inline");
-            return word_save_progress();
-        }
-    }
-    TaskHandle_t task = s_save_task;
-    xSemaphoreGive(s_save_lock);
-
-    xTaskNotifyGive(task);
-    return ESP_OK;
-}
-
-static esp_err_t load_progress(void)
-{
-    if (!storage_available()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    char *json = NULL;
-    size_t len = 0;
-    esp_err_t err = storage_read_text(WORD_PROGRESS_FILE, &json, &len);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    cJSON *root = sys_json_parse(json, 32);
-    free(json);
-    if (root == NULL) {
-        SYS_LOGW(TAG, "the saved progress is not valid JSON; starting fresh");
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    const cJSON *daily = cJSON_GetObjectItemCaseSensitive(root, "daily_count");
-    if (cJSON_IsNumber(daily) && daily->valuedouble >= 1) {
-        s_daily_count = (uint32_t)daily->valuedouble;
-    }
-    const cJSON *known = cJSON_GetObjectItemCaseSensitive(root, "known_total");
-    if (cJSON_IsNumber(known)) {
-        s_known_total = (uint32_t)known->valuedouble;
-    }
-    const cJSON *fuzzy = cJSON_GetObjectItemCaseSensitive(root, "fuzzy_total");
-    if (cJSON_IsNumber(fuzzy)) {
-        s_fuzzy_total = (uint32_t)fuzzy->valuedouble;
-    }
-    const cJSON *unknown = cJSON_GetObjectItemCaseSensitive(root, "unknown_total");
-    if (cJSON_IsNumber(unknown)) {
-        s_unknown_total = (uint32_t)unknown->valuedouble;
-    }
-
-    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
-    size_t restored = 0;
-
-    if (cJSON_IsObject(items)) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        for (size_t i = 0; i < s_count; i++) {
-            /* Big enough for the longest possible key: s_book (31) + "#w" + 10 digits. */
-    char key[48];
-            progress_key(key, sizeof(key), s_words[i].id);
-            const cJSON *entry = cJSON_GetObjectItemCaseSensitive(items, key);
-            if (!cJSON_IsObject(entry)) {
-                continue;
-            }
-
-            const cJSON *field = NULL;
-            word_progress_t *p = &s_progress[i];
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "level")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->level = (uint8_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "n")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->review_count = (uint16_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "last")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->last_result = (uint8_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "next")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->next_review_ts = (int64_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "at")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->reviewed_at = (int64_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "d")) != NULL &&
-                cJSON_IsNumber(field)) {
-                p->difficulty = (uint8_t)field->valuedouble;
-            }
-            if ((field = cJSON_GetObjectItemCaseSensitive(entry, "h")) != NULL &&
-                cJSON_IsNumber(field) && field->valuedouble > 0.0) {
-                p->halflife = (float)field->valuedouble;
-            }
-            /*
-             * Pre-v1.15.0 file: no SSP state. Migrate instead of dropping the
-             * progress: the old scheduler had last scheduled 2^level days for a
-             * word at level >= 1, so a halflife of exactly that many days puts
-             * the word in the right neighbourhood of the policy table (a word
-             * reviewed on schedule sits near p ~= 0.5, which is h == interval).
-             */
-            if (p->halflife == 0.0f && p->review_count > 0 && p->level > 0) {
-                p->halflife = (float)(1u << (p->level > 5 ? 5 : p->level));
-            }
-            if (p->difficulty < WORD_SSP_D_MIN || p->difficulty > WORD_SSP_D_MAX) {
-                p->difficulty = WORD_SSP_D_DEFAULT;
-            }
-            restored++;
-        }
-        xSemaphoreGive(s_lock);
-    }
-
-    cJSON_Delete(root);
-    SYS_LOGI(TAG, "progress restored for %u word(s)", (unsigned)restored);
-    return ESP_OK;
-}
-
-/* ------------------------------------------------------------------------ */
-/* Book loading                                                              */
-/* ------------------------------------------------------------------------ */
-
-/**
- * Record the new book state.
- *
- * The events are posted by the loading code itself (WORD_EVENT_LOADED /
- * _LOAD_FAILED are already part of the published contract), so this only
- * remembers the state; the "loading started" event is posted by the caller
- * that starts the load.
- */
 static void book_set_state(word_book_state_t state, esp_err_t err)
 {
     __atomic_store_n(&s_book_error, err, __ATOMIC_RELEASE);
     __atomic_store_n(&s_book_state, state, __ATOMIC_RELEASE);
 }
 
-/**
- * Is the book usable?
- *
- * @return ESP_OK when it is ready, ESP_ERR_NOT_FINISHED while the background
- *         loader is still running, ESP_ERR_INVALID_STATE when the load failed.
- *
- * "still loading" and "failed" are different user-facing situations, so they
- * must not collapse into one error code: the first one is a normal state the UI
- * shows as 「词库加载中…」, the second one is a real failure.
- */
 static esp_err_t book_guard(void)
 {
     switch (__atomic_load_n(&s_book_state, __ATOMIC_ACQUIRE)) {
-    case WORD_BOOK_READY:
-        return ESP_OK;
-    case WORD_BOOK_LOADING:
-        return ESP_ERR_NOT_FINISHED;
+    case WORD_BOOK_READY:   return ESP_OK;
+    case WORD_BOOK_LOADING: return ESP_ERR_NOT_FINISHED;
     case WORD_BOOK_FAILED:
-    default:
-        return ESP_ERR_INVALID_STATE;
+    default:                return ESP_ERR_INVALID_STATE;
     }
 }
 
-/** Has the background loader finished (either way)? */
 static bool book_settled(void)
 {
     return __atomic_load_n(&s_book_state, __ATOMIC_ACQUIRE) != WORD_BOOK_LOADING;
 }
 
-/*
- * The loader's stack.
- *
- * 4 KB is the smallest stack that still leaves room for the SD-card read and
- * the cJSON parse of the book (the parse itself is bounded by the depth guard
- * in sys_json_parse(), so the recursion is shallow - the 7000 cJSON nodes live
- * in the heap, not on the stack).
- *
- * The task prints its stack high water mark when it is done, so "is 4 KB
- * enough?" is answered by the log of the next boot instead of by a guess.
- * See the README for the exact threshold.
- */
-#define WORD_BOOK_TASK_STACK 4096
+/* ------------------------------------------------------------------------ */
+/* PSRAM dynamic string builder (avoids cJSON DOM explosion on big exports)  */
+/* ------------------------------------------------------------------------ */
 
-/*
- * The loader runs at the **same priority as the main task** (1), and that is
- * the whole point of moving the load off the boot path:
- *
- *   - a *higher* priority would preempt the main task for the whole parse, so
- *     the boot would still wait the same 343 ms - only the bill would change;
- *   - the same priority means the two share the core: the main task finishes
- *     its remaining init while the loader grinds in the background, and the
- *     loader even gets the main task's blocking waits (NVS, SD, network) for
- *     free.
- *
- * The UI is not affected: the LVGL task runs at priority 6 (see
- * esp_lv_adapter.h), far above this one.
- */
-#define WORD_BOOK_TASK_PRIO  1
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} sb_t;
 
-/**
- * Load the book in the background.
- *
- * Runs on its own task so the boot path does not pay the ~343 ms of the SD-card
- * read plus the JSON parse. The result is announced through the events.
- */
-static void word_book_worker(void *arg)
+static void sb_init(sb_t *sb, size_t initial_cap)
 {
-    (void)arg;
+    sb->buf = (char *)psram_malloc(initial_cap);
+    sb->len = 0;
+    sb->cap = sb->buf ? initial_cap : 0;
+    sb->oom = (sb->buf == NULL);
+    if (sb->buf != NULL) {
+        sb->buf[0] = '\0';
+    }
+}
 
-    const esp_err_t err = word_reload();
-    if (err != ESP_OK) {
-        /* The failure was already logged and posted as WORD_EVENT_LOAD_FAILED. */
-        SYS_LOGE(TAG, "the wordbook could not be loaded: %s", esp_err_to_name(err));
-    } else {
-        SYS_LOGI(TAG, "the wordbook is ready");
+static void sb_reserve(sb_t *sb, size_t extra)
+{
+    if (sb->oom) {
+        return;
+    }
+    if (sb->len + extra + 1 <= sb->cap) {
+        return;
+    }
+    size_t ncap = sb->cap ? sb->cap * 2 : 1024;
+    while (ncap < sb->len + extra + 1) {
+        ncap *= 2;
+    }
+    char *nbuf = (char *)psram_malloc(ncap);
+    if (nbuf == NULL) {
+        sb->oom = true;
+        return;
+    }
+    if (sb->buf != NULL) {
+        memcpy(nbuf, sb->buf, sb->len + 1);
+        heap_caps_free(sb->buf);
+    }
+    sb->buf = nbuf;
+    sb->cap = ncap;
+}
+
+static void sb_append_mem(sb_t *sb, const char *s, size_t n)
+{
+    sb_reserve(sb, n);
+    if (sb->oom) {
+        return;
+    }
+    memcpy(sb->buf + sb->len, s, n);
+    sb->len += n;
+    sb->buf[sb->len] = '\0';
+}
+
+static void sb_append(sb_t *sb, const char *s)
+{
+    sb_append_mem(sb, s, strlen(s));
+}
+
+static void sb_append_json_str(sb_t *sb, const char *s)
+{
+    sb_append_mem(sb, "\"", 1);
+    if (s != NULL) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+            switch (*p) {
+            case '"':  sb_append_mem(sb, "\\\"", 2); break;
+            case '\\': sb_append_mem(sb, "\\\\", 2); break;
+            case '\n': sb_append_mem(sb, "\\n", 2);  break;
+            case '\r': sb_append_mem(sb, "\\r", 2);  break;
+            case '\t': sb_append_mem(sb, "\\t", 2);  break;
+            default:
+                if (*p < 0x20) {
+                    char esc[8];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)*p);
+                    sb_append(sb, esc);
+                } else {
+                    sb_append_mem(sb, (const char *)p, 1);
+                }
+                break;
+            }
+        }
+    }
+    sb_append_mem(sb, "\"", 1);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Global cross-book spelling-keyed memory table (caller holds s_lock)       */
+/* ------------------------------------------------------------------------ */
+
+static void mem_ht_rebuild_locked(size_t new_cap)
+{
+    int32_t *ht = (int32_t *)psram_malloc(new_cap * sizeof(int32_t));
+    if (ht == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < new_cap; i++) {
+        ht[i] = -1;
+    }
+    const size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s_mem_count; i++) {
+        size_t slot = s_mem[i].hash & mask;
+        while (ht[slot] >= 0) {
+            slot = (slot + 1) & mask;
+        }
+        ht[slot] = (int32_t)i;
+    }
+    heap_caps_free(s_mem_ht);
+    s_mem_ht = ht;
+    s_mem_ht_cap = new_cap;
+}
+
+static word_mem_entry_t *mem_find_locked(const char *spelling_any, uint32_t known_hash)
+{
+    if (s_mem_count == 0 || s_mem_ht == NULL || s_mem_ht_cap == 0 || spelling_any == NULL) {
+        return NULL;
+    }
+    char lower[WORD_SPELLING_MAX];
+    const uint32_t h = (known_hash != 0) ? known_hash : fnv1a_lower(spelling_any, lower, sizeof(lower));
+    if (known_hash != 0) {
+        (void)fnv1a_lower(spelling_any, lower, sizeof(lower));
+    }
+    const size_t mask = s_mem_ht_cap - 1;
+    size_t slot = h & mask;
+    while (s_mem_ht[slot] >= 0) {
+        word_mem_entry_t *e = &s_mem[s_mem_ht[slot]];
+        if (e->hash == h && strcmp(e->spelling, lower) == 0) {
+            return e;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
+}
+
+static word_mem_entry_t *mem_get_or_create_locked(const char *spelling_any)
+{
+    char lower[WORD_SPELLING_MAX];
+    const uint32_t h = fnv1a_lower(spelling_any, lower, sizeof(lower));
+    if (lower[0] == '\0') {
+        return NULL;
+    }
+    word_mem_entry_t *existing = mem_find_locked(lower, h);
+    if (existing != NULL) {
+        return existing;
+    }
+    if (s_mem_count >= WORD_MEM_MAX) {
+        return NULL;
+    }
+    if (s_mem_count >= s_mem_cap) {
+        size_t ncap = (s_mem_cap == 0) ? 256 : s_mem_cap * 2;
+        if (ncap > WORD_MEM_MAX) {
+            ncap = WORD_MEM_MAX;
+        }
+        word_mem_entry_t *narr = (word_mem_entry_t *)psram_calloc(ncap, sizeof(word_mem_entry_t));
+        if (narr == NULL) {
+            return NULL;
+        }
+        if (s_mem != NULL) {
+            memcpy(narr, s_mem, s_mem_count * sizeof(word_mem_entry_t));
+            heap_caps_free(s_mem);
+        }
+        s_mem = narr;
+        s_mem_cap = ncap;
+    }
+    if (s_mem_ht_cap == 0 || (s_mem_count + 1) * 10 >= s_mem_ht_cap * 6) {
+        size_t hcap = (s_mem_ht_cap == 0) ? 512 : s_mem_ht_cap * 2;
+        while ((s_mem_count + 1) * 10 >= hcap * 6) {
+            hcap *= 2;
+        }
+        mem_ht_rebuild_locked(hcap);
+    }
+    if (s_mem_ht == NULL) {
+        return NULL;
     }
 
-    /*
-     * Stack high water mark: how many bytes of the 4 KB were *never* touched.
-     * The number is what decides whether the stack can be shrunk (or has to
-     * grow) - see the README.
-     */
-    const UBaseType_t hwm = uxTaskGetStackHighWaterMark(NULL);
-    SYS_LOGI(TAG, "book loader: %u stack item(s) (~%u B) never used",
-             (unsigned)hwm, (unsigned)(hwm * sizeof(StackType_t)));
+    const size_t idx = s_mem_count++;
+    word_mem_entry_t *e = &s_mem[idx];
+    memset(e, 0, sizeof(*e));
+    e->hash = h;
+    strlcpy(e->spelling, lower, sizeof(e->spelling));
+    e->difficulty = WORD_SSP_D_DEFAULT;
 
-    vTaskDelete(NULL);
+    const size_t mask = s_mem_ht_cap - 1;
+    size_t slot = h & mask;
+    while (s_mem_ht[slot] >= 0) {
+        slot = (slot + 1) & mask;
+    }
+    s_mem_ht[slot] = (int32_t)idx;
+    return e;
 }
 
-static void book_path(char *out, size_t len, const char *book)
+static void apply_mem_to_item_locked(word_item_t *item)
 {
-    snprintf(out, len, WORD_BOOK_DIR "/%s.json", book);
+    word_mem_entry_t *m = mem_find_locked(item->spelling, 0);
+    if (m != NULL) {
+        item->level = m->level;
+        item->difficulty = m->difficulty;
+        item->halflife = m->halflife;
+        item->review_count = m->review_count;
+        item->next_review_ts = m->next_review_ts;
+        item->reviewed_at = m->reviewed_at;
+    } else {
+        item->level = 0;
+        item->difficulty = WORD_SSP_D_DEFAULT;
+        item->halflife = 0.0f;
+        item->review_count = 0;
+        item->next_review_ts = 0;
+        item->reviewed_at = 0;
+    }
 }
 
-esp_err_t word_load_from_sd(const char *path)
+/* ------------------------------------------------------------------------ */
+/* Personal notebook membership index                                        */
+/* ------------------------------------------------------------------------ */
+
+static bool nb_contains_locked(const char *spelling)
 {
-    if (path == NULL || path[0] == '\0') {
+    if (s_nb_keys == NULL || s_nb_count == 0 || spelling == NULL) {
+        return false;
+    }
+    char lower[WORD_SPELLING_MAX];
+    const uint32_t h = fnv1a_lower(spelling, lower, sizeof(lower));
+    for (size_t i = 0; i < s_nb_count; i++) {
+        if (s_nb_keys[i].hash == h && strcmp(s_nb_keys[i].spelling, lower) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void nb_refresh_index(void)
+{
+    if (!storage_available()) {
+        return;
+    }
+    char abspath[192];
+    if (storage_abspath(WORD_NOTEBOOK_FILE, abspath, sizeof(abspath)) != ESP_OK) {
+        return;
+    }
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_nb_count = 0;
+        xSemaphoreGive(s_lock);
+        return;
+    }
+
+    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    word_nb_key_t *keys = (word_nb_key_t *)psram_calloc(WORD_NB_MAX, sizeof(word_nb_key_t));
+    size_t count = 0;
+    if (line != NULL && keys != NULL) {
+        while (count < WORD_NB_MAX && fgets(line, WORD_LINE_BUF_SIZE, fp) != NULL) {
+            cJSON *obj = sys_json_parse(line, 12);
+            if (obj == NULL) {
+                continue;
+            }
+            if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "_meta"))) {
+                cJSON_Delete(obj);
+                continue;
+            }
+            const cJSON *sp = cJSON_GetObjectItemCaseSensitive(obj, "spelling");
+            if (cJSON_IsString(sp) && sp->valuestring[0] != '\0') {
+                keys[count].hash = fnv1a_lower(sp->valuestring, keys[count].spelling,
+                                               sizeof(keys[count].spelling));
+                if (keys[count].spelling[0] != '\0') {
+                    count++;
+                }
+            }
+            cJSON_Delete(obj);
+        }
+    }
+    fclose(fp);
+    heap_caps_free(line);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    heap_caps_free(s_nb_keys);
+    s_nb_keys = keys;
+    s_nb_count = count;
+    xSemaphoreGive(s_lock);
+}
+
+bool word_notebook_contains(const char *spelling)
+{
+    if (!s_initialized || spelling == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool found = nb_contains_locked(spelling);
+    xSemaphoreGive(s_lock);
+    return found;
+}
+
+size_t word_notebook_count(void)
+{
+    if (!s_initialized) {
+        return 0;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const size_t n = s_nb_count;
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+static void append_item_jsonl(sb_t *sb, const word_item_t *it)
+{
+    char head[48];
+    snprintf(head, sizeof(head), "{\"id\":%lu,\"spelling\":", (unsigned long)it->id);
+    sb_append(sb, head);
+    sb_append_json_str(sb, it->spelling);
+    sb_append(sb, ",\"phonetic\":");
+    sb_append_json_str(sb, it->phonetic);
+    sb_append(sb, ",\"meaning\":");
+    sb_append_json_str(sb, it->meaning);
+    sb_append(sb, ",\"example\":");
+    sb_append_json_str(sb, it->example);
+    if (it->example_cn[0] != '\0') {
+        sb_append(sb, ",\"example_cn\":");
+        sb_append_json_str(sb, it->example_cn);
+    }
+    if (it->note[0] != '\0') {
+        sb_append(sb, ",\"note\":");
+        sb_append_json_str(sb, it->note);
+    }
+    sb_append(sb, "}\n");
+}
+
+static void parse_item_fields(const cJSON *obj, uint32_t fallback_id, word_item_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    const cJSON *f = cJSON_GetObjectItemCaseSensitive(obj, "id");
+    out->id = (cJSON_IsNumber(f) && f->valuedouble > 0) ? (uint32_t)f->valuedouble : fallback_id;
+
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "spelling")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->spelling, f->valuestring, sizeof(out->spelling));
+    }
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "phonetic")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->phonetic, f->valuestring, sizeof(out->phonetic));
+    }
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "meaning")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->meaning, f->valuestring, sizeof(out->meaning));
+    }
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "example")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->example, f->valuestring, sizeof(out->example));
+    }
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "example_cn")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->example_cn, f->valuestring, sizeof(out->example_cn));
+    }
+    if ((f = cJSON_GetObjectItemCaseSensitive(obj, "note")) != NULL && cJSON_IsString(f)) {
+        strlcpy(out->note, f->valuestring, sizeof(out->note));
+    }
+}
+
+static esp_err_t ensure_notebook_exists(void)
+{
+    if (!storage_available()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    char abspath[192];
+    if (storage_abspath(WORD_NOTEBOOK_FILE, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    struct stat st;
+    if (stat(abspath, &st) == 0 && st.st_size > 0) {
+        return ESP_OK;
+    }
+    static const char kMeta[] =
+        "{\"_meta\":true,\"title\":\"我的生词本\",\"lang\":\"en\",\"version\":2}\n";
+    return storage_write_file(WORD_NOTEBOOK_FILE, kMeta, sizeof(kMeta) - 1);
+}
+
+esp_err_t word_notebook_upsert(const word_item_t *item)
+{
+    if (!s_initialized || item == NULL || item->spelling[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!storage_available()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    (void)ensure_notebook_exists();
+
+    char target_lower[WORD_SPELLING_MAX];
+    (void)fnv1a_lower(item->spelling, target_lower, sizeof(target_lower));
+
+    char abspath[192];
+    if (storage_abspath(WORD_NOTEBOOK_FILE, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_FAIL;
+    }
+
+    sb_t sb;
+    sb_init(&sb, 4096);
+    if (sb.oom) {
+        return ESP_ERR_NO_MEM;
+    }
+    sb_append(&sb, "{\"_meta\":true,\"title\":\"我的生词本\",\"lang\":\"en\",\"version\":2}\n");
+
+    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    word_item_t *cur = (word_item_t *)psram_malloc(sizeof(word_item_t));
+    if (line == NULL || cur == NULL) {
+        heap_caps_free(sb.buf);
+        heap_caps_free(line);
+        heap_caps_free(cur);
+        return ESP_ERR_NO_MEM;
+    }
+
+    uint32_t next_id = 1;
+    bool replaced = false;
+    FILE *fp = fopen(abspath, "r");
+    if (fp != NULL) {
+        while (fgets(line, WORD_LINE_BUF_SIZE, fp) != NULL) {
+            cJSON *obj = sys_json_parse(line, 12);
+            if (obj == NULL) {
+                continue;
+            }
+            if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "_meta"))) {
+                cJSON_Delete(obj);
+                continue;
+            }
+            parse_item_fields(obj, next_id, cur);
+            cJSON_Delete(obj);
+            if (cur->spelling[0] == '\0') {
+                continue;
+            }
+            char cur_lower[WORD_SPELLING_MAX];
+            (void)fnv1a_lower(cur->spelling, cur_lower, sizeof(cur_lower));
+            if (strcmp(cur_lower, target_lower) == 0) {
+                *cur = *item;
+                cur->id = next_id++;
+                append_item_jsonl(&sb, cur);
+                replaced = true;
+            } else {
+                cur->id = next_id++;
+                append_item_jsonl(&sb, cur);
+            }
+        }
+        fclose(fp);
+    }
+    heap_caps_free(line);
+
+    if (!replaced) {
+        *cur = *item;
+        cur->id = next_id++;
+        append_item_jsonl(&sb, cur);
+    }
+    heap_caps_free(cur);
+
+    if (sb.oom) {
+        heap_caps_free(sb.buf);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
+    heap_caps_free(sb.buf);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    nb_refresh_index();
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, NULL, 0);
+    (void)sys_notify("word_updated", "{\"reason\":\"notebook\"}");
+
+    if (strcmp(s_book, WORD_NOTEBOOK_NAME) == 0) {
+        (void)word_reload_async();
+    }
+    return ESP_OK;
+}
+
+esp_err_t word_notebook_remove(const char *spelling)
+{
+    if (!s_initialized || spelling == NULL || spelling[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
     if (!storage_available()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    const char *relative = path;
-    /* Accept both an absolute path inside the app dir and a relative one. */
-    const char *root = storage_app_dir();
-    if (root != NULL && strncmp(path, root, strlen(root)) == 0) {
-        relative = path + strlen(root);
-        while (*relative == '/') {
-            relative++;
+    char target_lower[WORD_SPELLING_MAX];
+    (void)fnv1a_lower(spelling, target_lower, sizeof(target_lower));
+
+    char abspath[192];
+    if (storage_abspath(WORD_NOTEBOOK_FILE, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    sb_t sb;
+    sb_init(&sb, 4096);
+    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    word_item_t *cur = (word_item_t *)psram_malloc(sizeof(word_item_t));
+    if (sb.oom || line == NULL || cur == NULL) {
+        fclose(fp);
+        heap_caps_free(sb.buf);
+        heap_caps_free(line);
+        heap_caps_free(cur);
+        return ESP_ERR_NO_MEM;
+    }
+    sb_append(&sb, "{\"_meta\":true,\"title\":\"我的生词本\",\"lang\":\"en\",\"version\":2}\n");
+
+    uint32_t next_id = 1;
+    bool removed = false;
+    while (fgets(line, WORD_LINE_BUF_SIZE, fp) != NULL) {
+        cJSON *obj = sys_json_parse(line, 12);
+        if (obj == NULL) {
+            continue;
         }
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "_meta"))) {
+            cJSON_Delete(obj);
+            continue;
+        }
+        parse_item_fields(obj, next_id, cur);
+        cJSON_Delete(obj);
+        if (cur->spelling[0] == '\0') {
+            continue;
+        }
+        char cur_lower[WORD_SPELLING_MAX];
+        (void)fnv1a_lower(cur->spelling, cur_lower, sizeof(cur_lower));
+        if (strcmp(cur_lower, target_lower) == 0) {
+            removed = true;
+            continue;
+        }
+        cur->id = next_id++;
+        append_item_jsonl(&sb, cur);
+    }
+    fclose(fp);
+    heap_caps_free(line);
+    heap_caps_free(cur);
+
+    if (!removed) {
+        heap_caps_free(sb.buf);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
+    heap_caps_free(sb.buf);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    nb_refresh_index();
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, NULL, 0);
+    (void)sys_notify("word_updated", "{\"reason\":\"notebook\"}");
+
+    if (strcmp(s_book, WORD_NOTEBOOK_NAME) == 0) {
+        (void)word_reload_async();
+    }
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Card hydration (16-slot PSRAM LRU cache + fseek single-line read)         */
+/* ------------------------------------------------------------------------ */
+
+static void cache_clear_locked(void)
+{
+    if (s_card_cache != NULL) {
+        for (size_t i = 0; i < WORD_CARD_CACHE_SLOTS; i++) {
+            s_card_cache[i].valid = false;
+        }
+    }
+}
+
+static esp_err_t hydrate_index(size_t idx, word_item_t *out)
+{
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t offset = 0;
+    uint16_t line_len = 0;
+    uint32_t word_id = 0;
+    uint32_t gen = 0;
+    char relpath[96];
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (idx >= s_count || s_index == NULL) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    /* Fast path 1: legacy monolithic JSON book already in PSRAM. */
+    if (s_index[idx].offset == WORD_OFFSET_LEGACY && s_legacy_items != NULL) {
+        *out = s_legacy_items[idx];
+        apply_mem_to_item_locked(out);
+        out->in_notebook = nb_contains_locked(out->spelling);
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+
+    /* Fast path 2: 16-slot LRU cache hit. */
+    if (s_card_cache != NULL) {
+        for (size_t i = 0; i < WORD_CARD_CACHE_SLOTS; i++) {
+            if (s_card_cache[i].valid && s_card_cache[i].book_gen == s_book_gen &&
+                s_card_cache[i].idx == idx) {
+                *out = s_card_cache[i].item;
+                apply_mem_to_item_locked(out);
+                out->in_notebook = nb_contains_locked(out->spelling);
+                xSemaphoreGive(s_lock);
+                return ESP_OK;
+            }
+        }
+    }
+
+    offset = s_index[idx].offset;
+    line_len = s_index[idx].line_len;
+    word_id = s_index[idx].id;
+    gen = s_book_gen;
+    strlcpy(relpath, s_book_relpath, sizeof(relpath));
+    xSemaphoreGive(s_lock);
+
+    /* Slow path: fseek + read single JSONL line from SD card. */
+    char abspath[192];
+    if (storage_abspath(relpath, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const size_t read_sz = (line_len > 0 && line_len < WORD_LINE_BUF_SIZE)
+                               ? (size_t)line_len
+                               : (WORD_LINE_BUF_SIZE - 1);
+    char *buf = (char *)psram_malloc(read_sz + 1);
+    if (buf == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        heap_caps_free(buf);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (fseek(fp, (long)offset, SEEK_SET) != 0) {
+        fclose(fp);
+        heap_caps_free(buf);
+        return ESP_FAIL;
+    }
+    const size_t got = fread(buf, 1, read_sz, fp);
+    fclose(fp);
+    buf[got] = '\0';
+
+    cJSON *obj = sys_json_parse(buf, 12);
+    heap_caps_free(buf);
+    if (obj == NULL) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    parse_item_fields(obj, word_id, out);
+    cJSON_Delete(obj);
+    out->id = word_id;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_card_cache != NULL && gen == s_book_gen) {
+        const size_t slot = (s_cache_clock++) % WORD_CARD_CACHE_SLOTS;
+        s_card_cache[slot].book_gen = gen;
+        s_card_cache[slot].idx = (uint32_t)idx;
+        s_card_cache[slot].item = *out;
+        s_card_cache[slot].valid = true;
+    }
+    apply_mem_to_item_locked(out);
+    out->in_notebook = nb_contains_locked(out->spelling);
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Memory persistence & migration (words/memory.json)                        */
+/* ------------------------------------------------------------------------ */
+
+esp_err_t word_memory_export_json(char **out_json, size_t *out_len)
+{
+    if (out_json == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_json = NULL;
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+
+    sb_t sb;
+    sb_init(&sb, 4096);
+    if (sb.oom) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    char hdr[220];
+    snprintf(hdr, sizeof(hdr),
+             "{\"version\":2,\"book\":\"%s\",\"daily_new\":%lu,\"daily_review_max\":%lu,"
+             "\"known_total\":%lu,\"fuzzy_total\":%lu,\"unknown_total\":%lu,\"items\":{",
+             s_book, (unsigned long)s_daily_new, (unsigned long)s_daily_review_max,
+             (unsigned long)s_known_total, (unsigned long)s_fuzzy_total,
+             (unsigned long)s_unknown_total);
+    sb_append(&sb, hdr);
+
+    bool first = true;
+    for (size_t i = 0; i < s_mem_count && !sb.oom; i++) {
+        const word_mem_entry_t *e = &s_mem[i];
+        if (e->review_count == 0 || e->spelling[0] == '\0') {
+            continue;
+        }
+        if (!first) {
+            sb_append_mem(&sb, ",", 1);
+        }
+        first = false;
+        sb_append_json_str(&sb, e->spelling);
+        char val[160];
+        snprintf(val, sizeof(val),
+                 ":{\"lv\":%u,\"n\":%u,\"last\":%u,\"d\":%u,\"h\":%.2f,"
+                 "\"next\":%lld,\"at\":%lld}",
+                 (unsigned)e->level, (unsigned)e->review_count,
+                 (unsigned)e->last_result, (unsigned)e->difficulty,
+                 (double)e->halflife,
+                 (long long)e->next_review_ts, (long long)e->reviewed_at);
+        sb_append(&sb, val);
+    }
+    sb_append(&sb, "}}");
+    xSemaphoreGive(s_lock);
+
+    if (sb.oom) {
+        heap_caps_free(sb.buf);
+        return ESP_ERR_NO_MEM;
+    }
+    *out_json = sb.buf;
+    if (out_len != NULL) {
+        *out_len = sb.len;
+    }
+    return ESP_OK;
+}
+
+esp_err_t word_memory_import_json(const char *json, size_t *imported_count)
+{
+    if (json == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    cJSON *root = sys_json_parse(json, 16);
+    if (root == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t merged = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    const cJSON *f = cJSON_GetObjectItemCaseSensitive(root, "known_total");
+    if (cJSON_IsNumber(f) && (uint32_t)f->valuedouble > s_known_total) {
+        s_known_total = (uint32_t)f->valuedouble;
+    }
+    f = cJSON_GetObjectItemCaseSensitive(root, "fuzzy_total");
+    if (cJSON_IsNumber(f) && (uint32_t)f->valuedouble > s_fuzzy_total) {
+        s_fuzzy_total = (uint32_t)f->valuedouble;
+    }
+    f = cJSON_GetObjectItemCaseSensitive(root, "unknown_total");
+    if (cJSON_IsNumber(f) && (uint32_t)f->valuedouble > s_unknown_total) {
+        s_unknown_total = (uint32_t)f->valuedouble;
+    }
+
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+    if (cJSON_IsObject(items)) {
+        const cJSON *entry = NULL;
+        cJSON_ArrayForEach(entry, items) {
+            if (!cJSON_IsObject(entry) || entry->string == NULL || entry->string[0] == '\0') {
+                continue;
+            }
+            const cJSON *at_j = cJSON_GetObjectItemCaseSensitive(entry, "at");
+            const cJSON *n_j = cJSON_GetObjectItemCaseSensitive(entry, "n");
+            const int64_t in_at = cJSON_IsNumber(at_j) ? (int64_t)at_j->valuedouble : 0;
+            const uint16_t in_n = cJSON_IsNumber(n_j) ? (uint16_t)n_j->valuedouble : 0;
+
+            word_mem_entry_t *e = mem_get_or_create_locked(entry->string);
+            if (e == NULL) {
+                continue;
+            }
+            /* Merge rule: newer reviewed_at wins; on tie, higher review_count wins. */
+            if (e->review_count > 0 &&
+                (in_at < e->reviewed_at || (in_at == e->reviewed_at && in_n <= e->review_count))) {
+                continue;
+            }
+
+            const cJSON *lv_j = cJSON_GetObjectItemCaseSensitive(entry, "lv");
+            if (lv_j == NULL) {
+                lv_j = cJSON_GetObjectItemCaseSensitive(entry, "level");
+            }
+            if (cJSON_IsNumber(lv_j)) {
+                e->level = (uint8_t)lv_j->valuedouble;
+            }
+            e->review_count = in_n;
+            const cJSON *last_j = cJSON_GetObjectItemCaseSensitive(entry, "last");
+            if (cJSON_IsNumber(last_j)) {
+                e->last_result = (uint8_t)last_j->valuedouble;
+            }
+            const cJSON *d_j = cJSON_GetObjectItemCaseSensitive(entry, "d");
+            if (cJSON_IsNumber(d_j) && d_j->valuedouble >= WORD_SSP_D_MIN &&
+                d_j->valuedouble <= WORD_SSP_D_MAX) {
+                e->difficulty = (uint8_t)d_j->valuedouble;
+            }
+            const cJSON *h_j = cJSON_GetObjectItemCaseSensitive(entry, "h");
+            if (cJSON_IsNumber(h_j) && h_j->valuedouble > 0.0) {
+                e->halflife = (float)h_j->valuedouble;
+            }
+            const cJSON *next_j = cJSON_GetObjectItemCaseSensitive(entry, "next");
+            if (cJSON_IsNumber(next_j)) {
+                e->next_review_ts = (int64_t)next_j->valuedouble;
+            }
+            e->reviewed_at = in_at;
+            merged++;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    cJSON_Delete(root);
+
+    if (imported_count != NULL) {
+        *imported_count = merged;
+    }
+    return ESP_OK;
+}
+
+static void load_memory_once(void)
+{
+    if (s_mem_loaded || !storage_available()) {
+        return;
     }
 
     char *json = NULL;
     size_t len = 0;
-    esp_err_t err = storage_read_text(relative, &json, &len);
-    if (err != ESP_OK) {
-        SYS_LOGW(TAG, "cannot read wordbook '%s': %s", relative, esp_err_to_name(err));
-        book_set_state(WORD_BOOK_FAILED, err);
-        (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOAD_FAILED, &err, sizeof(err));
-        return err;
+    if (storage_read_text(WORD_MEMORY_FILE, &json, &len) == ESP_OK && json != NULL) {
+        size_t cnt = 0;
+        if (word_memory_import_json(json, &cnt) == ESP_OK) {
+            SYS_LOGI(TAG, "loaded cross-book memory (%u words)", (unsigned)cnt);
+        }
+        free(json);
+        s_mem_loaded = true;
+        return;
     }
 
-    err = parse_book(json);
-    free(json);
-    if (err != ESP_OK) {
-        book_set_state(WORD_BOOK_FAILED, err);
-        (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOAD_FAILED, &err, sizeof(err));
-        return err;
+    /* Auto-migrate legacy words/progress.json (keyed by "<book>#w<id>") if present. */
+    if (storage_read_text(WORD_LEGACY_PROG_FILE, &json, &len) == ESP_OK && json != NULL) {
+        cJSON *root = sys_json_parse(json, 16);
+        free(json);
+        if (root != NULL) {
+            size_t migrated = 0;
+            const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+            if (cJSON_IsObject(items)) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                for (size_t i = 0; i < s_count; i++) {
+                    char key[64];
+                    snprintf(key, sizeof(key), "%s#w%lu", s_book, (unsigned long)s_index[i].id);
+                    const cJSON *entry = cJSON_GetObjectItemCaseSensitive(items, key);
+                    if (!cJSON_IsObject(entry)) {
+                        continue;
+                    }
+                    word_mem_entry_t *e = mem_get_or_create_locked(s_index[i].spelling);
+                    if (e == NULL) {
+                        continue;
+                    }
+                    const cJSON *f;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "level")) && cJSON_IsNumber(f))
+                        e->level = (uint8_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "n")) && cJSON_IsNumber(f))
+                        e->review_count = (uint16_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "last")) && cJSON_IsNumber(f))
+                        e->last_result = (uint8_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "next")) && cJSON_IsNumber(f))
+                        e->next_review_ts = (int64_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "at")) && cJSON_IsNumber(f))
+                        e->reviewed_at = (int64_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "d")) && cJSON_IsNumber(f))
+                        e->difficulty = (uint8_t)f->valuedouble;
+                    if ((f = cJSON_GetObjectItemCaseSensitive(entry, "h")) && cJSON_IsNumber(f))
+                        e->halflife = (float)f->valuedouble;
+                    migrated++;
+                }
+                xSemaphoreGive(s_lock);
+            }
+            cJSON_Delete(root);
+            s_mem_loaded = true;
+            if (migrated > 0) {
+                SYS_LOGI(TAG, "migrated %u words from legacy progress.json -> memory.json",
+                         (unsigned)migrated);
+                (void)word_save_progress_async();
+            }
+            return;
+        }
+    }
+    s_mem_loaded = true;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Deferred save worker + study history log                                  */
+/* ------------------------------------------------------------------------ */
+
+static void flush_history_pending(void)
+{
+    if (!storage_available() || s_hist_pending == NULL) {
+        return;
+    }
+    word_review_log_entry_t local[WORD_HIST_PENDING_MAX];
+    size_t n = 0;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    n = s_hist_pending_count;
+    if (n > WORD_HIST_PENDING_MAX) {
+        n = WORD_HIST_PENDING_MAX;
+    }
+    if (n > 0) {
+        memcpy(local, s_hist_pending, n * sizeof(word_review_log_entry_t));
+        s_hist_pending_count = 0;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (n == 0) {
+        return;
     }
 
-    s_queue_pos = 0;
+    sb_t sb;
+    sb_init(&sb, n * 96);
+    if (sb.oom) {
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char head[32];
+        snprintf(head, sizeof(head), "{\"id\":%lu,\"spelling\":", (unsigned long)local[i].id);
+        sb_append(&sb, head);
+        sb_append_json_str(&sb, local[i].spelling);
+        char tail[80];
+        snprintf(tail, sizeof(tail), ",\"result\":\"%s\",\"at\":%lld}\n",
+                 word_review_name((word_review_result_t)local[i].result),
+                 (long long)local[i].at);
+        sb_append(&sb, tail);
+    }
+    if (!sb.oom) {
+        (void)storage_append_file(WORD_HISTORY_FILE, sb.buf, sb.len);
+    }
+    heap_caps_free(sb.buf);
+}
+
+static void word_save_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        vTaskDelay(pdMS_TO_TICKS(WORD_SAVE_DEBOUNCE_MS));
+        flush_history_pending();
+        esp_err_t err = word_save_progress();
+        if (err == ESP_ERR_NOT_FINISHED) {
+            for (int i = 0; i < 10 && err == ESP_ERR_NOT_FINISHED; i++) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                err = word_save_progress();
+            }
+        }
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            SYS_LOGW(TAG, "deferred memory save failed: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+esp_err_t word_save_progress(void)
+{
+    if (!s_initialized || !storage_available()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!book_settled()) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+    char *json = NULL;
+    size_t len = 0;
+    esp_err_t err = word_memory_export_json(&json, &len);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = storage_write_file(WORD_MEMORY_FILE, json, len);
+    heap_caps_free(json);
+    if (err == ESP_OK) {
+        (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_PROGRESS_SAVED, NULL, 0);
+    }
+    return err;
+}
+
+esp_err_t word_save_progress_async(void)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_save_lock == NULL) {
+        s_save_lock = xSemaphoreCreateMutexStatic(&s_save_lock_buf);
+    }
+    xSemaphoreTake(s_save_lock, portMAX_DELAY);
+    if (s_save_task == NULL) {
+        if (xTaskCreate(word_save_worker, "th_word_save", WORD_SAVE_TASK_STACK,
+                        NULL, WORD_SAVE_TASK_PRIO, &s_save_task) != pdPASS) {
+            s_save_task = NULL;
+            xSemaphoreGive(s_save_lock);
+            flush_history_pending();
+            return word_save_progress();
+        }
+    }
+    TaskHandle_t task = s_save_task;
+    xSemaphoreGive(s_save_lock);
+    xTaskNotifyGive(task);
+    return ESP_OK;
+}
+
+esp_err_t word_history_append(uint32_t id, const char *spelling,
+                              word_review_result_t result)
+{
+    if (!s_initialized || spelling == NULL || s_hist_pending == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_hist_pending_count < WORD_HIST_PENDING_MAX) {
+        word_review_log_entry_t *e = &s_hist_pending[s_hist_pending_count++];
+        e->id = id;
+        strlcpy(e->spelling, spelling, sizeof(e->spelling));
+        e->result = (uint8_t)result;
+        e->at = now_stamp();
+    }
+    xSemaphoreGive(s_lock);
+    return word_save_progress_async();
+}
+
+esp_err_t word_history_read(word_review_log_entry_t *out, size_t max,
+                            size_t *count, bool today_only)
+{
+    if (count != NULL) {
+        *count = 0;
+    }
+    if (out == NULL || max == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!storage_available()) {
+        return ESP_OK;
+    }
+    flush_history_pending();
+
+    char abspath[192];
+    if (storage_abspath(WORD_HISTORY_FILE, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_OK;
+    }
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        return ESP_OK;
+    }
+
+    const int64_t day0 = today_only ? day_start_stamp() : 0;
+    word_review_log_entry_t *ring = (word_review_log_entry_t *)psram_calloc(
+        max, sizeof(word_review_log_entry_t));
+    char *line = (char *)psram_malloc(512);
+    if (ring == NULL || line == NULL) {
+        fclose(fp);
+        heap_caps_free(ring);
+        heap_caps_free(line);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t total = 0;
+    while (fgets(line, 512, fp) != NULL) {
+        cJSON *obj = sys_json_parse(line, 8);
+        if (obj == NULL) {
+            continue;
+        }
+        const cJSON *at_j = cJSON_GetObjectItemCaseSensitive(obj, "at");
+        const int64_t at = cJSON_IsNumber(at_j) ? (int64_t)at_j->valuedouble : 0;
+        if (today_only && day0 > 0 && at < day0) {
+            cJSON_Delete(obj);
+            continue;
+        }
+        word_review_log_entry_t *slot = &ring[total % max];
+        memset(slot, 0, sizeof(*slot));
+        const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(obj, "id");
+        slot->id = cJSON_IsNumber(id_j) ? (uint32_t)id_j->valuedouble : 0;
+        const cJSON *sp_j = cJSON_GetObjectItemCaseSensitive(obj, "spelling");
+        if (cJSON_IsString(sp_j)) {
+            strlcpy(slot->spelling, sp_j->valuestring, sizeof(slot->spelling));
+        }
+        const cJSON *res_j = cJSON_GetObjectItemCaseSensitive(obj, "result");
+        word_review_result_t r = WORD_REVIEW_UNKNOWN;
+        if (cJSON_IsString(res_j)) {
+            (void)word_review_from_name(res_j->valuestring, &r);
+        }
+        slot->result = (uint8_t)r;
+        slot->at = at;
+        total++;
+        cJSON_Delete(obj);
+    }
+    fclose(fp);
+    heap_caps_free(line);
+
+    const size_t keep = (total < max) ? total : max;
+    const size_t start = (total < max) ? 0 : (total % max);
+    for (size_t i = 0; i < keep; i++) {
+        out[i] = ring[(start + i) % max];
+    }
+    heap_caps_free(ring);
+    if (count != NULL) {
+        *count = keep;
+    }
+    return ESP_OK;
+}
+
+esp_err_t word_history_clear(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_hist_pending_count = 0;
+    xSemaphoreGive(s_lock);
+    if (storage_available()) {
+        (void)storage_delete_file(WORD_HISTORY_FILE);
+    }
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Queue builder (due sorted by urgency + daily_new new words)               */
+/* ------------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t idx;
+    int64_t  due_ts;
+} due_pair_t;
+
+static int cmp_due_pair(const void *a, const void *b)
+{
+    const due_pair_t *da = (const due_pair_t *)a;
+    const due_pair_t *db = (const due_pair_t *)b;
+    if (da->due_ts < db->due_ts) return -1;
+    if (da->due_ts > db->due_ts) return 1;
+    return (da->idx < db->idx) ? -1 : 1;
+}
+
+static void build_queue_locked(void)
+{
+    if (s_queue == NULL) {
+        s_queue = (word_queue_slot_t *)psram_calloc(WORD_QUEUE_CAP, sizeof(word_queue_slot_t));
+        if (s_queue == NULL) {
+            return;
+        }
+    }
     s_queue_len = 0;
+    s_queue_pos = 0;
+    s_have_last_served = false;
 
-    const size_t count = s_count;
-    SYS_LOGI(TAG, "loaded %u words from '%s' (%u B)", (unsigned)count, relative, (unsigned)len);
-    book_set_state(WORD_BOOK_READY, ESP_OK);
-    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOADED, &count, sizeof(count));
-
-    /* Restore progress last: it indexes into the freshly loaded words. */
-    if (load_progress() != ESP_OK) {
-        SYS_LOGI(TAG, "no saved progress for this book yet");
+    if (s_count == 0 || s_index == NULL) {
+        return;
     }
+
+    const int64_t now = now_stamp();
+    const size_t rev_cap = (s_daily_review_max < WORD_QUEUE_CAP) ? s_daily_review_max : WORD_QUEUE_CAP;
+    due_pair_t *due = (due_pair_t *)psram_malloc((s_count < 1024 ? s_count : 1024) * sizeof(due_pair_t));
+    size_t due_n = 0;
+    const size_t due_buf_cap = (s_count < 1024 ? s_count : 1024);
+
+    /* Pass 1: collect due review words. */
+    for (size_t i = 0; i < s_count; i++) {
+        word_mem_entry_t *m = mem_find_locked(s_index[i].spelling, s_index[i].hash);
+        if (m != NULL && m->review_count > 0 && m->next_review_ts <= now) {
+            if (due != NULL && due_n < due_buf_cap) {
+                due[due_n].idx = (uint32_t)i;
+                due[due_n].due_ts = m->next_review_ts;
+                due_n++;
+            } else if (s_queue_len < rev_cap) {
+                s_queue[s_queue_len++] = (word_queue_slot_t){ .idx = (uint32_t)i };
+            }
+        }
+    }
+    if (due != NULL) {
+        if (due_n > 1) {
+            qsort(due, due_n, sizeof(due_pair_t), cmp_due_pair);
+        }
+        for (size_t i = 0; i < due_n && s_queue_len < rev_cap; i++) {
+            s_queue[s_queue_len++] = (word_queue_slot_t){ .idx = due[i].idx };
+        }
+        heap_caps_free(due);
+    }
+
+    /* Pass 2: append new words up to s_daily_new. */
+    size_t added_new = 0;
+    for (size_t i = 0; i < s_count && added_new < s_daily_new && s_queue_len < WORD_QUEUE_CAP; i++) {
+        word_mem_entry_t *m = mem_find_locked(s_index[i].spelling, s_index[i].hash);
+        if (m == NULL || m->review_count == 0) {
+            s_queue[s_queue_len++] = (word_queue_slot_t){ .idx = (uint32_t)i };
+            added_new++;
+        }
+    }
+
+    /* Fallback: if nothing due and no new words remain, offer earliest upcoming words. */
+    if (s_queue_len == 0) {
+        size_t take = (s_count < s_daily_new) ? s_count : s_daily_new;
+        if (take > WORD_QUEUE_CAP) {
+            take = WORD_QUEUE_CAP;
+        }
+        for (size_t i = 0; i < take; i++) {
+            s_queue[s_queue_len++] = (word_queue_slot_t){ .idx = (uint32_t)i };
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Book loading (.jsonl offset indexer + legacy .json fallback)              */
+/* ------------------------------------------------------------------------ */
+
+static void free_book_buffers_locked(void)
+{
+    heap_caps_free(s_index);
+    heap_caps_free(s_legacy_items);
+    s_index = NULL;
+    s_legacy_items = NULL;
+    s_count = 0;
+    s_queue_len = 0;
+    s_queue_pos = 0;
+    s_have_last_served = false;
+    s_book_gen++;
+    cache_clear_locked();
+}
+
+static esp_err_t index_jsonl_file(const char *relpath, const char *fallback_title)
+{
+    char abspath[192];
+    if (storage_abspath(relpath, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    size_t cap = 256;
+    word_index_t *arr = (word_index_t *)psram_malloc(cap * sizeof(word_index_t));
+    if (line == NULL || arr == NULL) {
+        fclose(fp);
+        heap_caps_free(line);
+        heap_caps_free(arr);
+        return ESP_ERR_NO_MEM;
+    }
+
+    char title[WORD_BOOK_TITLE_MAX];
+    strlcpy(title, fallback_title, sizeof(title));
+
+    size_t count = 0;
+    for (;;) {
+        const long pos = ftell(fp);
+        if (fgets(line, WORD_LINE_BUF_SIZE, fp) == NULL) {
+            break;
+        }
+        const size_t llen = strlen(line);
+        if (llen < 4) {
+            continue;
+        }
+        cJSON *obj = sys_json_parse(line, 12);
+        if (obj == NULL) {
+            continue;
+        }
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "_meta"))) {
+            const cJSON *t = cJSON_GetObjectItemCaseSensitive(obj, "title");
+            if (cJSON_IsString(t) && t->valuestring[0] != '\0') {
+                strlcpy(title, t->valuestring, sizeof(title));
+            }
+            cJSON_Delete(obj);
+            continue;
+        }
+
+        const cJSON *sp = cJSON_GetObjectItemCaseSensitive(obj, "spelling");
+        if (!cJSON_IsString(sp) || sp->valuestring[0] == '\0') {
+            cJSON_Delete(obj);
+            continue;
+        }
+        if (count >= WORD_MAX_ITEMS) {
+            cJSON_Delete(obj);
+            break;
+        }
+        if (count >= cap) {
+            size_t ncap = cap * 2;
+            if (ncap > WORD_MAX_ITEMS) {
+                ncap = WORD_MAX_ITEMS;
+            }
+            word_index_t *narr = (word_index_t *)psram_malloc(ncap * sizeof(word_index_t));
+            if (narr == NULL) {
+                cJSON_Delete(obj);
+                break;
+            }
+            memcpy(narr, arr, count * sizeof(word_index_t));
+            heap_caps_free(arr);
+            arr = narr;
+            cap = ncap;
+        }
+
+        const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(obj, "id");
+        word_index_t *w = &arr[count];
+        w->id = (cJSON_IsNumber(id_j) && id_j->valuedouble > 0)
+                    ? (uint32_t)id_j->valuedouble
+                    : (uint32_t)(count + 1);
+        w->offset = (uint32_t)pos;
+        w->line_len = (uint16_t)(llen < 65535 ? llen : 65535);
+        char full_lower[WORD_SPELLING_MAX];
+        w->hash = fnv1a_lower(sp->valuestring, full_lower, sizeof(full_lower));
+        strlcpy(w->spelling, full_lower, sizeof(w->spelling));
+        count++;
+        cJSON_Delete(obj);
+    }
+
+    fclose(fp);
+    heap_caps_free(line);
+
+    /* Notebook is allowed to be empty (0 words); regular books require >= 1 word. */
+    if (count == 0 && strcmp(s_book, WORD_NOTEBOOK_NAME) != 0) {
+        heap_caps_free(arr);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    free_book_buffers_locked();
+    s_index = arr;
+    s_count = count;
+    s_book_is_jsonl = true;
+    strlcpy(s_book_relpath, relpath, sizeof(s_book_relpath));
+    strlcpy(s_book_title, title, sizeof(s_book_title));
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+static esp_err_t parse_legacy_json_file(const char *relpath, const char *fallback_title)
+{
+    char *json = NULL;
+    size_t len = 0;
+    esp_err_t err = storage_read_text(relpath, &json, &len);
+    if (err != ESP_OK || json == NULL) {
+        return err;
+    }
+    cJSON *root = sys_json_parse(json, 24);
+    free(json);
+    if (root == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char title[WORD_BOOK_TITLE_MAX];
+    strlcpy(title, fallback_title, sizeof(title));
+    const cJSON *name_j = cJSON_GetObjectItemCaseSensitive(root, "name");
+    if (cJSON_IsString(name_j) && name_j->valuestring[0] != '\0') {
+        strlcpy(title, name_j->valuestring, sizeof(title));
+    }
+
+    const cJSON *words = cJSON_GetObjectItemCaseSensitive(root, "words");
+    if (!cJSON_IsArray(words)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t raw_n = (size_t)cJSON_GetArraySize(words);
+    if (raw_n > WORD_LEGACY_MAX) {
+        SYS_LOGW(TAG, "legacy JSON book truncated from %u to %d (convert to .jsonl for 12000+)",
+                 (unsigned)raw_n, WORD_LEGACY_MAX);
+        raw_n = WORD_LEGACY_MAX;
+    }
+    if (raw_n == 0) {
+        cJSON_Delete(root);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    word_index_t *idx = (word_index_t *)psram_calloc(raw_n, sizeof(word_index_t));
+    word_item_t *items = (word_item_t *)psram_calloc(raw_n, sizeof(word_item_t));
+    if (idx == NULL || items == NULL) {
+        cJSON_Delete(root);
+        heap_caps_free(idx);
+        heap_caps_free(items);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t count = 0;
+    const cJSON *el = NULL;
+    cJSON_ArrayForEach(el, words) {
+        if (count >= raw_n || !cJSON_IsObject(el)) {
+            continue;
+        }
+        word_item_t *it = &items[count];
+        parse_item_fields(el, (uint32_t)(count + 1), it);
+        if (it->spelling[0] == '\0') {
+            continue;
+        }
+        idx[count].id = it->id;
+        idx[count].offset = WORD_OFFSET_LEGACY;
+        idx[count].line_len = 0;
+        char lower[WORD_SPELLING_MAX];
+        idx[count].hash = fnv1a_lower(it->spelling, lower, sizeof(lower));
+        strlcpy(idx[count].spelling, lower, sizeof(idx[count].spelling));
+        count++;
+    }
+    cJSON_Delete(root);
+
+    if (count == 0) {
+        heap_caps_free(idx);
+        heap_caps_free(items);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    free_book_buffers_locked();
+    s_index = idx;
+    s_legacy_items = items;
+    s_count = count;
+    s_book_is_jsonl = false;
+    strlcpy(s_book_relpath, relpath, sizeof(s_book_relpath));
+    strlcpy(s_book_title, title, sizeof(s_book_title));
+    xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 
 esp_err_t word_reload(void)
 {
-    char relative[64];
-    book_path(relative, sizeof(relative), s_book);
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    book_set_state(WORD_BOOK_LOADING, ESP_OK);
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOK_LOADING, NULL, 0);
 
-    if (storage_available() && storage_exists(relative, NULL) == ESP_OK) {
-        return word_load_from_sd(relative);
+    if (storage_available()) {
+        (void)storage_mkdir_p(WORD_DIR);
+        (void)ensure_notebook_exists();
+        nb_refresh_index();
     }
 
-#if CONFIG_TODOHELPER_WORD_EXPORT_TEMPLATE
-    /* First run: give the user an editable file to replace. */
+    char rel_jsonl[96];
+    char rel_json[96];
+    snprintf(rel_jsonl, sizeof(rel_jsonl), "%s/%s.jsonl", WORD_DIR, s_book);
+    snprintf(rel_json, sizeof(rel_json), "%s/%s.json", WORD_DIR, s_book);
+
+    esp_err_t err = ESP_ERR_NOT_FOUND;
     if (storage_available()) {
-        (void)storage_mkdir_p(WORD_BOOK_DIR);
-        esp_err_t werr = storage_write_file(relative, WORD_DEFAULT_BOOK_JSON,
-                                           strlen(WORD_DEFAULT_BOOK_JSON));
-        if (werr == ESP_OK) {
-            SYS_LOGI(TAG, "starter wordbook written to '%s'", relative);
+        err = index_jsonl_file(rel_jsonl, s_book);
+        if (err != ESP_OK) {
+            err = parse_legacy_json_file(rel_json, s_book);
         }
     }
-#endif
 
-    SYS_LOGI(TAG, "using the compiled-in starter wordbook");
-    esp_err_t err = parse_book(WORD_DEFAULT_BOOK_JSON);
+    /* If active book is missing and it's the default book, seed the built-in .jsonl! */
+    if (err != ESP_OK && storage_available() && strcmp(s_book, WORD_DEFAULT_BOOK) == 0) {
+        if (storage_write_file(rel_jsonl, WORD_DEFAULT_BOOK_JSONL,
+                               strlen(WORD_DEFAULT_BOOK_JSONL)) == ESP_OK) {
+            err = index_jsonl_file(rel_jsonl, s_book);
+        }
+    }
+
+    if (err != ESP_OK && strcmp(s_book, WORD_DEFAULT_BOOK) != 0) {
+        SYS_LOGW(TAG, "book '%s' failed (%s); falling back to '%s'",
+                 s_book, esp_err_to_name(err), WORD_DEFAULT_BOOK);
+        strlcpy(s_book, WORD_DEFAULT_BOOK, sizeof(s_book));
+        snprintf(rel_jsonl, sizeof(rel_jsonl), "%s/%s.jsonl", WORD_DIR, s_book);
+        if (storage_available()) {
+            err = index_jsonl_file(rel_jsonl, s_book);
+            if (err != ESP_OK && storage_write_file(rel_jsonl, WORD_DEFAULT_BOOK_JSONL,
+                                                    strlen(WORD_DEFAULT_BOOK_JSONL)) == ESP_OK) {
+                err = index_jsonl_file(rel_jsonl, s_book);
+            }
+        }
+    }
+
     if (err != ESP_OK) {
         book_set_state(WORD_BOOK_FAILED, err);
         (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOAD_FAILED, &err, sizeof(err));
+        SYS_LOGE(TAG, "failed to load wordbook '%s': %s", s_book, esp_err_to_name(err));
         return err;
     }
-    s_queue_pos = 0;
-    s_queue_len = 0;
-    (void)load_progress();
-    const size_t count = s_count;
+
+    load_memory_once();
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    build_queue_locked();
+    const size_t total = s_count;
+    xSemaphoreGive(s_lock);
+
     book_set_state(WORD_BOOK_READY, ESP_OK);
-    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOADED, &count, sizeof(count));
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_LOADED, &total, sizeof(total));
+    (void)sys_notify("word_updated", "{\"reason\":\"loaded\"}");
+    SYS_LOGI(TAG, "wordbook '%s' (%s) ready: %u words, %u in today's queue, mem=%u",
+             s_book, s_book_title, (unsigned)total, (unsigned)s_queue_len,
+             (unsigned)s_mem_count);
     return ESP_OK;
 }
 
-const char *word_get_book(void)
+static void word_loader_task(void *arg)
 {
-    return s_book;
+    (void)arg;
+    for (;;) {
+        s_loader_again = false;
+        (void)word_reload();
+        if (!s_loader_again) {
+            break;
+        }
+    }
+    s_loader_running = false;
+    vTaskDelete(NULL);
+}
+
+esp_err_t word_reload_async(void)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_loader_running) {
+        s_loader_again = true;
+        return ESP_OK;
+    }
+    s_loader_running = true;
+    if (xTaskCreate(word_loader_task, "th_word_load", WORD_BOOK_TASK_STACK,
+                    NULL, WORD_BOOK_TASK_PRIO, NULL) != pdPASS) {
+        s_loader_running = false;
+        return word_reload();
+    }
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Public lifecycle & book management API                                    */
+/* ------------------------------------------------------------------------ */
+
+esp_err_t word_service_init(void)
+{
+    if (s_initialized) {
+        return ESP_OK;
+    }
+    s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
+    if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_card_cache = (word_cache_slot_t *)psram_calloc(WORD_CARD_CACHE_SLOTS,
+                                                     sizeof(word_cache_slot_t));
+    s_hist_pending = (word_review_log_entry_t *)psram_calloc(
+        WORD_HIST_PENDING_MAX, sizeof(word_review_log_entry_t));
+
+    char saved_book[WORD_BOOK_NAME_MAX] = { 0 };
+    if (sys_config_get_str(SYS_KEY_WORD_BOOK, saved_book, sizeof(saved_book)) == ESP_OK &&
+        word_book_name_valid(saved_book)) {
+        strlcpy(s_book, saved_book, sizeof(s_book));
+    }
+
+    int32_t daily = 0;
+    if (sys_config_get_i32(SYS_KEY_WORD_DAILY, &daily) == ESP_OK && daily >= 1 && daily <= 200) {
+        s_daily_new = (uint32_t)daily;
+    }
+    int32_t rev_max = 0;
+    if (sys_config_get_i32(SYS_KEY_WORD_REV_MAX, &rev_max) == ESP_OK &&
+        rev_max >= 5 && rev_max <= 300) {
+        s_daily_review_max = (uint32_t)rev_max;
+    }
+
+    s_initialized = true;
+    (void)word_service_register_http();
+    return word_reload_async();
 }
 
 word_book_state_t word_book_state(void)
@@ -961,1722 +1953,798 @@ esp_err_t word_book_error(void)
     return __atomic_load_n(&s_book_error, __ATOMIC_ACQUIRE);
 }
 
-esp_err_t word_set_book(const char *book)
+const char *word_get_book(void)
 {
-    if (book == NULL || book[0] == '\0' || strlen(book) >= sizeof(s_book)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    strlcpy(s_book, book, sizeof(s_book));
-    esp_err_t err = sys_config_set_str(SYS_KEY_WORD_BOOK, s_book);
-    (void)word_reload();
-    return err;
+    return s_book;
 }
 
-/* ------------------------------------------------------------------------ */
-/* Daily queue                                                               */
-/* ------------------------------------------------------------------------ */
-
-/** Rebuild the queue: due words first (soonest first), then new words. */
-/* ------------------------------------------------------------------------ */
-/* Cloud queue (plan A)                                                      */
-/* ------------------------------------------------------------------------ */
-
-/** True when today's queue should come from MaiMemo rather than the SD book. */
-bool word_cloud_mode(void)
+const char *word_get_book_title(void)
 {
-    char mode[16];
-    if (sys_config_get_str(SYS_KEY_MAIMEMO_MODE, mode, sizeof(mode)) != ESP_OK) {
-        return false;   /* unset = local book, which is the offline-safe default */
-    }
-    return strcmp(mode, "cloud") == 0 && maimemo_has_token();
-}
-
-/**
- * The mode switch alone, without the token check.
- *
- * `word_cloud_mode()` reads NVS twice (the mode and the token), which is fine
- * for a UI call but not for an event handler: the handlers only need to know
- * whether the user wants the cloud book at all, and the token is checked in the
- * worker (where a blocking NVS read is fine).
- */
-static bool cloud_mode_selected(void)
-{
-    char mode[16];
-    if (sys_config_get_str(SYS_KEY_MAIMEMO_MODE, mode, sizeof(mode)) != ESP_OK) {
-        return false;
-    }
-    return strcmp(mode, "cloud") == 0;
-}
-
-esp_err_t word_set_cloud_mode(bool enabled)
-{
-    const esp_err_t err = sys_config_set_str(SYS_KEY_MAIMEMO_MODE, enabled ? "cloud" : "local");
-    if (err == ESP_OK) {
-        /* Keep the cache in step with the stored setting. */
-        s_cloud_mode_selected = enabled;
-        if (enabled) {
-            /*
-             * The user just asked for the cloud book: that is an explicit
-             * action, and it must not be swallowed by a retry backoff window
-             * that was opened by an earlier transport failure.
-             */
-            maimemo_allow_request_now();
-        }
-        /* Force a rebuild so the next card comes from the new source. */
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_queue_len = 0;
-        s_queue_pos = 0;
-        xSemaphoreGive(s_lock);
-    }
-    return err;
-}
-
-/** Index of @p spelling in the local book, or UINT16_MAX when absent. */
-static uint16_t local_index_for(const char *spelling)
-{
-    for (size_t i = 0; i < s_count; i++) {
-        if (strcasecmp(s_words[i].spelling, spelling) == 0) {
-            return (uint16_t)i;
-        }
-    }
-    return UINT16_MAX;
-}
-
-static void free_cloud_queue(void)
-{
-    heap_caps_free(s_cloud_words);
-    heap_caps_free(s_cloud_map);
-    heap_caps_free(s_cloud_first);
-    s_cloud_words = NULL;
-    s_cloud_map = NULL;
-    s_cloud_first = NULL;
-    s_cloud_count = 0;
-    s_cloud_active = false;
-}
-
-/* Defined after word_cloud_refresh(), which calls it. */
-esp_err_t word_cloud_export(bool force);
-
-/*
- * ## Why word_service reacts to the sync event itself (v1.4.0)
- *
- * Until 1.4.0 the only caller of word_cloud_refresh() was page_word.c, on
- * MAIMEMO_EVENT_SYNC_DONE. That made building the queue depend on the user
- * *having the word page open*: syncing from the web console (or on boot, before
- * anyone navigates) fetched the plan and updated the progress numbers, but never
- * populated a single card - so the device kept serving the local book, and the
- * user's report ("单词背诵里面没有墨墨单词") reproduced even with a working token
- * and a successful sync. Verified on the real board: `sync` returned
- * `{"started":true}`, `study progress: 0/55` appeared in the log, and
- * `GET /words/today` still answered with local CET-6 words.
- *
- * Subscribing here means the queue is rebuilt wherever the sync came from: boot,
- * the console's 立即同步 button, or the UI. The dependency direction is
- * unchanged (word_service already calls maimemo_*), so no new debt is added.
- */
-static void on_maimemo_sync_done(void *arg, esp_event_base_t base,
-                                 int32_t event_id, void *data);
-
-/*
- * ## Why the cloud queue waits for the IP (v1.7.0, roadmap C1)
- *
- * The boot log of the real board (build/after_ui.log) reads:
- *
- *     I (6546) TH:mm: sync started
- *     E (6018) esp-tls: couldn't get hostname for ...: getaddrinfo() returns 202
- *     I (7032) TH:wifi: got ip 192.168.1.50
- *
- * The cloud queue was built **before** the DHCP lease existed, so the DNS lookup
- * could not even start: one useless DNS query plus one useless TLS attempt on
- * every boot.
- *
- * Two things changed:
- *
- *   1. the builder waits for an address before it touches the network, and
- *   2. the trigger is "the address arrived" instead of "the boot happened".
- *
- * The address itself is read from `sys_status`, the only cross-component state
- * channel this project allows (see sys_status.h): wifi_manager publishes the
- * address there *before* it posts its own events, so it is already there when
- * the event arrives.
- */
-/*
- * 6 KB, **not** 4 KB.
- *
- * v1.7.0 tried 4 KB to save internal RAM (a FreeRTOS stack can only come from
- * internal RAM) and the board proved it wrong:
- *
- *     ***ERROR*** A stack overflow in task th_word_cq has been detected.
- *
- * The worker does a full TLS handshake with open.maimemo.com, and esp-tls
- * needs more than 4 KB of task stack for that. The old 6 KB value is the one
- * that has actually run on the board, so it goes back.
- *
- * The worker prints its stack high water mark when it is done, so "is 6 KB
- * enough?" is answered by the log of the next boot instead of by a guess -
- * see the README for the exact threshold.
- */
-#define WORD_CLOUD_TASK_STACK 6144
-#define WORD_CLOUD_TASK_PRIO  3
-/** How long the builder waits for an IP (and for the local book) at most. */
-#define WORD_CLOUD_WAIT_MS 30000
-/** Poll period while waiting. */
-#define WORD_CLOUD_POLL_MS 1000
-
-/**
- * Does the station have an IPv4 address?
- *
- * `sys_status` is the sanctioned channel for it: wifi_manager publishes the
- * address there before it posts its events, so the value is already current
- * when the event handler runs.
- */
-static bool have_ip(void)
-{
-    sys_status_t status;
-    if (sys_status_get(&status) != ESP_OK) {
-        return false;
-    }
-    return status.wifi_ip[0] != '\0' && strcmp(status.wifi_ip, "0.0.0.0") != 0;
-}
-
-/**
- * Wait until the queue can actually be built.
- *
- * Two prerequisites: an address (otherwise the DNS lookup cannot even start)
- * and a settled local book (otherwise the cloud words lose the content the
- * local book provides - measured 12 of 20 words on a live account).
- *
- * @param timeout_ms How long to wait at most.
- * @return true when both are ready, false on timeout.
- */
-static bool cloud_prerequisites_ready(uint32_t timeout_ms)
-{
-    const int64_t deadline = sys_time_ms() + (int64_t)timeout_ms;
-    for (;;) {
-        if (have_ip() && book_settled()) {
-            return true;
-        }
-        if (sys_time_ms() >= deadline) {
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(WORD_CLOUD_POLL_MS));
-    }
-}
-
-/*
- * wifi_manager's event base.
- *
- * word_service deliberately does **not** depend on the wifi_manager component:
- * this round forbids new component dependencies, and an L3 -> L3 edge is what
- * the project avoids ("services publish their state to sys_status and everyone
- * else reads it", sys_status.h). So the single symbol that is needed is
- * declared here: `ESP_EVENT_DEFINE_BASE(WIFI_MGR_EVENT)` in wifi_manager.c
- * defines it as a global `const char *` whose value is "WIFI_MGR_EVENT".
- *
- * A wifi_manager that is not linked in is a **link error**, never a silent
- * misbehaviour - which is the failure mode we want.
- */
-extern esp_event_base_t const WIFI_MGR_EVENT;
-
-/** Whether the station had an address at the last wifi_manager event. */
-static bool s_had_ip;
-
-/* Forward declarations: the event handlers below start the worker. */
-static void cloud_start_worker(const char *why);
-static void cloud_request_build(const char *why);
-
-/**
- * A wifi_manager event arrived.
- *
- * The subscription covers **every** event of that base rather than one
- * hard-coded id: the id would have to be copied out of wifi_manager.h into
- * this file (a silent breakage if the enum ever changes), while the thing we
- * actually care about - "is there an address now?" - is published by
- * wifi_manager in `sys_status` *before* it posts its events.
- *
- * So the trigger is the **transition**: the address appeared. A scan (which
- * also posts a WIFI_MGR event) therefore never starts a cloud request, and a
- * disconnect clears the flag again.
- */
-static void on_wifi_event(void *arg, esp_event_base_t base, int32_t event_id, void *data)
-{
-    (void)arg;
-    (void)base;
-    (void)event_id;
-    (void)data;
-
-    const bool now = have_ip();
-    const bool had = s_had_ip;
-    s_had_ip = now;
-
-    if (!now || had) {
-        return;   /* no address, or nothing changed since the last event */
-    }
-    if (!s_cloud_mode_selected) {
-        return;   /* the user did not ask for the cloud book */
-    }
-
-    /*
-     * The boot sync failed with "no address yet" (a transport failure), and the
-     * maimemo client therefore has a retry backoff window open - inside it the
-     * automatic paths do not touch the network at all. The address is here now,
-     * so that window is obsolete: open the gate before asking for the queue,
-     * otherwise the build would be refused for the rest of the window and the
-     * device would keep serving the local book.
-     */
-    maimemo_allow_request_now();
-
-    if (word_cloud_count() > 0) {
-        return;   /* the queue is already there: do not spend a round trip */
-    }
-    cloud_request_build("the station got an IP");
-}
-
-/**
- * Ask for the cloud queue to be (re)built.
- *
- * The request is **counted**, not flagged: a request that arrives while a
- * worker is running must not be lost, it has to produce a second round.
- */
-static void cloud_request_build(const char *why)
-{
-    __atomic_add_fetch(&s_cloud_requests, 1, __ATOMIC_ACQ_REL);
-    SYS_LOGD(TAG, "cloud queue requested (%s)", why);
-    cloud_start_worker(why);
-}
-
-/**
- * Worker that builds the cloud queue off the event task.
- *
- * The trigger events are delivered on the shared event task, whose stack is
- * small (AGENT.md 9.0.1), and word_cloud_refresh() does blocking TLS plus
- * SD-card writes - so it must not run there.
- *
- * The task deletes itself when it is done: it is a one-shot, and a leftover
- * 4 KB task stack is a hole in the internal heap (the thing roadmap B1 is
- * about).
- */
-static void cloud_build_worker(void *arg)
-{
-    (void)arg;
-
-    for (;;) {
-        /* Consume the requests that piled up so far. */
-        __atomic_store_n(&s_cloud_requests, 0, __ATOMIC_RELEASE);
-
-        /*
-         * Wait for the two things the queue needs: an address (otherwise the
-         * DNS lookup cannot even start) and the local book (otherwise the
-         * cloud words lose the content the local book provides).
-         */
-        if (!cloud_prerequisites_ready(WORD_CLOUD_WAIT_MS)) {
-            /*
-             * Nothing arrived within the timeout: build the queue anyway. The
-             * old behaviour was "build it at boot, whatever the network does",
-             * and a cloud queue that cannot be fetched must not leave the user
-             * without cards - word_cloud_refresh() falls back to the local book
-             * on every failure.
-             */
-            SYS_LOGW(TAG, "no IP (or no wordbook) after %d ms; building the cloud queue anyway",
-                     (int)WORD_CLOUD_WAIT_MS);
-        }
-
-        if (!word_cloud_mode()) {
-            /* The mode was switched off, or the token was removed. */
-            break;
-        }
-
-        const esp_err_t err = word_cloud_refresh();
-        if (err != ESP_OK) {
-            SYS_LOGW(TAG, "cloud queue refresh failed: %s", esp_err_to_name(err));
-        }
-
-        /*
-         * Stack high water mark: the number that says whether 4 KB is enough
-         * for the TLS handshake (roadmap B1). See the README for the threshold.
-         */
-        const UBaseType_t hwm = uxTaskGetStackHighWaterMark(NULL);
-        SYS_LOGI(TAG, "cloud queue worker: %u stack item(s) (~%u B) never used",
-                 (unsigned)hwm, (unsigned)(hwm * sizeof(StackType_t)));
-
-        if (__atomic_load_n(&s_cloud_requests, __ATOMIC_ACQUIRE) == 0) {
-            break;   /* nothing new came in while we were building */
-        }
-    }
-
-    __atomic_store_n(&s_cloud_worker_running, false, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&s_cloud_requests, __ATOMIC_ACQUIRE) > 0) {
-        /* A request arrived between the last check and the flag reset. */
-        cloud_start_worker("a late request");
-    }
-    vTaskDelete(NULL);
-}
-
-static void cloud_start_worker(const char *why)
-{
-    if (__atomic_exchange_n(&s_cloud_worker_running, true, __ATOMIC_ACQ_REL)) {
-        return;   /* one is already running; it will pick the request up */
-    }
-
-    /*
-     * 4 KB (was 6 KB, roadmap B1): a FreeRTOS task stack can only come from
-     * internal RAM, so every kilobyte here is a permanent hole in the scarcest
-     * resource on this board. The task does a TLS handshake, so the number has
-     * to be verified on hardware - the worker prints its stack high water
-     * mark, which is the threshold (see the README).
-     */
-    if (xTaskCreate(cloud_build_worker, "th_word_cq", WORD_CLOUD_TASK_STACK, NULL,
-                    WORD_CLOUD_TASK_PRIO, NULL) != pdPASS) {
-        __atomic_store_n(&s_cloud_worker_running, false, __ATOMIC_RELEASE);
-        /* Not fatal: the local book still serves cards, and the next sync (or a
-         * page visit) retries. Logged because it means the queue silently did not
-         * get built, which is exactly the symptom this path exists to fix. */
-        SYS_LOGW(TAG, "cannot start the cloud queue worker (%s); using the local book", why);
-    }
-}
-
-/**
- * A MaiMemo sync finished: rebuild the queue.
- *
- * A successful sync means the network worked, so the address is there and the
- * worker starts building right away.
- */
-static void on_maimemo_sync_done(void *arg, esp_event_base_t base,
-                                 int32_t event_id, void *data)
-{
-    (void)arg;
-    (void)base;
-    (void)event_id;
-    (void)data;
-
-    /* Refresh the cached flag: the mode may have been switched since boot. */
-    s_cloud_mode_selected = cloud_mode_selected();
-
-    if (!word_cloud_mode()) {
-        return;
-    }
-
-    cloud_request_build("a MaiMemo sync finished");
-}
-
-/**
- * Fill in the display content for one cloud word.
- *
- * Order matters and is the heart of the v1.4.0 change:
- *
- *   1. **Local book by spelling** - if the word is in the CET-6 book we already
- *      have a curated phonetic/meaning/example, and using it costs no network
- *      call and no cloud quota. This covers the words the account and the book
- *      share.
- *   2. **MaiMemo** - only for the leftovers ("云端独占词"). `maimemo_enrich()`
- *      reads 释义 from `/interpretations` and 助记/例句 from `/notes` and
- *      `/phrases`, caching everything on the SD card, so this is paid once per
- *      word rather than once per card view.
- *
- * A word with neither still gets a card - it just shows the spelling alone,
- * which is now the exception instead of the rule.
- */
-/*
- * ## Why content is filled lazily (v1.4.0, after a real regression)
- *
- * The obvious implementation is to enrich every cloud word while building the
- * queue. That was the first version of this code and it **took the board down**:
- * with 64 words, each needing `GET /vocabulary` plus two or three more TLS
- * round trips, the pass ran for minutes, and because every `maimemo_enrich()`
- * ends with a *whole-file* rewrite of `enrich.json`, the repeated allocations
- * fragmented internal RAM until `internal largest` read **160 bytes**. The web
- * server stopped answering; only a reboot recovered it.
- *
- * So the queue build now does **no network I/O at all** for content:
- *
- *   - a word in the local book (the common case - measured 12 of 20 on a live
- *     account, and 10 of 10 in the queue the device actually serves) is complete
- *     the moment it is built;
- *   - a cloud-only word starts as spelling-only, and its meaning/example are
- *     filled in **when the user actually flips to that card** (page_word's
- *     existing per-card enrich worker), then cached on the SD card so the second
- *     view is offline.
- *
- * That keeps the cost proportional to what the user looks at instead of what the
- * account contains, which is the same reasoning behind the per-card fetch that
- * was already there.
- */
-static void cloud_fill_content(word_item_t *dst, const maimemo_item_t *src,
-                               uint16_t local_index)
-{
-    memset(dst, 0, sizeof(*dst));
-    strlcpy(dst->spelling, src->spelling, sizeof(dst->spelling));
-    dst->id = WORD_ID_CLOUD;
-
-    if (local_index == UINT16_MAX) {
-        /* Cloud-only: the card will fetch its own content when shown. */
-        return;
-    }
-
-    const word_item_t *local = &s_words[local_index];
-    strlcpy(dst->phonetic, local->phonetic, sizeof(dst->phonetic));
-    strlcpy(dst->meaning, local->meaning, sizeof(dst->meaning));
-    strlcpy(dst->example, local->example, sizeof(dst->example));
-    dst->level = s_progress[local_index].level;
-    dst->next_review_ts = s_progress[local_index].next_review_ts;
-    /* Keep the local id so grading updates the existing record. */
-    dst->id = local->id;
-}
-
-/**
- * Look up already-cached content for a cloud-only card. **No network.**
- *
- * This is the read half of the lazy scheme: it serves whatever a previous view
- * (or a previous session) already cached, so a card that has been seen once
- * shows its meaning immediately and offline.
- */
-static void cloud_apply_cached_content(word_item_t *card)
-{
-    maimemo_enrich_t enrich;
-    if (maimemo_enrich_cached(card->spelling, &enrich) != ESP_OK) {
-        return;
-    }
-    if (card->phonetic[0] == '\0') {
-        /* The API has no phonetic for cloud words; leave it empty rather than
-         * inventing one - the card simply shows the spelling, which is what a
-         * flashcard front is for. */
-        (void)0;
-    }
-    strlcpy(card->meaning, enrich.meaning, sizeof(card->meaning));
-    strlcpy(card->example, enrich.example, sizeof(card->example));
-}
-
-/**
- * Pull today's words from MaiMemo. Blocking - worker/HTTP context only.
- *
- * On any failure the cloud queue is dropped and the caller falls back to the
- * local book: a network problem must never leave the user with no cards at all.
- */
-esp_err_t word_cloud_refresh(void)
-{
-    if (!word_cloud_mode()) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
-    maimemo_item_t *items = heap_caps_calloc_prefer(MAIMEMO_MAX_TODAY,
-                                                   sizeof(maimemo_item_t), 2,
-                                                   MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    uint16_t *map = heap_caps_malloc_prefer(MAIMEMO_MAX_TODAY * sizeof(uint16_t), 2,
-                                            MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    uint8_t *first = heap_caps_calloc_prefer(MAIMEMO_MAX_TODAY, 1, 2,
-                                             MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    /* The resolved cards: full content, so the queue is display-ready. */
-    word_item_t *cards = heap_caps_calloc_prefer(MAIMEMO_MAX_TODAY, sizeof(word_item_t), 2,
-                                                 MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    if (items == NULL || map == NULL || cards == NULL || first == NULL) {
-        heap_caps_free(items);
-        heap_caps_free(map);
-        heap_caps_free(cards);
-        heap_caps_free(first);
-        return ESP_ERR_NO_MEM;
-    }
-
-    size_t count = 0;
-    const esp_err_t err = maimemo_fetch_today(items, MAIMEMO_MAX_TODAY, &count);
-    if (err != ESP_OK) {
-        heap_caps_free(items);
-        heap_caps_free(map);
-        heap_caps_free(cards);
-        heap_caps_free(first);
-        return err;
-    }
-
-    size_t mapped = 0;
-    size_t with_content = 0;
-    for (size_t i = 0; i < count; i++) {
-        /* local_index_for() reads s_words/s_count, which only change on a reload
-         * (not concurrently with a sync), so this needs no lock. */
-        map[i] = local_index_for(items[i].spelling);
-        if (map[i] != UINT16_MAX) {
-            mapped++;
-        }
-        const uint16_t local = map[i];
-        cloud_fill_content(&cards[i], &items[i], local);
-        /*
-         * Cloud-only cards: attach anything a previous view already cached. This
-         * is a pure PSRAM read (maimemo_enrich_cached never does I/O), so it is
-         * cheap enough to do for the whole queue - unlike the network fetch it
-         * replaces. It is what makes a word seen yesterday show its meaning
-         * today without re-asking.
-         */
-        if (local == UINT16_MAX) {
-            cloud_apply_cached_content(&cards[i]);
-        }
-        if (cards[i].meaning[0] != '\0') {
-            with_content++;
-        }
-        /* 今日易忘词 (v1.15.0): FORGET/VAGUE/FAMILIAR are the words worth a
-         * second pass, and they arrive with the queue for free. VAGUE is the
-         * API's 模糊 grade (seen live: FAMILIAR=6, VAGUE=1, FORGET=3 on a real
-         * queue) - it belongs with the weak words. */
-        if (strcmp(items[i].first_response, "FORGET") == 0 ||
-            strcmp(items[i].first_response, "VAGUE") == 0 ||
-            strcmp(items[i].first_response, "FAMILIAR") == 0) {
-            first[i] = 1;
-        }
-    }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    free_cloud_queue();
-    s_cloud_words = cards;
-    s_cloud_map = map;
-    s_cloud_first = first;
-    s_cloud_count = count;
-    s_cloud_active = (count > 0);
-    /* The local index queue is replaced by the cloud queue, so clear it. */
-    heap_caps_free(s_queue);   /* PSRAM (see build_queue) */
-    s_queue = NULL;
-    s_queue_len = 0;
-    s_queue_pos = 0;
-    xSemaphoreGive(s_lock);
-
-    heap_caps_free(items);   /* the cards now own the content */
-
-    size_t weak_count = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (first[i] != 0) {
-            weak_count++;
-        }
-    }
-    SYS_LOGI(TAG, "cloud queue: %u words (%u from the local book, %u with a meaning, %u weak)",
-             (unsigned)count, (unsigned)mapped, (unsigned)with_content, (unsigned)weak_count);
-
-    /* Keep a copy on the card so the queue survives a reboot and works offline,
-     * and so the console can see what is being studied. Best effort: a storage
-     * failure must not fail the sync. */
-    if (count > 0) {
-        const esp_err_t werr = word_cloud_export(false);
-        if (werr != ESP_OK) {
-            SYS_LOGD(TAG, "memo wordbook not written: %s", esp_err_to_name(werr));
-        }
-    }
-    return (count > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
-}
-
-esp_err_t word_cloud_export(bool force)
-{
-    (void)force;
-    if (!storage_available()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-    cJSON_AddStringToObject(root, "name", "墨墨今日词表（设备同步）");
-    cJSON_AddNumberToObject(root, "version", 1);
-
-    cJSON *words = cJSON_AddArrayToObject(root, "words");
-    if (words == NULL) {
-        cJSON_Delete(root);
-        return ESP_ERR_NO_MEM;
-    }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const size_t count = s_cloud_count;
-    for (size_t i = 0; i < count; i++) {
-        const word_item_t *card = &s_cloud_words[i];
-        cJSON *entry = cJSON_CreateObject();
-        if (entry == NULL) {
-            continue;
-        }
-        /* id is per-card: a cloud-only word has no local id, so the queue index
-         * is used, which is stable for the day's list. */
-        cJSON_AddNumberToObject(entry, "id", (i + 1));
-        cJSON_AddStringToObject(entry, "spelling", card->spelling);
-        if (card->phonetic[0] != '\0') {
-            cJSON_AddStringToObject(entry, "phonetic", card->phonetic);
-        }
-        if (card->meaning[0] != '\0') {
-            cJSON_AddStringToObject(entry, "meaning", card->meaning);
-        }
-        if (card->example[0] != '\0') {
-            cJSON_AddStringToObject(entry, "example", card->example);
-        }
-        cJSON_AddItemToArray(words, entry);
-    }
-    xSemaphoreGive(s_lock);
-
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (text == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    (void)storage_mkdir_p(WORD_BOOK_DIR);
-    const esp_err_t err = storage_write_file(WORD_MAIMEMO_BOOK_FILE, text, strlen(text));
-    const size_t len = strlen(text);
-    free(text);
-
-    if (err == ESP_OK) {
-        SYS_LOGI(TAG, "memo wordbook written: %u cards, %u B", (unsigned)count,
-                 (unsigned)len);
-    }
-    return err;
-}
-
-/** How many cloud words are currently loaded.
- *
- * Takes the lock: word_cloud_refresh() replaces the arrays under it, and an
- * unlocked read of s_cloud_count can be observed mid-update (it is also read by
- * the UI task while a sync worker may be swapping the queue). */
-size_t word_cloud_count(void)
-{
-    if (s_lock == NULL) {
-        return 0;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const size_t count = s_cloud_count;
-    xSemaphoreGive(s_lock);
-    return count;
+    return s_book_title[0] ? s_book_title : s_book;
 }
 
 size_t word_count(void)
 {
+    if (book_guard() != ESP_OK) {
+        return 0;
+    }
     return s_count;
 }
 
-esp_err_t word_cloud_weak(word_item_t *out, size_t max, size_t *count)
+esp_err_t word_set_book(const char *book)
 {
-    if (count == NULL) {
+    if (!s_initialized || !word_book_name_valid(book)) {
         return ESP_ERR_INVALID_ARG;
     }
-    *count = 0;
-    if (s_lock == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    /* Pure PSRAM read under the lock - no I/O, so the word page can call this
-     * straight from an LVGL callback (AGENT.md 9.0.1.1). */
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    for (size_t i = 0; i < s_cloud_count; i++) {
-        if (s_cloud_first == NULL || s_cloud_first[i] == 0) {
-            continue;
-        }
-        if (out != NULL && *count < max) {
-            out[*count] = s_cloud_words[i];
-        }
-        (*count)++;
-    }
-    xSemaphoreGive(s_lock);
-
-    return (*count > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+    strlcpy(s_book, book, sizeof(s_book));
+    (void)sys_config_set_str(SYS_KEY_WORD_BOOK, s_book);
+    return word_reload_async();
 }
 
-static esp_err_t build_queue(void)
+static void inspect_book_file(const char *abspath, bool is_jsonl, word_book_info_t *info)
 {
-    if (s_words == NULL || s_count == 0) {
+    strlcpy(info->title, info->name, sizeof(info->title));
+    info->word_count = 0;
+
+    if (strcmp(info->name, s_book) == 0 && book_guard() == ESP_OK) {
+        strlcpy(info->title, s_book_title, sizeof(info->title));
+        info->word_count = s_count;
+        return;
+    }
+
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        return;
+    }
+    char *buf = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    if (buf == NULL) {
+        fclose(fp);
+        return;
+    }
+
+    if (is_jsonl) {
+        bool first_checked = false;
+        while (fgets(buf, WORD_LINE_BUF_SIZE, fp) != NULL) {
+            if (strlen(buf) < 4) {
+                continue;
+            }
+            if (!first_checked) {
+                first_checked = true;
+                if (strstr(buf, "\"_meta\"") != NULL) {
+                    cJSON *obj = sys_json_parse(buf, 8);
+                    if (obj != NULL) {
+                        const cJSON *t = cJSON_GetObjectItemCaseSensitive(obj, "title");
+                        if (cJSON_IsString(t) && t->valuestring[0] != '\0') {
+                            strlcpy(info->title, t->valuestring, sizeof(info->title));
+                        }
+                        cJSON_Delete(obj);
+                    }
+                    continue;
+                }
+            }
+            info->word_count++;
+        }
+    } else {
+        /* Quick scan for legacy .json: extract "name" & count "\"spelling\"" occurrences. */
+        size_t nread = 0;
+        bool got_name = false;
+        while ((nread = fread(buf, 1, WORD_LINE_BUF_SIZE - 1, fp)) > 0) {
+            buf[nread] = '\0';
+            if (!got_name) {
+                const char *np = strstr(buf, "\"name\"");
+                if (np != NULL) {
+                    const char *q1 = strchr(np + 6, '"');
+                    const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+                    if (q1 && q2 && q2 > q1 + 1) {
+                        size_t tl = (size_t)(q2 - q1 - 1);
+                        if (tl >= sizeof(info->title)) {
+                            tl = sizeof(info->title) - 1;
+                        }
+                        memcpy(info->title, q1 + 1, tl);
+                        info->title[tl] = '\0';
+                        got_name = true;
+                    }
+                }
+            }
+            const char *p = buf;
+            while ((p = strstr(p, "\"spelling\"")) != NULL) {
+                info->word_count++;
+                p += 10;
+            }
+        }
+    }
+    heap_caps_free(buf);
+    fclose(fp);
+}
+
+esp_err_t word_list_books(word_book_info_t *out, size_t max, size_t *count)
+{
+    if (count != NULL) {
+        *count = 0;
+    }
+    if (out == NULL || max == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!storage_available()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    /*
-     * The queue is a word-index array, i.e. bulk device data: ask for PSRAM
-     * explicitly (roadmap B3). With CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096 a
-     * plain malloc() of this size would land in the internal heap, and the
-     * internal heap is the scarce resource on this board.
-     */
-    uint16_t *queue = heap_caps_calloc_prefer((size_t)s_daily_count * 2 + 1,
-                                               sizeof(uint16_t), 2,
-                                               MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
-    if (queue == NULL) {
-        return ESP_ERR_NO_MEM;
+    char dir_path[192];
+    if (storage_abspath(WORD_DIR, dir_path, sizeof(dir_path)) != ESP_OK) {
+        return ESP_FAIL;
     }
-
-    const int64_t now = now_stamp();
-    const int64_t today = now / 86400;
-    const size_t capacity = (size_t)s_daily_count;
-    size_t len = 0;
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-
-    /*
-     * 另一个任务可能已经在这条路径上把今天的队列建好了（httpd 的
-     * /api/word/today 与 LVGL 的 word_next() 都会在判断“过期”之后走到这里）。
-     * 再建一次不只是白算：s_queue_pos 会被清回 0，用户会看到重复的卡片。
-     * 所以在锁内再确认一次。
-     */
-    if (s_queue != NULL && s_queue_len > 0 && s_queue_day == today) {
-        xSemaphoreGive(s_lock);
-        heap_caps_free(queue);
+    DIR *dir = opendir(dir_path);
+    if (dir == NULL) {
         return ESP_OK;
     }
 
-    /* Pass 1: due reviews, ordered by deadline then id. */
-    for (size_t i = 0; i < s_count && len < capacity; i++) {
-        const word_progress_t *p = &s_progress[i];
-        if (p->review_count == 0) {
+    size_t n = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(dir)) != NULL && n < max) {
+        const char *fn = de->d_name;
+        const size_t fn_len = strlen(fn);
+        bool is_jsonl = false;
+        size_t stem_len = 0;
+        if (fn_len > 6 && strcmp(fn + fn_len - 6, ".jsonl") == 0) {
+            is_jsonl = true;
+            stem_len = fn_len - 6;
+        } else if (fn_len > 5 && strcmp(fn + fn_len - 5, ".json") == 0) {
+            is_jsonl = false;
+            stem_len = fn_len - 5;
+        } else {
             continue;
         }
-        if (p->next_review_ts > now) {
+        if (stem_len == 0 || stem_len >= WORD_BOOK_NAME_MAX) {
             continue;
         }
-        queue[len++] = (uint16_t)i;
-    }
-
-    /* Simple insertion sort keeps the earliest-due cards first. */
-    for (size_t i = 1; i < len; i++) {
-        const uint16_t value = queue[i];
-        size_t j = i;
-        while (j > 0 && s_progress[queue[j - 1]].next_review_ts > s_progress[value].next_review_ts) {
-            queue[j] = queue[j - 1];
-            j--;
-        }
-        queue[j] = value;
-    }
-
-    /* Pass 2: fill the rest of the day with never-seen words. */
-    for (size_t i = 0; i < s_count && len < capacity; i++) {
-        if (s_progress[i].review_count == 0) {
-            queue[len++] = (uint16_t)i;
-        }
-    }
-
-    /* Pass 3: still short? take the words that come due soonest. */
-    for (size_t i = 0; i < s_count && len < capacity; i++) {
-        if (s_progress[i].review_count == 0) {
+        char slug[WORD_BOOK_NAME_MAX];
+        memcpy(slug, fn, stem_len);
+        slug[stem_len] = '\0';
+        if (!word_book_name_valid(slug)) {
             continue;
         }
-        bool already = false;
-        for (size_t k = 0; k < len; k++) {
-            if (queue[k] == (uint16_t)i) {
-                already = true;
+
+        /* Deduplicate if both .jsonl and .json exist: prefer .jsonl. */
+        int dup = -1;
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(out[i].name, slug) == 0) {
+                dup = (int)i;
                 break;
             }
         }
-        if (!already) {
-            queue[len++] = (uint16_t)i;
+        if (dup >= 0 && (!is_jsonl || out[dup].is_jsonl)) {
+            continue;
         }
+
+        char full[256];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, fn);
+        struct stat st;
+        if (stat(full, &st) != 0) {
+            continue;
+        }
+
+        word_book_info_t *slot = (dup >= 0) ? &out[dup] : &out[n++];
+        memset(slot, 0, sizeof(*slot));
+        strlcpy(slot->name, slug, sizeof(slot->name));
+        slot->file_size = (size_t)st.st_size;
+        slot->is_jsonl = is_jsonl;
+        slot->is_active = (strcmp(slug, s_book) == 0);
+        slot->is_notebook = (strcmp(slug, WORD_NOTEBOOK_NAME) == 0);
+        slot->is_builtin = (strcmp(slug, WORD_DEFAULT_BOOK) == 0);
+        inspect_book_file(full, is_jsonl, slot);
     }
+    closedir(dir);
 
-    heap_caps_free(s_queue);   /* PSRAM (see build_queue) */
-    s_queue = queue;
-    s_queue_len = len;
-    s_queue_pos = 0;
-    s_queue_day = today;
-    xSemaphoreGive(s_lock);
-
+    if (count != NULL) {
+        *count = n;
+    }
     return ESP_OK;
 }
 
-esp_err_t word_get_today(word_item_t *out, size_t max, size_t *count)
+esp_err_t word_delete_book(const char *book)
 {
-    if (count == NULL) {
+    if (!word_book_name_valid(book)) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_initialized) {
+    if (strcmp(book, WORD_NOTEBOOK_NAME) == 0 || strcmp(book, WORD_DEFAULT_BOOK) == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!storage_available()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    /*
-     * The book may still be loading in the background (roadmap A2). Then the
-     * answer is "not ready yet" - **not** an empty list, which the page would
-     * render as "today there are no words" and the console as an empty array.
-     *
-     * The cloud queue is exempt: it does not come from the local book, so it
-     * can serve cards even while the book is still being parsed.
-     */
-    if (!s_cloud_active) {
-        const esp_err_t guard = book_guard();
-        if (guard != ESP_OK) {
-            return guard;
-        }
+    char rel1[96], rel2[96];
+    snprintf(rel1, sizeof(rel1), "%s/%s.jsonl", WORD_DIR, book);
+    snprintf(rel2, sizeof(rel2), "%s/%s.json", WORD_DIR, book);
+
+    esp_err_t e1 = storage_delete_file(rel1);
+    esp_err_t e2 = storage_delete_file(rel2);
+    if (e1 != ESP_OK && e2 != ESP_OK) {
+        return ESP_ERR_NOT_FOUND;
     }
 
-    /*
-     * Cloud queue: the entries already carry full content (see cloud_fill_content),
-     * so this is a straight copy - the old code rebuilt each card from the local
-     * book here, which is exactly why a word outside the book came out blank.
-     */
-    if (s_cloud_active) {
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        const size_t total = s_cloud_count;
-        size_t copy = (total > max) ? max : total;
-        if (out != NULL) {
-            for (size_t i = 0; i < copy; i++) {
-                out[i] = s_cloud_words[i];
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, NULL, 0);
+    (void)sys_notify("word_updated", "{\"reason\":\"books\"}");
+    if (strcmp(s_book, book) == 0) {
+        (void)word_set_book(WORD_DEFAULT_BOOK);
+    }
+    return ESP_OK;
+}
+
+static bool str_icontains(const char *hay, const char *needle)
+{
+    if (needle == NULL || needle[0] == '\0') {
+        return true;
+    }
+    if (hay == NULL || hay[0] == '\0') {
+        return false;
+    }
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+esp_err_t word_browse_book(const char *book, size_t offset, size_t limit,
+                           const char *query, word_item_t *out, size_t *count,
+                           size_t *total_matched)
+{
+    if (count != NULL) *count = 0;
+    if (total_matched != NULL) *total_matched = 0;
+    if (!word_book_name_valid(book) || out == NULL || limit == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!storage_available()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Fast path: browsing active book without query uses offset index directly! */
+    if (strcmp(book, s_book) == 0 && book_guard() == ESP_OK &&
+        (query == NULL || query[0] == '\0')) {
+        const size_t total = s_count;
+        if (total_matched != NULL) {
+            *total_matched = total;
+        }
+        size_t written = 0;
+        for (size_t i = offset; i < total && written < limit; i++) {
+            if (hydrate_index(i, &out[written]) == ESP_OK) {
+                written++;
             }
         }
-        xSemaphoreGive(s_lock);
-        *count = total;
+        if (count != NULL) {
+            *count = written;
+        }
         return ESP_OK;
     }
 
-    /*
-     * Rebuild only when the queue is actually stale.
-     *
-     * This endpoint is polled by the page and the web console ("what is today's
-     * list?"), and build_queue() used to run on every call: two full passes over
-     * the book, a ~2.5k-entry scan and a fresh PSRAM allocation - and, worse,
-     * `s_queue_pos = 0`, which silently rewound the user's /next cursor. The
-     * setters that must invalidate the queue already clear s_queue_len (or bump
-     * to a new day), so a same-day, same-config call is a pure copy.
-     */
-    const int64_t today = now_stamp() / 86400;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool queue_stale = (s_queue == NULL) || (s_queue_len == 0) ||
-                             (s_queue_day != today);
-    xSemaphoreGive(s_lock);
+    /* General streaming scan for any .jsonl book (or substring search). */
+    char rel[96], abspath[192];
+    snprintf(rel, sizeof(rel), "%s/%s.jsonl", WORD_DIR, book);
+    if (storage_abspath(rel, abspath, sizeof(abspath)) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    FILE *fp = fopen(abspath, "r");
+    if (fp == NULL) {
+        /* Fallback: if active legacy .json book, scan in-memory items. */
+        if (strcmp(book, s_book) == 0 && s_legacy_items != NULL) {
+            word_item_t *it = (word_item_t *)psram_malloc(sizeof(word_item_t));
+            if (it == NULL) return ESP_ERR_NO_MEM;
+            size_t matched = 0, written = 0;
+            for (size_t i = 0; i < s_count; i++) {
+                if (hydrate_index(i, it) != ESP_OK) continue;
+                if (str_icontains(it->spelling, query) || str_icontains(it->meaning, query)) {
+                    if (matched >= offset && written < limit) {
+                        out[written++] = *it;
+                    }
+                    matched++;
+                }
+            }
+            heap_caps_free(it);
+            if (count != NULL) *count = written;
+            if (total_matched != NULL) *total_matched = matched;
+            return ESP_OK;
+        }
+        return ESP_ERR_NOT_FOUND;
+    }
 
-    esp_err_t err = ESP_OK;
-    if (queue_stale) {
-        err = build_queue();
-        if (err != ESP_OK) {
-            return err;
+    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    word_item_t *it = (word_item_t *)psram_malloc(sizeof(word_item_t));
+    if (line == NULL || it == NULL) {
+        fclose(fp);
+        heap_caps_free(line);
+        heap_caps_free(it);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t matched = 0, written = 0;
+    uint32_t seq = 1;
+    while (fgets(line, WORD_LINE_BUF_SIZE, fp) != NULL) {
+        if (strlen(line) < 4) continue;
+        cJSON *obj = sys_json_parse(line, 12);
+        if (obj == NULL) continue;
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "_meta"))) {
+            cJSON_Delete(obj);
+            continue;
+        }
+        parse_item_fields(obj, seq++, it);
+        cJSON_Delete(obj);
+        if (it->spelling[0] == '\0') continue;
+
+        if (str_icontains(it->spelling, query) || str_icontains(it->meaning, query)) {
+            if (matched >= offset && written < limit) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                apply_mem_to_item_locked(it);
+                it->in_notebook = nb_contains_locked(it->spelling);
+                xSemaphoreGive(s_lock);
+                out[written++] = *it;
+            }
+            matched++;
         }
     }
+    fclose(fp);
+    heap_caps_free(line);
+    heap_caps_free(it);
+
+    if (count != NULL) *count = written;
+    if (total_matched != NULL) *total_matched = matched;
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Queue access, review & session re-queue                                   */
+/* ------------------------------------------------------------------------ */
+
+esp_err_t word_get_today(word_item_t *out, size_t max, size_t *count)
+{
+    if (count != NULL) *count = 0;
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
+
+    uint32_t idxs[128];
+    uint8_t rq_cnt[128];
+    bool is_rq[128];
+    size_t n = 0;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    const size_t total = s_queue_len;
-    size_t copy = total;
-    if (copy > max) {
-        copy = max;
-    }
-
+    n = s_queue_len;
     if (out != NULL) {
-        for (size_t i = 0; i < copy; i++) {
-            const size_t index = s_queue[i];
-            out[i] = s_words[index];
-            out[i].level = s_progress[index].level;
-            out[i].next_review_ts = s_progress[index].next_review_ts;
+        if (n > max) n = max;
+        if (n > 128) n = 128;
+        for (size_t i = 0; i < n; i++) {
+            idxs[i] = s_queue[i].idx;
+            rq_cnt[i] = s_queue[i].requeue_count;
+            is_rq[i] = s_queue[i].is_requeue;
         }
     }
     xSemaphoreGive(s_lock);
 
-    *count = total;
+    if (out == NULL) {
+        if (count != NULL) *count = n;
+        return ESP_OK;
+    }
+
+    size_t written = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (hydrate_index(idxs[i], &out[written]) == ESP_OK) {
+            out[written].is_requeue = is_rq[i];
+            out[written].requeue_count = rq_cnt[i];
+            written++;
+        }
+    }
+    if (count != NULL) *count = written;
     return ESP_OK;
 }
 
 esp_err_t word_next(word_item_t *out)
 {
-    if (out == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
 
-    /* Not loaded yet: say so instead of handing out a stale/empty card. */
-    if (!s_cloud_active) {
-        const esp_err_t guard = book_guard();
-        if (guard != ESP_OK) {
-            return guard;
-        }
-    }
-
+    word_queue_slot_t slot;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-
-    /* Cloud queue first (plan A): it is the account's plan, so it wins. The
-     * entry is already a fully populated card - including the cloud-only words,
-     * which is the v1.4.0 fix. */
-    if (s_cloud_active) {
-        if (s_queue_pos >= s_cloud_count) {
-            s_queue_pos = 0;   /* wrap around so the page can keep flipping */
-        }
-        const size_t cloud_index = s_queue_pos++;
-        *out = s_cloud_words[cloud_index];
-        /* Remember which card is on screen: the cloud ids are all the same,
-         * so word_review() cannot recover the spelling from the id. */
-        strlcpy(s_current_spelling, out->spelling, sizeof(s_current_spelling));
-        s_current_id = out->id;
-        xSemaphoreGive(s_lock);
-        return ESP_OK;
-    }
-
-    if (s_queue == NULL || s_queue_len == 0) {
-        xSemaphoreGive(s_lock);
-        esp_err_t err = build_queue();
-        if (err != ESP_OK) {
-            return err;
-        }
-        xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_queue_len == 0) {
+        build_queue_locked();
     }
     if (s_queue_len == 0) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_NOT_FOUND;
     }
-
     if (s_queue_pos >= s_queue_len) {
-        s_queue_pos = 0;   /* wrap around so the page can keep flipping */
+        build_queue_locked();
+        if (s_queue_len == 0) {
+            xSemaphoreGive(s_lock);
+            return ESP_ERR_NOT_FOUND;
+        }
     }
-    const size_t index = s_queue[s_queue_pos++];
-    *out = s_words[index];
-    out->level = s_progress[index].level;
-    out->next_review_ts = s_progress[index].next_review_ts;
-    /* Remember which card is on screen (see s_current_spelling). */
-    strlcpy(s_current_spelling, out->spelling, sizeof(s_current_spelling));
-    s_current_id = out->id;
+    slot = s_queue[s_queue_pos++];
+    s_last_served = slot;
+    s_have_last_served = true;
     xSemaphoreGive(s_lock);
 
-    return ESP_OK;
+    esp_err_t err = hydrate_index(slot.idx, out);
+    if (err == ESP_OK) {
+        out->is_requeue = slot.is_requeue;
+        out->requeue_count = slot.requeue_count;
+    }
+    return err;
 }
 
 esp_err_t word_get(uint32_t id, word_item_t *out)
 {
-    if (out == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    /* The id belongs to the book, so the book has to be there. */
-    const esp_err_t guard = book_guard();
-    if (guard != ESP_OK) {
-        return guard;
-    }
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
 
+    size_t found = (size_t)-1;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (size_t i = 0; i < s_count; i++) {
-        if (s_words[i].id != id) {
-            continue;
+        if (s_index[i].id == id) {
+            found = i;
+            break;
         }
-        *out = s_words[i];
-        out->level = s_progress[i].level;
-        out->next_review_ts = s_progress[i].next_review_ts;
-        xSemaphoreGive(s_lock);
-        return ESP_OK;
     }
     xSemaphoreGive(s_lock);
-    return ESP_ERR_NOT_FOUND;
+    if (found == (size_t)-1) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return hydrate_index(found, out);
+}
+
+esp_err_t word_find_by_spelling(const char *spelling, word_item_t *out)
+{
+    if (spelling == NULL || out == NULL) return ESP_ERR_INVALID_ARG;
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
+
+    char lower[WORD_SPELLING_MAX];
+    const uint32_t h = fnv1a_lower(spelling, lower, sizeof(lower));
+    char short_lower[32];
+    strlcpy(short_lower, lower, sizeof(short_lower));
+
+    size_t found = (size_t)-1;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_count; i++) {
+        if (s_index[i].hash == h && strcmp(s_index[i].spelling, short_lower) == 0) {
+            found = i;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (found == (size_t)-1) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return hydrate_index(found, out);
 }
 
 esp_err_t word_restart_queue(void)
 {
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_queue_pos = 0;
+    build_queue_locked();
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 
 esp_err_t word_queue_position(size_t *position, size_t *total)
 {
-    /* The cloud queue has its own length, so it can answer before the local
-     * book is loaded. */
-    if (!s_cloud_active) {
-        const esp_err_t guard = book_guard();
-        if (guard != ESP_OK) {
-            return guard;
-        }
-    }
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    /* The cloud queue has its own length; reporting the local one here would show
-     * "3/10" while flipping through 20 cloud cards. */
-    const size_t len = s_cloud_active ? s_cloud_count : s_queue_len;
-    if (position != NULL) {
-        *position = len > 0 ? (s_queue_pos > len ? len : s_queue_pos) : 0;
-    }
-    if (total != NULL) {
-        *total = len;
-    }
+    if (position != NULL) *position = s_queue_pos;
+    if (total != NULL) *total = s_queue_len;
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 
-/* ------------------------------------------------------------------------ */
-/* Review                                                                    */
-/* ------------------------------------------------------------------------ */
+static void apply_ssp_schedule_locked(word_mem_entry_t *m, word_review_result_t result,
+                                      int64_t now)
+{
+    const int64_t prev_at = m->reviewed_at;
+    m->last_result = (uint8_t)result;
+    m->review_count++;
+    m->reviewed_at = now;
+
+    word_ssp_grade_t grade = WORD_SSP_UNKNOWN;
+    switch (result) {
+    case WORD_REVIEW_KNOWN:
+        if (m->level < 5) m->level++;
+        s_known_total++;
+        grade = WORD_SSP_KNOWN;
+        break;
+    case WORD_REVIEW_FUZZY:
+        s_fuzzy_total++;
+        grade = WORD_SSP_FUZZY;
+        break;
+    case WORD_REVIEW_UNKNOWN:
+    default:
+        m->level = 0;
+        s_unknown_total++;
+        grade = WORD_SSP_UNKNOWN;
+        break;
+    }
+
+    float elapsed_days = 0.0f;
+    if (prev_at > 0 && now > prev_at) {
+        elapsed_days = (float)(now - prev_at) / 86400.0f;
+    }
+    word_ssp_review(&m->difficulty, &m->halflife, grade, elapsed_days);
+    const int32_t days = word_ssp_next_interval_days(m->difficulty, m->halflife);
+    m->next_review_ts = now + (int64_t)days * 86400;
+}
+
+static void requeue_insert_locked(uint32_t idx, uint8_t next_rq_count, size_t gap)
+{
+    if (s_queue == NULL || s_queue_len >= WORD_QUEUE_CAP || next_rq_count > WORD_REQUEUE_MAX) {
+        return;
+    }
+    size_t pos = s_queue_pos + gap;
+    if (pos > s_queue_len) {
+        pos = s_queue_len;
+    }
+    if (pos < s_queue_len) {
+        memmove(&s_queue[pos + 1], &s_queue[pos],
+                (s_queue_len - pos) * sizeof(word_queue_slot_t));
+    }
+    s_queue[pos] = (word_queue_slot_t){
+        .idx = idx,
+        .requeue_count = next_rq_count,
+        .is_requeue = true,
+    };
+    s_queue_len++;
+}
 
 esp_err_t word_review(uint32_t id, word_review_result_t result)
 {
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
 
-    const int64_t now = now_stamp();
+    char spelling[WORD_SPELLING_MAX] = { 0 };
+    bool is_requeue = false;
+    uint8_t cur_rq_count = 0;
+    uint32_t found_idx = UINT32_MAX;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    size_t index = (size_t)-1;
     for (size_t i = 0; i < s_count; i++) {
-        if (s_words[i].id == id) {
-            index = i;
+        if (s_index[i].id == id) {
+            found_idx = (uint32_t)i;
+            strlcpy(spelling, s_index[i].spelling, sizeof(spelling));
             break;
         }
     }
-
-    /*
-     * A card that came from the cloud plan but is not in the local book. There
-     * is no local scheduling record, so grading it means "tell the account" -
-     * which, per maimemo_client.h, the Open API cannot actually accept as a
-     * grade. What we *can* do honestly is record it in the study history, so the
-     * console shows the user studied it here; the caller's uplink path is what
-     * puts it back into the cloud plan. The old code only logged, which is why a
-     * graded cloud card left no trace anywhere.
-     *
-     * The spelling is the one of the card that is **on screen** (s_current_*),
-     * copied out while the lock is held (s_cloud_words is replaced wholesale by
-     * a sync, so a pointer taken here could dangle). It used to be taken from
-     * "the first cloud word in the queue", which is never the card the user
-     * graded - all cloud ids are WORD_ID_CLOUD, so the log recorded the wrong
-     * word every single time (roadmap B5).
-     */
-    if (index == (size_t)-1) {
-        char cloud_spelling[WORD_SPELLING_MAX] = { 0 };
-        const bool was_cloud_only = (s_cloud_active && id == WORD_ID_CLOUD);
-        if (was_cloud_only && s_current_id == id) {
-            strlcpy(cloud_spelling, s_current_spelling, sizeof(cloud_spelling));
-        }
+    if (found_idx == UINT32_MAX) {
         xSemaphoreGive(s_lock);
-
-        if (was_cloud_only) {
-            if (cloud_spelling[0] == '\0') {
-                /* No card on screen to take the spelling from: writing a
-                 * guessed one would poison the log, so nothing is written. */
-                SYS_LOGW(TAG, "graded a cloud-only card whose spelling is unknown; "
-                              "no history line written");
-            } else {
-                SYS_LOGD(TAG, "graded a cloud-only card '%s' (%s): history only, "
-                              "no local record",
-                         cloud_spelling, word_review_name(result));
-                (void)word_history_append(WORD_ID_CLOUD, cloud_spelling, result, true);
-            }
-            (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_REVIEWED, &id, sizeof(id));
-        }
         return ESP_ERR_NOT_FOUND;
     }
+    if (s_have_last_served && s_last_served.idx == found_idx) {
+        is_requeue = s_last_served.is_requeue;
+        cur_rq_count = s_last_served.requeue_count;
+    }
 
-    schedule(&s_progress[index], result, now);
-    const int64_t next = s_progress[index].next_review_ts;
-    const uint8_t level = s_progress[index].level;
-    char spelling[WORD_SPELLING_MAX];
-    strlcpy(spelling, s_words[index].spelling, sizeof(spelling));
-    /* A word matched back to the book may still have arrived through the cloud
-     * queue; the history marks that so the console can tell the two apart. */
-    const bool from_cloud = s_cloud_active;
+    const int64_t now = now_stamp();
+    if (!is_requeue) {
+        word_mem_entry_t *m = mem_get_or_create_locked(spelling);
+        if (m != NULL) {
+            apply_ssp_schedule_locked(m, result, now);
+        }
+    }
+
+    /* Same-session re-queue: unknown (+3 cards), fuzzy (+6 cards), capped at 3 retries. */
+    if (cur_rq_count < WORD_REQUEUE_MAX) {
+        if (result == WORD_REVIEW_UNKNOWN) {
+            requeue_insert_locked(found_idx, (uint8_t)(cur_rq_count + 1), 3);
+        } else if (result == WORD_REVIEW_FUZZY) {
+            requeue_insert_locked(found_idx, (uint8_t)(cur_rq_count + 1), 6);
+        }
+    }
     xSemaphoreGive(s_lock);
 
-    SYS_LOGD(TAG, "word #%lu graded '%s' -> level %u, next in %lld s",
-             (unsigned long)id, word_review_name(result), level,
-             (long long)(next - now));
-
-    /* Study history for the console: progress.json only keeps the latest state
-     * per word, so it cannot answer "what did I study today". */
-    (void)word_history_append(id, spelling, result, from_cloud);
+    if (!is_requeue) {
+        record_daily_activity();
+        (void)word_history_append(id, spelling, result);
+        (void)word_save_progress_async();
+    }
 
     (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_REVIEWED, &id, sizeof(id));
-    (void)sys_notify("word_reviewed", NULL);
-    /* Deferred: grading happens in an LVGL callback, so it must not wait for the
-     * card. The worker coalesces a burst of grades into one write. */
-    return word_save_progress_async();
+    (void)sys_notify("word_updated", "{\"reason\":\"review\"}");
+    return ESP_OK;
 }
+
+esp_err_t word_review_by_spelling(const char *spelling, word_review_result_t result,
+                                  int64_t at_ts)
+{
+    if (!s_initialized || spelling == NULL || spelling[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const int64_t ts = (at_ts > 0) ? at_ts : now_stamp();
+    uint32_t id = 0;
+
+    char lower[WORD_SPELLING_MAX];
+    const uint32_t h = fnv1a_lower(spelling, lower, sizeof(lower));
+    char short_lower[32];
+    strlcpy(short_lower, lower, sizeof(short_lower));
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_count; i++) {
+        if (s_index[i].hash == h && strcmp(s_index[i].spelling, short_lower) == 0) {
+            id = s_index[i].id;
+            break;
+        }
+    }
+    word_mem_entry_t *m = mem_get_or_create_locked(spelling);
+    if (m == NULL) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NO_MEM;
+    }
+    /* Ignore stale offline replay older than an already synced review. */
+    if (m->reviewed_at > 0 && at_ts > 0 && at_ts <= m->reviewed_at) {
+        xSemaphoreGive(s_lock);
+        return ESP_OK;
+    }
+    apply_ssp_schedule_locked(m, result, ts);
+    xSemaphoreGive(s_lock);
+
+    record_daily_activity();
+    (void)word_history_append(id, spelling, result);
+    (void)word_save_progress_async();
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_REVIEWED, &id, sizeof(id));
+    (void)sys_notify("word_updated", "{\"reason\":\"review\"}");
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Push card to desktop UI                                                   */
+/* ------------------------------------------------------------------------ */
+
+esp_err_t word_push_card(const word_item_t *item, bool speak)
+{
+    if (!s_initialized || item == NULL || item->spelling[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pushed_card = *item;
+    apply_mem_to_item_locked(&s_pushed_card);
+    s_pushed_card.in_notebook = nb_contains_locked(s_pushed_card.spelling);
+    s_pushed_valid = true;
+    s_pushed_speak = speak;
+    xSemaphoreGive(s_lock);
+
+    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_CARD_PUSHED, &speak, sizeof(speak));
+    return ESP_OK;
+}
+
+bool word_take_pushed_card(word_item_t *out, bool *speak)
+{
+    if (out == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_pushed_valid) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    *out = s_pushed_card;
+    if (speak != NULL) {
+        *speak = s_pushed_speak;
+    }
+    s_pushed_valid = false;
+    xSemaphoreGive(s_lock);
+    return true;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Stats, quotas & reset                                                     */
+/* ------------------------------------------------------------------------ */
 
 esp_err_t word_stats(word_stats_t *out)
 {
-    if (out == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    /* The counters are the book's counters: without the book there is nothing
-     * to count (and an all-zero answer would read as "no words at all"). */
-    const esp_err_t guard = book_guard();
-    if (guard != ESP_OK) {
-        return guard;
-    }
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
 
-    word_stats_t stats = { 0 };
+    memset(out, 0, sizeof(*out));
     const int64_t now = now_stamp();
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    stats.total = s_count;
+    out->total = s_count;
     for (size_t i = 0; i < s_count; i++) {
-        const word_progress_t *p = &s_progress[i];
-        if (p->review_count == 0) {
-            stats.new_words++;
-            continue;
-        }
-        if (p->next_review_ts <= now) {
-            stats.due++;
-        }
-        if (p->level >= 3) {
-            stats.learned++;
+        word_mem_entry_t *m = mem_find_locked(s_index[i].spelling, s_index[i].hash);
+        if (m == NULL || m->review_count == 0) {
+            out->new_words++;
+        } else {
+            if (m->next_review_ts <= now) {
+                out->due++;
+            }
+            if (m->level >= 3) {
+                out->learned++;
+            }
         }
     }
-    stats.reviewed_total = s_known_total + s_fuzzy_total + s_unknown_total;
-    stats.known_total = s_known_total;
-    stats.fuzzy_total = s_fuzzy_total;
-    stats.unknown_total = s_unknown_total;
+    out->notebook_count = s_nb_count;
+    out->memory_total = s_mem_count;
+    out->known_total = s_known_total;
+    out->fuzzy_total = s_fuzzy_total;
+    out->unknown_total = s_unknown_total;
+    out->reviewed_total = s_known_total + s_fuzzy_total + s_unknown_total;
     xSemaphoreGive(s_lock);
 
-    *out = stats;
+    out->today_reviewed = word_get_today_reviewed();
+    out->streak_days = word_get_streak_days();
     return ESP_OK;
 }
 
 uint32_t word_get_daily_count(void)
 {
-    return s_daily_count;
+    return s_daily_new;
 }
 
 esp_err_t word_set_daily_count(uint32_t count)
 {
-    if (count < 1) {
-        count = 1;
+    if (count < 1) count = 1;
+    if (count > 200) count = 200;
+    s_daily_new = count;
+    (void)sys_config_set_i32(SYS_KEY_WORD_DAILY, (int32_t)count);
+    if (book_guard() == ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        build_queue_locked();
+        xSemaphoreGive(s_lock);
     }
-    if (count > 100) {
-        count = 100;
+    (void)word_save_progress_async();
+    (void)sys_notify("word_updated", "{\"reason\":\"config\"}");
+    return ESP_OK;
+}
+
+uint32_t word_get_daily_review_max(void)
+{
+    return s_daily_review_max;
+}
+
+esp_err_t word_set_daily_review_max(uint32_t count)
+{
+    if (count < 5) count = 5;
+    if (count > 300) count = 300;
+    s_daily_review_max = count;
+    (void)sys_config_set_i32(SYS_KEY_WORD_REV_MAX, (int32_t)count);
+    if (book_guard() == ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        build_queue_locked();
+        xSemaphoreGive(s_lock);
     }
-    s_daily_count = count;
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_queue_len = 0;   /* force a rebuild with the new size */
-    s_queue_pos = 0;
-    xSemaphoreGive(s_lock);
-
-    const esp_err_t err = sys_config_set_i32(SYS_KEY_WORD_DAILY, (int32_t)count);
-    return (err == ESP_OK) ? word_save_progress_async() : err;
+    (void)word_save_progress_async();
+    (void)sys_notify("word_updated", "{\"reason\":\"config\"}");
+    return ESP_OK;
 }
 
 esp_err_t word_reset_progress(void)
 {
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!book_settled()) {
-        /*
-         * The book is still loading: there is no progress to reset yet, and the
-         * loader would restore the old progress from the card right after the
-         * parse - so the reset would look like it worked and then undo itself.
-         */
-        SYS_LOGW(TAG, "the wordbook is still loading; the reset was refused");
-        return ESP_ERR_NOT_FINISHED;
-    }
+    esp_err_t g = book_guard();
+    if (g != ESP_OK) return g;
 
+    /* Reset memory entries belonging to the active book only! */
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_progress != NULL) {
-        memset(s_progress, 0, s_count * sizeof(word_progress_t));
+    for (size_t i = 0; i < s_count; i++) {
+        word_mem_entry_t *m = mem_find_locked(s_index[i].spelling, s_index[i].hash);
+        if (m != NULL) {
+            m->level = 0;
+            m->review_count = 0;
+            m->last_result = 0;
+            m->difficulty = WORD_SSP_D_DEFAULT;
+            m->halflife = 0.0f;
+            m->next_review_ts = 0;
+            m->reviewed_at = 0;
+        }
     }
-    s_known_total = 0;
-    s_fuzzy_total = 0;
-    s_unknown_total = 0;
-    s_queue_len = 0;
-    s_queue_pos = 0;
+    build_queue_locked();
     xSemaphoreGive(s_lock);
 
-    SYS_LOGI(TAG, "progress reset");
-    return word_save_progress_async();
-}
-
-/* ------------------------------------------------------------------------ */
-/* Study history (v1.4.0)                                                    */
-/* ------------------------------------------------------------------------ */
-
-/*
- * `words/review_log.jsonl`: one JSON object per graded card, appended.
- *
- * ## Why JSONL and not a JSON array
- *
- * The file grows forever and is only ever appended to, so rewriting it (as a
- * JSON array would require) costs O(n) flash writes per grade - on a card where
- * a single FAT write is already the slowest thing the word page does. Appending
- * one line is O(1), and a truncated final line (power lost mid-write) is
- * simply skipped by the reader instead of corrupting the whole file.
- *
- * It is also the artefact behind "上传设备端学习情况": MaiMemo's Open API has no
- * endpoint that accepts a review grade, so this log is the record. The web
- * console reads it through GET /api/v1/words/history.
- */
-#define WORD_HISTORY_FILE "words/review_log.jsonl"
-/** Size past which the log is reported as worth clearing (see the flush path). */
-#define WORD_HISTORY_MAX_READ (128 * 1024)
-
-static bool s_history_full;
-
-/*
- * ## Why appends are queued instead of written inline
- *
- * `word_history_append()` is reached from `word_review()`, i.e. from an **LVGL
- * widget callback**, and those run with the adapter lock held (AGENT.md
- * §9.0.1.1). `storage_append_file()` is a synchronous fopen/fwrite/fclose - a
- * FAT write - so doing it inline would stall rendering for the duration of a
- * card write on every single grade. That is the same mistake `word_review` made
- * before `word_save_progress_async()` existed, and the fix is the same shape:
- * build the line (cheap, in RAM) and let the existing debounced save worker
- * drain the queue.
- *
- * The queue is a small fixed ring: a study session cannot allocate without
- * bound, and if it ever overflows the oldest line is dropped (the newest grades
- * are the ones worth keeping).
- */
-#define WORD_HISTORY_QUEUE 16
-#define WORD_HISTORY_LINE_MAX 192
-
-static EXT_RAM_BSS_ATTR char s_history_queue[WORD_HISTORY_QUEUE][WORD_HISTORY_LINE_MAX];
-static size_t s_history_head;   /**< next slot to write */
-static size_t s_history_len;    /**< entries currently queued */
-static StaticSemaphore_t s_history_lock_buf;
-static SemaphoreHandle_t s_history_lock;
-
-/*
- * Serialises the flushers.
- *
- * Both the save worker and the HTTP reader drain the queue, and the flush
- * touches the file in several steps (check the tail, terminate a torn line,
- * append). Those steps must not interleave with another flusher, or a torn
- * line can still be glued to a line written in between.
- *
- * It is deliberately **not** the queue lock: that one is taken by the LVGL
- * callback on every grade, and it must never be held across a FAT write.
- */
-static StaticSemaphore_t s_flush_lock_buf;
-static SemaphoreHandle_t s_flush_lock;
-
-/** Format one JSONL line into @p out. Returns the length, or 0 on failure. */
-static size_t history_format_line(char *out, size_t len, uint32_t id,
-                                  const char *spelling, word_review_result_t result,
-                                  bool cloud)
-{
-    /* Built by hand rather than with cJSON: this runs in an LVGL callback, and
-     * cJSON would allocate several nodes per card for a five-field line. The
-     * spelling is the only string, and it is a single ASCII word (see the
-     * book format), so no escaping is needed - but it is length-clamped anyway
-     * so a corrupt book cannot overflow the queue slot. */
-    char safe[WORD_SPELLING_MAX];
-    strlcpy(safe, spelling, sizeof(safe));
-    for (char *p = safe; *p != '\0'; p++) {
-        /* Defensive: keep the line parseable even if a book contains a quote or
-         * a backslash. Innocuous for real spellings. */
-        if (*p == '"' || *p == '\\') {
-            *p = '_';
-        }
-    }
-
-    const int written = snprintf(out, len, "{\"id\":%lu,\"w\":\"%s\",\"r\":\"%s\",\"t\":%lld%s}\n",
-                                 (unsigned long)id, safe, word_review_name(result),
-                                 (long long)now_stamp(), cloud ? ",\"cloud\":true" : "");
-    if (written <= 0 || (size_t)written >= len) {
-        return 0;
-    }
-    return (size_t)written;
-}
-
-esp_err_t word_history_append(uint32_t id, const char *spelling,
-                              word_review_result_t result, bool cloud)
-{
-    if (spelling == NULL || spelling[0] == '\0') {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (s_history_lock == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    char line[WORD_HISTORY_LINE_MAX];
-    const size_t len = history_format_line(line, sizeof(line), id, spelling, result, cloud);
-    if (len == 0) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    xSemaphoreTake(s_history_lock, portMAX_DELAY);
-    if (s_history_len == WORD_HISTORY_QUEUE) {
-        /* Full: drop the oldest so the newest grades survive. A session that
-         * reaches this has been grading faster than the card can be written for
-         * many seconds, which is already pathological. */
-        s_history_head = (s_history_head + 1) % WORD_HISTORY_QUEUE;
-        s_history_len--;
-    }
-    const size_t slot = (s_history_head + s_history_len) % WORD_HISTORY_QUEUE;
-    memcpy(s_history_queue[slot], line, len);
-    s_history_queue[slot][len] = '\0';
-    s_history_len++;
-    xSemaphoreGive(s_history_lock);
-
-    /* Wake the (already existing) writer. Never creates a task here: this is an
-     * LVGL callback and the board only has ~13 KB of contiguous internal heap
-     * (AGENT.md §9.0.7 ③). */
-    return word_save_progress_async();
-}
-
-/**
- * Put a line back at the head of the queue after a failed write.
- *
- * The flush pops the head before writing (so two flushers cannot write the
- * same line twice), which meant a failed write silently dropped the record.
- * Restoring it at the head keeps the chronological order.
- */
-static void history_requeue(const char *line)
-{
-    xSemaphoreTake(s_history_lock, portMAX_DELAY);
-    if (s_history_len < WORD_HISTORY_QUEUE) {
-        s_history_head = (s_history_head + WORD_HISTORY_QUEUE - 1) % WORD_HISTORY_QUEUE;
-        strlcpy(s_history_queue[s_history_head], line, WORD_HISTORY_LINE_MAX);
-        s_history_len++;
-    } else {
-        /* 16 other lines are already waiting: they are newer, so they win. */
-        SYS_LOGW(TAG, "study history queue is full; the failed line is dropped");
-    }
-    xSemaphoreGive(s_history_lock);
-}
-
-/*
- * ## Is the last line of the log complete?
- *
- * A power loss in the middle of an append leaves a half line at the end of the
- * file (no trailing newline). The next append is then glued onto it, and the
- * reader - which splits on '\n' - sees one broken line and skips **both**
- * records. So the tail is checked before appending, and a newline is written
- * first when the previous line is incomplete.
- *
- * The answer is remembered: every line this module appends ends with a
- * newline, so the tail stays complete for the rest of the session. It only
- * becomes unknown again when an append itself fails halfway.
- */
-static bool s_history_tail_known;
-static bool s_history_tail_complete;
-
-static bool history_tail_is_complete(void)
-{
-    if (s_history_tail_known) {
-        return s_history_tail_complete;
-    }
-
-    size_t size = 0;
-    if (storage_exists(WORD_HISTORY_FILE, &size) != ESP_OK || size == 0) {
-        s_history_tail_known = true;
-        s_history_tail_complete = true;
-        return true;
-    }
-
-    /* The storage abstraction has no seek, so the last byte can only be seen by
-     * reading the file. Beyond the reader's own limit we do not bother: the
-     * cheap fix (writing a newline first) is correct either way. */
-    bool complete = false;
-    if (size <= (size_t)WORD_HISTORY_MAX_READ) {
-        char *text = NULL;
-        size_t len = 0;
-        if (storage_read_text(WORD_HISTORY_FILE, &text, &len) == ESP_OK && text != NULL) {
-            complete = (len > 0 && text[len - 1] == '\n');
-        }
-        free(text);
-    }
-
-    s_history_tail_known = true;
-    s_history_tail_complete = complete;
-    return complete;
-}
-
-/** Drain queued history lines onto the card. Worker context. */
-static void history_flush_locked(void)
-{
-    /*
-     * Make sure the first line of this batch starts on a fresh line. Doing it
-     * once per batch is enough: every line we append ends with a newline.
-     */
-    if (!history_tail_is_complete()) {
-        const esp_err_t err = storage_append_file(WORD_HISTORY_FILE, "\n", 1);
-        if (err != ESP_OK) {
-            SYS_LOGW(TAG, "cannot terminate the torn history line: %s",
-                     esp_err_to_name(err));
-            return;
-        }
-        s_history_tail_known = true;
-        s_history_tail_complete = true;
-    }
-
-    for (;;) {
-        char line[WORD_HISTORY_LINE_MAX];
-        size_t len = 0;
-
-        xSemaphoreTake(s_history_lock, portMAX_DELAY);
-        if (s_history_len > 0) {
-            strlcpy(line, s_history_queue[s_history_head], sizeof(line));
-            s_history_head = (s_history_head + 1) % WORD_HISTORY_QUEUE;
-            s_history_len--;
-            len = strlen(line);
-        }
-        xSemaphoreGive(s_history_lock);
-
-        if (len == 0) {
-            return;   /* queue drained */
-        }
-
-        const esp_err_t err = storage_append_file(WORD_HISTORY_FILE, line, len);
-        if (err != ESP_OK) {
-            SYS_LOGW(TAG, "cannot append to the study history: %s", esp_err_to_name(err));
-            /* The line was already taken out of the queue: put it back, or the
-             * record is lost for good. */
-            history_requeue(line);
-            /* The file may now end in the middle of a line: re-check next time. */
-            s_history_tail_known = false;
-            return;   /* keep the rest queued for the next wake */
-        }
-        s_history_tail_known = true;
-        s_history_tail_complete = true;
-
-        /*
-         * Size check, memory-only and at most once per session.
-         *
-         * Compaction would mean reading and rewriting the whole file, which must
-         * not happen on a grading path; the cap is therefore recorded and the
-         * file left alone, with the console able to clear it explicitly
-         * (POST /api/v1/words/history). Silent unbounded growth would be worse
-         * than a stale log, so it is at least logged once.
-         */
-        if (!s_history_full) {
-            size_t size = 0;
-            if (storage_exists(WORD_HISTORY_FILE, &size) == ESP_OK &&
-                size > (size_t)WORD_HISTORY_MAX_READ) {
-                s_history_full = true;
-                SYS_LOGW(TAG, "study history is %u B; clear it from the web console "
-                              "to reclaim space", (unsigned)size);
-            }
-        }
-    }
-}
-
-/** Drain queued history lines onto the card. Worker context. */
-void word_history_flush_pending(void)
-{
-    if (s_history_lock == NULL || !storage_available()) {
-        return;
-    }
-
-    /* One flusher at a time: the tail check and the appends that follow it
-     * must not interleave with another flusher (see s_flush_lock). */
-    if (s_flush_lock != NULL) {
-        xSemaphoreTake(s_flush_lock, portMAX_DELAY);
-    }
-    history_flush_locked();
-    if (s_flush_lock != NULL) {
-        xSemaphoreGive(s_flush_lock);
-    }
-}
-
-
-esp_err_t word_history_read(word_review_log_entry_t *out, size_t max,
-                            size_t *count, bool today_only)
-{
-    if (out == NULL || count == NULL || max == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    *count = 0;
-    if (!storage_available()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    /*
-     * Write out anything still queued before reading.
-     *
-     * Appends are deferred to the save worker (see word_history_append), so a
-     * card graded seconds ago may still be in RAM. A reader that skipped this
-     * would show a stale history and look broken precisely when the user is
-     * checking that grading works. This runs on the HTTP worker, not on LVGL.
-     */
-    word_history_flush_pending();
-
-    char *text = NULL;
-    size_t len = 0;
-    if (storage_read_text(WORD_HISTORY_FILE, &text, &len) != ESP_OK || text == NULL) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    if (len == 0) {
-        free(text);
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    /*
-     * Only the tail is wanted (newest entries), and the file is read whole
-     * because it is bounded by WORD_HISTORY_MAX_READ in practice. Walking it
-     * twice would double the parsing for no gain.
-     */
-    const int64_t day_start = today_only ? day_start_stamp() : 0;
-    size_t written = 0;
-
-    char *cursor = text;
-    while (cursor != NULL && *cursor != '\0' && written < max) {
-        char *newline = strchr(cursor, '\n');
-        if (newline != NULL) {
-            *newline = '\0';
-        }
-
-        /* A torn tail simply fails to parse and is skipped. The depth limit
-         * keeps a hand-edited line from blowing the stack (roadmap B3). */
-        cJSON *entry = sys_json_parse(cursor, 32);
-        if (entry != NULL) {
-            word_review_log_entry_t parsed = { 0 };
-            const cJSON *id = cJSON_GetObjectItemCaseSensitive(entry, "id");
-            const cJSON *w = cJSON_GetObjectItemCaseSensitive(entry, "w");
-            const cJSON *r = cJSON_GetObjectItemCaseSensitive(entry, "r");
-            const cJSON *t = cJSON_GetObjectItemCaseSensitive(entry, "t");
-            const cJSON *cloud = cJSON_GetObjectItemCaseSensitive(entry, "cloud");
-
-            if (cJSON_IsNumber(id)) {
-                parsed.id = (uint32_t)id->valuedouble;
-            }
-            if (cJSON_IsString(w)) {
-                strlcpy(parsed.spelling, w->valuestring, sizeof(parsed.spelling));
-            }
-            if (cJSON_IsString(r)) {
-                word_review_result_t grade = WORD_REVIEW_UNKNOWN;
-                if (word_review_from_name(r->valuestring, &grade)) {
-                    parsed.result = (uint8_t)grade;
-                }
-            }
-            if (cJSON_IsNumber(t)) {
-                parsed.at = (int64_t)t->valuedouble;
-            }
-            parsed.cloud = cJSON_IsBool(cloud) && cJSON_IsTrue(cloud);
-
-            const bool keep = (parsed.spelling[0] != '\0') &&
-                              (!today_only || parsed.at >= day_start);
-            if (keep) {
-                out[written++] = parsed;
-            }
-            cJSON_Delete(entry);
-        }
-
-        if (newline == NULL) {
-            break;
-        }
-        cursor = newline + 1;
-    }
-
-    free(text);
-    *count = written;
-    return (written > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
-}
-
-esp_err_t word_history_clear(void)
-{
-    s_history_full = false;
-
-    /* Wait for a running flush to finish: deleting the file while a line is
-     * being appended would put that line back into a file that no longer
-     * exists. */
-    if (s_flush_lock != NULL) {
-        xSemaphoreTake(s_flush_lock, portMAX_DELAY);
-    }
-
-    /* Drop anything still queued, or the save worker would write it back into
-     * the file this call is about to delete. */
-    if (s_history_lock != NULL) {
-        xSemaphoreTake(s_history_lock, portMAX_DELAY);
-        s_history_head = 0;
-        s_history_len = 0;
-        xSemaphoreGive(s_history_lock);
-    }
-    /* The file is gone, so there is no torn tail to terminate any more. */
-    s_history_tail_known = true;
-    s_history_tail_complete = true;
-
-    const esp_err_t err = storage_delete_file(WORD_HISTORY_FILE);
-    if (s_flush_lock != NULL) {
-        xSemaphoreGive(s_flush_lock);
-    }
-    return err;
-}
-
-/* ------------------------------------------------------------------------ */
-/* Init                                                                      */
-/* ------------------------------------------------------------------------ */
-
-esp_err_t word_service_init(void)
-{
-    if (s_initialized) {
-        return ESP_OK;
-    }
-
-    s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
-    if (s_lock == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    /* The study-history queue needs its own lock: word_history_append() is
-     * called from LVGL callbacks while the save worker drains it. */
-    s_history_lock = xSemaphoreCreateMutexStatic(&s_history_lock_buf);
-    if (s_history_lock == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    /* Serialises the flushers (save worker vs. HTTP reader). */
-    s_flush_lock = xSemaphoreCreateMutexStatic(&s_flush_lock_buf);
-    if (s_flush_lock == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    (void)sys_config_get_str_or(SYS_KEY_WORD_BOOK, s_book, sizeof(s_book), WORD_DEFAULT_BOOK);
-    s_daily_count = (uint32_t)sys_config_get_i32_or(SYS_KEY_WORD_DAILY,
-                                                   CONFIG_TODOHELPER_WORD_DAILY_COUNT);
-
-    s_initialized = true;
-
-    /*
-     * The book is loaded in the background (roadmap A2).
-     *
-     * Reading the 120 KB `words/cet6.json` and parsing its 833 words used to
-     * happen right here, on the main task: 343 ms measured on the board, at a
-     * moment when the only thing on screen is the splash log and nobody can
-     * ask for a word yet. The load now runs in its own task and the public
-     * interfaces report "not ready yet" until it is done.
-     */
-    book_set_state(WORD_BOOK_LOADING, ESP_OK);
-    (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOK_LOADING, NULL, 0);
-
-    if (xTaskCreate(word_book_worker, "th_word_book", WORD_BOOK_TASK_STACK, NULL,
-                    WORD_BOOK_TASK_PRIO, NULL) != pdPASS) {
-        /* No memory for the loader: load it inline. Slow (the old behaviour),
-         * but the feature is complete - the alternative would be a word page
-         * that never gets a book. */
-        SYS_LOGW(TAG, "no memory for the book loader; loading it inline");
-        (void)word_reload();
-    }
-
-    esp_err_t http_err = word_service_register_http();
-    if (http_err != ESP_OK) {
-        SYS_LOGW(TAG, "HTTP routes unavailable: %s", esp_err_to_name(http_err));
-    }
-
-    /*
-     * Build the cloud queue on every completed MaiMemo sync, whoever started it
-     * (boot, the web console, or the UI). Registered once and never removed:
-     * word_service lives for the lifetime of the firmware. Failure is not fatal -
-     * the local book still works, which is the documented offline fallback.
-     *
-     * **sys_event_subscribe(), not esp_event_handler_register().** The project
-     * posts through a *custom* event loop (`sys_event_post_to` ->
-     * `esp_event_post_to(s_loop, ...)`), so registering on the ESP-IDF default
-     * loop silently never fires. That cost a full debug round on the board: the
-     * sync completed (`study progress: 0/55` in the log) and the handler simply
-     * never ran, with no error anywhere - this helper is the only correct way in.
-     */
-    const esp_err_t sub_err = sys_event_subscribe(
-        MAIMEMO_EVENT, MAIMEMO_EVENT_SYNC_DONE, on_maimemo_sync_done, NULL, NULL);
-    if (sub_err != ESP_OK) {
-        SYS_LOGW(TAG, "cannot subscribe to MaiMemo sync events: %s",
-                 esp_err_to_name(sub_err));
-    }
-
-    /*
-     * The other trigger for the cloud queue: the station got an IP (roadmap
-     * C1). Before that the DNS lookup cannot even start, so building the queue
-     * then is a wasted round trip.
-     *
-     * The subscription covers every event of the base; the handler reacts to
-     * the moment the address appears (see on_wifi_event).
-     */
-    const esp_err_t wifi_sub = sys_event_subscribe(WIFI_MGR_EVENT, ESP_EVENT_ANY_ID,
-                                                   on_wifi_event, NULL, NULL);
-    if (wifi_sub != ESP_OK) {
-        SYS_LOGW(TAG, "cannot subscribe to the WiFi events: %s",
-                 esp_err_to_name(wifi_sub));
-    }
-
-    /* The mode cache (the event handlers must not read NVS) and the state of
-     * the network at this very moment. */
-    s_cloud_mode_selected = cloud_mode_selected();
-    s_had_ip = have_ip();
-    if (s_cloud_mode_selected && s_had_ip && word_cloud_count() == 0) {
-        /* The address was already there when this module started (a warm boot,
-         * or a reconnect that finished before us): no event will come, so ask
-         * for the queue now. */
-        cloud_request_build("the station already has an IP");
-    }
-
-    SYS_LOGI(TAG, "ready (book '%s', %u/day, loading in the background)", s_book,
-             (unsigned)s_daily_count);
+    (void)word_save_progress_async();
+    (void)sys_notify("word_updated", "{\"reason\":\"reset\"}");
     return ESP_OK;
 }
