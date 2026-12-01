@@ -237,6 +237,8 @@ esp_err_t th_bsp_init(void)
     /* LED and buttons are conveniences: a failure must not stop the UI. */
     if (bsp_led_init() != ESP_OK) {
         SYS_LOGW(TAG, "status LED unavailable");
+    } else {
+        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
     }
     if (th_bsp_buttons_start() != ESP_OK) {
         SYS_LOGW(TAG, "buttons unavailable");

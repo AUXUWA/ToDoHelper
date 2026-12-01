@@ -102,12 +102,13 @@ static esp_err_t open_meteo_fetch(double lat, double lon, weather_data_t *out)
         return ESP_ERR_INVALID_ARG;
     }
 
-    char url[384];
+    char url[512];
     snprintf(url, sizeof(url),
              "%s?latitude=%.4f&longitude=%.4f"
              "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code"
-             "&timezone=auto",
-             OPEN_METEO_FORECAST, lat, lon);
+             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+             "&forecast_days=%d&timezone=auto",
+             OPEN_METEO_FORECAST, lat, lon, WEATHER_FORECAST_DAYS);
 
     char *body = NULL;
     esp_err_t err = weather_http_get_json(url, &body);
@@ -148,6 +149,39 @@ static esp_err_t open_meteo_fetch(double lat, double lon, weather_data_t *out)
 
     weather_wmo_to_condition(out->weather_code, out->condition, sizeof(out->condition),
                              out->icon, sizeof(out->icon));
+
+    out->forecast_count = 0;
+    const cJSON *daily = cJSON_GetObjectItemCaseSensitive(root, "daily");
+    if (cJSON_IsObject(daily)) {
+        const cJSON *times = cJSON_GetObjectItemCaseSensitive(daily, "time");
+        const cJSON *codes = cJSON_GetObjectItemCaseSensitive(daily, "weather_code");
+        const cJSON *tmaxs = cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_max");
+        const cJSON *tmins = cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_min");
+        const cJSON *precs = cJSON_GetObjectItemCaseSensitive(daily, "precipitation_probability_max");
+        if (cJSON_IsArray(times) && cJSON_IsArray(tmaxs) && cJSON_IsArray(tmins)) {
+            const int n = cJSON_GetArraySize(times);
+            for (int i = 0; i < n && out->forecast_count < WEATHER_FORECAST_DAYS; i++) {
+                const cJSON *d_str = cJSON_GetArrayItem(times, i);
+                const cJSON *hi = cJSON_GetArrayItem(tmaxs, i);
+                const cJSON *lo = cJSON_GetArrayItem(tmins, i);
+                const cJSON *wc = cJSON_IsArray(codes) ? cJSON_GetArrayItem(codes, i) : NULL;
+                const cJSON *pp = cJSON_IsArray(precs) ? cJSON_GetArrayItem(precs, i) : NULL;
+                if (!cJSON_IsString(d_str) || !cJSON_IsNumber(hi) || !cJSON_IsNumber(lo)) {
+                    continue;
+                }
+                weather_forecast_day_t *day = &out->forecast[out->forecast_count++];
+                memset(day, 0, sizeof(*day));
+                strlcpy(day->date, d_str->valuestring, sizeof(day->date));
+                day->temp_max = (float)hi->valuedouble;
+                day->temp_min = (float)lo->valuedouble;
+                day->weather_code = cJSON_IsNumber(wc) ? (int)wc->valuedouble : -1;
+                day->precip_prob = cJSON_IsNumber(pp) ? (int)pp->valuedouble : -1;
+                char tmp_icon[24];
+                weather_wmo_to_condition(day->weather_code, day->condition, sizeof(day->condition),
+                                         tmp_icon, sizeof(tmp_icon));
+            }
+        }
+    }
 
     cJSON_Delete(root);
 

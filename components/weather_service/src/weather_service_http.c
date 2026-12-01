@@ -53,6 +53,28 @@ static char *weather_to_json(const weather_data_t *data)
     }
     cJSON_AddBoolToObject(root, "stale", stale);
 
+    char advice[96];
+    weather_advice_text(data, advice, sizeof(advice));
+    cJSON_AddStringToObject(root, "advice", advice);
+
+    cJSON *fc = cJSON_AddArrayToObject(root, "forecast");
+    if (fc != NULL) {
+        for (uint8_t i = 0; i < data->forecast_count && i < WEATHER_FORECAST_DAYS; i++) {
+            const weather_forecast_day_t *d = &data->forecast[i];
+            cJSON *item = cJSON_CreateObject();
+            if (item == NULL) {
+                continue;
+            }
+            cJSON_AddStringToObject(item, "date", d->date);
+            cJSON_AddNumberToObject(item, "temp_min", (double)d->temp_min);
+            cJSON_AddNumberToObject(item, "temp_max", (double)d->temp_max);
+            cJSON_AddNumberToObject(item, "weather_code", d->weather_code);
+            cJSON_AddNumberToObject(item, "precip_prob", d->precip_prob);
+            cJSON_AddStringToObject(item, "condition", d->condition);
+            cJSON_AddItemToArray(fc, item);
+        }
+    }
+
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return json;

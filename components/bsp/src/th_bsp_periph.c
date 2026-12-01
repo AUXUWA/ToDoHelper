@@ -14,23 +14,86 @@
 static const char *TAG = "bsp_periph";
 
 /* ------------------------------------------------------------------------- */
-/* Status LED                                                                */
+/* Status LED (baseline steady-on + transient overlay + quiet/manual mute)   */
 /* ------------------------------------------------------------------------- */
 
-esp_err_t th_bsp_led_set(th_bsp_led_state_t state)
+static bool s_led_quiet;
+static bool s_led_enabled = true;
+static th_bsp_led_state_t s_led_base = TH_BSP_LED_STANDBY;
+static th_bsp_led_state_t s_led_overlay = TH_BSP_LED_OFF;
+
+static esp_err_t led_apply(void)
 {
-    switch (state) {
+    if (!s_led_enabled) {
+        return bsp_led_clear();
+    }
+
+    const th_bsp_led_state_t effective =
+        (s_led_overlay != TH_BSP_LED_OFF) ? s_led_overlay : s_led_base;
+
+    if (s_led_quiet && effective != TH_BSP_LED_ERROR) {
+        return bsp_led_clear();
+    }
+
+    switch (effective) {
     case TH_BSP_LED_OFF:
         return bsp_led_clear();
+    case TH_BSP_LED_STANDBY:
+        return bsp_led_set_rgb(BSP_LED_STATUS, 12, 12, 16);
     case TH_BSP_LED_WIFI:
-        return bsp_led_set_rgb(BSP_LED_STATUS, 0, 0, 48);
+        return bsp_led_set_rgb(BSP_LED_STATUS, 0, 0, 36);
     case TH_BSP_LED_SYNC:
-        return bsp_led_set_rgb(BSP_LED_STATUS, 0, 48, 48);
+        return bsp_led_set_rgb(BSP_LED_STATUS, 0, 40, 40);
     case TH_BSP_LED_ERROR:
-        return bsp_led_set_rgb(BSP_LED_STATUS, 64, 0, 0);
+        return bsp_led_set_rgb(BSP_LED_STATUS, s_led_quiet ? 18 : 64, 0, 0);
+    case TH_BSP_LED_FOCUS:
+        return bsp_led_set_rgb(BSP_LED_STATUS, 24, 14, 52);
+    case TH_BSP_LED_REMINDER:
+        return bsp_led_set_rgb(BSP_LED_STATUS, 64, 34, 0);
+    case TH_BSP_LED_AI:
+        return bsp_led_set_rgb(BSP_LED_STATUS, 16, 40, 64);
     default:
         return ESP_ERR_INVALID_ARG;
     }
+}
+
+esp_err_t th_bsp_led_set_base(th_bsp_led_state_t base)
+{
+    s_led_base = base;
+    if (base == TH_BSP_LED_WIFI && s_led_overlay == TH_BSP_LED_ERROR) {
+        s_led_overlay = TH_BSP_LED_OFF;
+    }
+    return led_apply();
+}
+
+esp_err_t th_bsp_led_set(th_bsp_led_state_t state)
+{
+    if (state == TH_BSP_LED_WIFI || state == TH_BSP_LED_STANDBY) {
+        return th_bsp_led_set_base(state);
+    }
+    /* TH_BSP_LED_OFF clears transient overlay and automatically restores s_led_base. */
+    s_led_overlay = state;
+    return led_apply();
+}
+
+esp_err_t th_bsp_led_set_enabled(bool enabled)
+{
+    s_led_enabled = enabled;
+    return led_apply();
+}
+
+bool th_bsp_led_is_enabled(void)
+{
+    return s_led_enabled;
+}
+
+void th_bsp_led_set_quiet(bool quiet)
+{
+    if (s_led_quiet == quiet) {
+        return;
+    }
+    s_led_quiet = quiet;
+    (void)led_apply();
 }
 
 /* ------------------------------------------------------------------------- */

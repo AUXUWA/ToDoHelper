@@ -40,6 +40,17 @@ typedef enum {
     WEATHER_EVENT_REFRESH_FAILED /**< payload: esp_err_t */
 } weather_event_id_t;
 
+#define WEATHER_FORECAST_DAYS 4
+
+typedef struct {
+    char date[12];          /**< "YYYY-MM-DD" */
+    float temp_min;
+    float temp_max;
+    int weather_code;
+    int precip_prob;        /**< 0..100 %, -1 if unknown */
+    char condition[32];
+} weather_forecast_day_t;
+
 /** Field names follow docs/TODOHELPER_REQUIREMENTS.md 7.4. */
 typedef struct {
     char city[64];
@@ -53,7 +64,12 @@ typedef struct {
     int weather_code;       /**< raw provider code, for debugging */
     int64_t update_ts;      /**< Unix seconds of the reading */
     bool valid;             /**< a reading (fresh or cached) is available */
+    weather_forecast_day_t forecast[WEATHER_FORECAST_DAYS];
+    uint8_t forecast_count;
 } weather_data_t;
+
+/** @brief Build a short Chinese dressing / umbrella tip from @p w. */
+void weather_advice_text(const weather_data_t *w, char *out, size_t len);
 
 /** Default refresh period (requirement FR3: 15 minutes). */
 #define WEATHER_DEFAULT_INTERVAL_S 900

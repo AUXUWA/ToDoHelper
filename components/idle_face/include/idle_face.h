@@ -16,22 +16,20 @@
  * Animation model:
  *   - switching between two expressions cross-fades from the *current* visual
  *     state to the new table row through an ease curve (never a snap);
- *   - blinking, glancing, pupil drift and breathing are each randomised every
- *     cycle, so nothing repeats on a fixed period;
- *   - on top of those, three slower layers keep a long standby session alive:
- *     spontaneous moods (a brief random expression every 13-34 s), pupil
- *     dilation, whole-face drift, and a drowsiness value that builds up while
- *     nobody interacts and is wiped out by any real activity;
- *   - four continuous/reflexive layers (v1.2.0) remove the "posing between
- *     events" feel: a slow 2-D gaze wander so the pupils are never perfectly
- *     still, a lid settle that springs past the resting height after a blink,
- *     an occasional attention perk (eyes widen, pupils constrict - no expression
- *     change), and asymmetric blinks where the two lids differ;
- *   - three layers break the left/right symmetry that every layer above shares:
- *     the eyes are lifted a hair by the breath, the two eyes reach a micro-target
- *     a few tens of ms apart, and - once drowsiness is high - the lids
- *     occasionally fall all the way shut and ease back up (the "fighting sleep"
- *     nod, which a fast blink cannot express);
+ *   - blinking, 2-D glancing, pupil drift and chest-coupled breathing are each
+ *     randomised every cycle, with volume-preserving squash-and-stretch, damped
+ *     eyelid spring settle, and fake 3-D perspective foreshortening as the face
+ *     turns across the 800x480 canvas;
+ *   - pre-created procedural white-line props (5-point Bezier curved eyebrows,
+ *     twinkling 4-point star sparkles, vector Zzz glyphs, and glowing motes)
+ *     drive both explicit expressions (HAPPY/ERROR/SLEEPY/THINKING/LISTENING/
+ *     SPEAKING/SYNCING) and 10 autonomous multi-beat mini-skits (wink, curious
+ *     head-tilt, firefly chase with stereo cross-eyed tracking, giggle bounce,
+ *     peek-scan, sneeze, eye-roll, starry joy, eureka, doze-and-jolt);
+ *   - a drowsiness value still builds up while nobody interacts and is wiped
+ *     out by any real activity, never by autonomous skits;
+ *   - all LVGL objects are created once in idle_face_attach(), hidden when
+ *     unused, and dirty-checked before every style/point/position write;
  *   - entering standby keeps the live NORMAL face (see
  *     idle_face_standby_enter()) and leaving it widens the eyes briefly
  *     (idle_face_standby_exit(), driven by the idle page's on_show/on_hide).

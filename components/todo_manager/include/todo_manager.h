@@ -44,7 +44,15 @@ typedef enum {
     TODO_EVENT_DELETED,       /**< payload: uint32_t id */
     TODO_EVENT_SYNC_CHANGED,  /**< payload: uint32_t id */
     TODO_EVENT_LIST_CHANGED,  /**< no payload: coarse "redraw" notification */
+    TODO_EVENT_DUE_REMINDER,  /**< payload: todo_reminder_t */
 } todo_event_id_t;
+
+typedef enum {
+    TODO_REPEAT_NONE = 0,     /**< one-off task */
+    TODO_REPEAT_DAILY,        /**< repeat every day */
+    TODO_REPEAT_WEEKDAYS,     /**< repeat Mon-Fri */
+    TODO_REPEAT_WEEKLY,       /**< repeat every 7 days */
+} todo_repeat_t;
 
 typedef enum {
     TODO_SYNC_NONE = 0,   /**< unknown / never reported */
@@ -67,9 +75,18 @@ typedef struct {
     int64_t due_ts;            /**< 0 = no due date; Unix seconds when the clock is synced */
     bool done;
     uint8_t priority;          /**< 0 = normal, 1 = important, 2 = urgent */
+    uint8_t repeat;            /**< todo_repeat_t */
+    int64_t reminded_ts;       /**< last time a due reminder fired for this item */
     int64_t updated_at;        /**< Unix seconds, or seconds-since-boot before NTP */
     todo_sync_state_t sync_state;
 } todo_item_t;
+
+/** Payload for TODO_EVENT_DUE_REMINDER. */
+typedef struct {
+    uint32_t id;
+    uint8_t priority;
+    char title[TODO_TITLE_MAX];
+} todo_reminder_t;
 
 /** Counters used by the status bar and the home page. */
 typedef struct {
@@ -126,6 +143,12 @@ esp_err_t todo_add(const todo_item_t *item, uint32_t *out_id);
 esp_err_t todo_update(uint32_t id, const todo_item_t *item);
 
 esp_err_t todo_set_done(uint32_t id, bool done);
+
+/** @brief Snooze an item's due timestamp by @p minutes from now (default 15). */
+esp_err_t todo_snooze(uint32_t id, uint32_t minutes);
+
+const char *todo_repeat_name(uint8_t repeat);
+uint8_t todo_repeat_from_name(const char *name);
 
 esp_err_t todo_delete(uint32_t id);
 

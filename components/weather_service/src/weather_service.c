@@ -1219,6 +1219,40 @@ esp_err_t weather_get(weather_data_t *out)
     return out->valid ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
+void weather_advice_text(const weather_data_t *w, char *out, size_t len)
+{
+    if (out == NULL || len == 0) {
+        return;
+    }
+    if (w == NULL || !w->valid) {
+        strlcpy(out, "联网更新后显示出行建议", len);
+        return;
+    }
+
+    const int prob = (w->forecast_count > 0) ? w->forecast[0].precip_prob : -1;
+    const bool wet = (w->weather_code >= 51) || (prob >= 45);
+    const char *cloth = "体感舒适，薄长袖或衬衫即可";
+    if (w->feels_like >= 29.0f) {
+        cloth = "天气炎热，建议短袖并注意防晒补水";
+    } else if (w->feels_like >= 23.0f) {
+        cloth = "温暖宜人，短袖或薄衫即可";
+    } else if (w->feels_like >= 15.0f) {
+        cloth = "微凉舒适，建议薄外套";
+    } else if (w->feels_like >= 7.0f) {
+        cloth = "偏冷，建议毛衣加防风外套";
+    } else {
+        cloth = "寒冷，注意厚外套保暖";
+    }
+
+    if (wet && prob >= 45) {
+        snprintf(out, len, "降水概率 %d%% 记得带伞 · %s", prob, cloth);
+    } else if (wet) {
+        snprintf(out, len, "有降水请带伞 · %s", cloth);
+    } else {
+        strlcpy(out, cloth, len);
+    }
+}
+
 const char *weather_get_city(void)
 {
     return s_city;

@@ -13,11 +13,13 @@
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "storage_manager.h"
+#include "th_bsp.h"
 
 #include "todo_internal.h"
 
@@ -345,6 +347,77 @@ static void post_todo_event(int32_t id, uint32_t item_id)
 /* Persistence                                                               */
 /* ------------------------------------------------------------------------- */
 
+const char *todo_repeat_name(uint8_t repeat)
+{
+    switch (repeat) {
+    case TODO_REPEAT_DAILY:    return "daily";
+    case TODO_REPEAT_WEEKDAYS: return "weekdays";
+    case TODO_REPEAT_WEEKLY:   return "weekly";
+    default:                   return "none";
+    }
+}
+
+uint8_t todo_repeat_from_name(const char *name)
+{
+    if (name == NULL) {
+        return TODO_REPEAT_NONE;
+    }
+    if (strcmp(name, "daily") == 0)    return TODO_REPEAT_DAILY;
+    if (strcmp(name, "weekdays") == 0) return TODO_REPEAT_WEEKDAYS;
+    if (strcmp(name, "weekly") == 0)   return TODO_REPEAT_WEEKLY;
+    return TODO_REPEAT_NONE;
+}
+
+static uint8_t json_read_repeat(const cJSON *obj)
+{
+    const cJSON *rep = cJSON_GetObjectItemCaseSensitive(obj, "repeat");
+    if (cJSON_IsString(rep) && rep->valuestring != NULL) {
+        return todo_repeat_from_name(rep->valuestring);
+    }
+    if (cJSON_IsNumber(rep)) {
+        const int v = rep->valueint;
+        if (v >= 0 && v <= TODO_REPEAT_WEEKLY) {
+            return (uint8_t)v;
+        }
+    }
+    return TODO_REPEAT_NONE;
+}
+
+static int64_t advance_repeat_due(int64_t cur_due, uint8_t repeat)
+{
+    const int64_t now = sys_time_ts();
+    int64_t base = (cur_due > 0) ? cur_due : now;
+    if (base <= 0) {
+        return 0;
+    }
+
+    const int64_t day_sec = 86400;
+    int64_t next = base;
+    int guard = 0;
+    do {
+        if (repeat == TODO_REPEAT_WEEKLY) {
+            next += 7 * day_sec;
+        } else {
+            next += day_sec;
+            if (repeat == TODO_REPEAT_WEEKDAYS) {
+                time_t t = (time_t)next;
+                struct tm lt;
+                if (localtime_r(&t, &lt) != NULL) {
+                    while (lt.tm_wday == 0 || lt.tm_wday == 6) {
+                        next += day_sec;
+                        t = (time_t)next;
+                        if (localtime_r(&t, &lt) == NULL) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        guard++;
+    } while (now > 0 && next <= now && guard < 400);
+    return next;
+}
+
 cJSON *todo_item_to_json(const todo_item_t *item)
 {
     cJSON *obj = cJSON_CreateObject();
@@ -358,6 +431,10 @@ cJSON *todo_item_to_json(const todo_item_t *item)
     cJSON_AddNumberToObject(obj, "due_ts", (double)item->due_ts);
     cJSON_AddBoolToObject(obj, "done", item->done);
     cJSON_AddNumberToObject(obj, "priority", item->priority);
+    cJSON_AddStringToObject(obj, "repeat", todo_repeat_name(item->repeat));
+    if (item->reminded_ts > 0) {
+        cJSON_AddNumberToObject(obj, "reminded_ts", (double)item->reminded_ts);
+    }
     cJSON_AddNumberToObject(obj, "updated_at", (double)item->updated_at);
     cJSON_AddStringToObject(obj, "sync_state", todo_sync_state_name(item->sync_state));
     return obj;
@@ -590,6 +667,8 @@ esp_err_t todo_item_from_json(const cJSON *obj, todo_item_t *out, bool require_t
 
     const int64_t priority = json_read_i64(obj, "priority", 0);
     out->priority = clamp_priority(priority);
+    out->repeat = json_read_repeat(obj);
+    out->reminded_ts = json_read_i64(obj, "reminded_ts", 0);
 
     return ESP_OK;
 }
@@ -689,6 +768,8 @@ static esp_err_t todo_import_json_ex(const char *json, bool persist)
         dst->due_ts = json_read_i64(entry, "due_ts", 0);
         dst->done = json_read_bool(entry, "done", false);
         dst->priority = clamp_priority(json_read_i64(entry, "priority", 0));
+        dst->repeat = json_read_repeat(entry);
+        dst->reminded_ts = json_read_i64(entry, "reminded_ts", 0);
         dst->updated_at = json_read_i64(entry, "updated_at", 0);
 
         const cJSON *sync = cJSON_GetObjectItemCaseSensitive(entry, "sync_state");
@@ -907,6 +988,52 @@ static bool todo_adopt_leftover(void)
     return false;
 }
 
+static esp_timer_handle_t s_reminder_timer;
+
+static void todo_reminder_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!s_initialized || s_lock == NULL || !sys_time_synced()) {
+        return;
+    }
+
+    const int64_t now = sys_time_ts();
+    todo_reminder_t fired;
+    bool have = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_count; i++) {
+        todo_item_t *it = &s_items[i];
+        if (it->done || it->due_ts <= 0) {
+            continue;
+        }
+        /* Fire within a 1-hour window after due_ts, once per due_ts. */
+        if (now >= it->due_ts && (now - it->due_ts) <= 3600 && it->reminded_ts < it->due_ts) {
+            it->reminded_ts = now;
+            fired.id = it->id;
+            fired.priority = it->priority;
+            strlcpy(fired.title, it->title, sizeof(fired.title));
+            have = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_lock);
+
+    if (!have) {
+        return;
+    }
+
+    todo_mark_dirty();
+    (void)th_bsp_led_set(TH_BSP_LED_REMINDER);
+    (void)sys_event_post_to(TODO_EVENT, TODO_EVENT_DUE_REMINDER, &fired, sizeof(fired));
+
+    char payload[160];
+    snprintf(payload, sizeof(payload), "{\"id\":%lu,\"priority\":%u}",
+             (unsigned long)fired.id, (unsigned)fired.priority);
+    (void)sys_notify("todo_due", payload);
+    SYS_LOGI(TAG, "due reminder fired for #%lu '%s'", (unsigned long)fired.id, fired.title);
+}
+
 esp_err_t todo_manager_init(void)
 {
     if (s_initialized) {
@@ -1001,6 +1128,18 @@ esp_err_t todo_manager_init(void)
         SYS_LOGW(TAG, "storage unavailable: todos will not survive a reboot");
     }
 
+    if (s_reminder_timer == NULL) {
+        const esp_timer_create_args_t rargs = {
+            .callback = todo_reminder_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "th_todo_rem",
+        };
+        if (esp_timer_create(&rargs, &s_reminder_timer) == ESP_OK) {
+            (void)esp_timer_start_periodic(s_reminder_timer, 30 * 1000 * 1000ULL);
+        }
+    }
+
     SYS_LOGI(TAG, "ready with %u item(s)", (unsigned)s_count);
 
     /* Publish the REST API. The router is only a table, so this is harmless
@@ -1056,6 +1195,8 @@ esp_err_t todo_add(const todo_item_t *item, uint32_t *out_id)
     dst->due_ts = item->due_ts;
     dst->done = item->done;
     dst->priority = clamp_priority(item->priority);
+    dst->repeat = (item->repeat <= TODO_REPEAT_WEEKLY) ? item->repeat : TODO_REPEAT_NONE;
+    dst->reminded_ts = 0;
     dst->id = s_next_id++;
     dst->updated_at = now_stamp();
     dst->sync_state = TODO_SYNC_PENDING;
@@ -1097,9 +1238,13 @@ esp_err_t todo_update(uint32_t id, const todo_item_t *item)
     todo_item_t *dst = &s_items[idx];
     copy_text(dst->title, sizeof(dst->title), item->title, sizeof(item->title));
     copy_text(dst->desc, sizeof(dst->desc), item->desc, sizeof(item->desc));
+    if (dst->due_ts != item->due_ts) {
+        dst->reminded_ts = 0;
+    }
     dst->due_ts = item->due_ts;
     dst->done = item->done;
     dst->priority = clamp_priority(item->priority);
+    dst->repeat = (item->repeat <= TODO_REPEAT_WEEKLY) ? item->repeat : TODO_REPEAT_NONE;
     dst->updated_at = now_stamp();
     dst->sync_state = TODO_SYNC_PENDING;
     bump_version();
@@ -1122,24 +1267,66 @@ esp_err_t todo_set_done(uint32_t id, bool done)
         xSemaphoreGive(s_lock);
         return ESP_ERR_NOT_FOUND;
     }
-    if (s_items[idx].done == done) {
-        xSemaphoreGive(s_lock);
-        return ESP_OK;
+    bool repeated_advance = false;
+    if (done && s_items[idx].repeat != TODO_REPEAT_NONE && sys_time_synced()) {
+        s_items[idx].due_ts = advance_repeat_due(s_items[idx].due_ts, s_items[idx].repeat);
+        s_items[idx].done = false;
+        s_items[idx].reminded_ts = 0;
+        repeated_advance = true;
+    } else {
+        if (s_items[idx].done == done) {
+            xSemaphoreGive(s_lock);
+            return ESP_OK;
+        }
+        s_items[idx].done = done;
     }
-
-    s_items[idx].done = done;
     s_items[idx].updated_at = now_stamp();
     s_items[idx].sync_state = TODO_SYNC_PENDING;
     bump_version();
     xSemaphoreGive(s_lock);
 
-    post_todo_event(TODO_EVENT_DONE_CHANGED, id);
+    post_todo_event(repeated_advance ? TODO_EVENT_UPDATED : TODO_EVENT_DONE_CHANGED, id);
     after_change();
 
-    /* Ticking something off is worth an expression (FR6 HAPPY). */
+    /* Ticking something off is worth an expression (FR6 HAPPY) and clears reminder LED. */
     if (done) {
+        (void)th_bsp_led_set(TH_BSP_LED_OFF);
         (void)sys_notify("todo_done", NULL);
     }
+    return ESP_OK;
+}
+
+esp_err_t todo_snooze(uint32_t id, uint32_t minutes)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!sys_time_synced()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (minutes == 0) {
+        minutes = 15;
+    } else if (minutes > 1440) {
+        minutes = 1440;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const size_t idx = find_index_locked(id);
+    if (idx == (size_t)-1) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    s_items[idx].due_ts = sys_time_ts() + (int64_t)minutes * 60;
+    s_items[idx].reminded_ts = 0;
+    s_items[idx].done = false;
+    s_items[idx].updated_at = now_stamp();
+    s_items[idx].sync_state = TODO_SYNC_PENDING;
+    bump_version();
+    xSemaphoreGive(s_lock);
+
+    (void)th_bsp_led_set(TH_BSP_LED_OFF);
+    post_todo_event(TODO_EVENT_UPDATED, id);
+    after_change();
     return ESP_OK;
 }
 

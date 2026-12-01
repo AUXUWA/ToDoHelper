@@ -35,9 +35,13 @@ extern "C" {
 /** Status LED policy, mapped to colours by the facade. */
 typedef enum {
     TH_BSP_LED_OFF = 0,
-    TH_BSP_LED_WIFI,     /**< network activity / connected */
-    TH_BSP_LED_SYNC,     /**< todo sync in progress */
-    TH_BSP_LED_ERROR,    /**< failed state, needs attention */
+    TH_BSP_LED_STANDBY,  /**< gentle steady white: powered / offline baseline */
+    TH_BSP_LED_WIFI,     /**< soft blue: WiFi connected baseline */
+    TH_BSP_LED_SYNC,     /**< cyan: sync / focus break */
+    TH_BSP_LED_ERROR,    /**< red: failed state, needs attention */
+    TH_BSP_LED_FOCUS,    /**< soft violet: focus / pomodoro session running */
+    TH_BSP_LED_REMINDER, /**< warm amber: todo due reminder alert */
+    TH_BSP_LED_AI,       /**< ice blue: AI thinking / speaking */
 } th_bsp_led_state_t;
 
 /**
@@ -113,7 +117,25 @@ void th_bsp_poll_idle(void);
 
 /* ---- Status LED -------------------------------------------------------- */
 
+/**
+ * @brief Set a transient LED overlay (FOCUS/SYNC/REMINDER/AI/ERROR).
+ *
+ * Passing TH_BSP_LED_OFF clears the transient overlay and automatically
+ * restores the steady-on baseline state (e.g. TH_BSP_LED_WIFI or STANDBY).
+ */
 esp_err_t th_bsp_led_set(th_bsp_led_state_t state);
+
+/** @brief Set the steady-on baseline LED state restored when idle. */
+esp_err_t th_bsp_led_set_base(th_bsp_led_state_t base);
+
+/** @brief Manually enable/disable the status LED (e.g. long-press VOLDOWN). */
+esp_err_t th_bsp_led_set_enabled(bool enabled);
+
+/** @brief True when the status LED is not manually muted. */
+bool th_bsp_led_is_enabled(void);
+
+/** @brief Enable/disable night quiet dimming on the status LED. */
+void th_bsp_led_set_quiet(bool quiet);
 
 /* ---- SD card ----------------------------------------------------------- */
 

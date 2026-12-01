@@ -21,8 +21,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "ai_tools.h"
 #include "idle_face.h"
 #include "storage_manager.h"
+#include "th_bsp.h"
 #include "esp_attr.h"
 
 static const char *TAG = "ai";
@@ -160,6 +162,14 @@ static void set_state(ai_state_t state)
     }
     s_state = state;
     SYS_LOGD(TAG, "state -> %s", ai_service_state_name(state));
+
+    if (state == AI_STATE_THINKING || state == AI_STATE_SPEAKING || state == AI_STATE_LISTENING) {
+        (void)th_bsp_led_set(TH_BSP_LED_AI);
+    } else if (state == AI_STATE_ERROR) {
+        (void)th_bsp_led_set(TH_BSP_LED_ERROR);
+    } else {
+        (void)th_bsp_led_set(TH_BSP_LED_OFF);
+    }
 
     express(state);
     (void)sys_event_post_to(AI_EVENT, AI_EVENT_STATE_CHANGED, &s_state, sizeof(s_state));
@@ -356,8 +366,48 @@ static void history_append(const char *role, const char *content)
     xSemaphoreGive(s_lock);
 }
 
-/** Build the request body for a non-streaming call. */
-static char *build_request_json(bool stream)
+#define AI_MAX_TOOL_CALLS 4
+
+typedef struct {
+    char id[64];
+    char name[40];
+    char args[384];
+} ai_tool_call_t;
+
+typedef struct {
+    ai_tool_call_t *calls;   /**< PSRAM-allocated array of AI_MAX_TOOL_CALLS, or NULL */
+    size_t count;
+} ai_tool_batch_t;
+
+static void tool_batch_free(ai_tool_batch_t *b)
+{
+    if (b != NULL) {
+        free(b->calls);
+        b->calls = NULL;
+        b->count = 0;
+    }
+}
+
+static ai_tool_call_t *tool_batch_slot(ai_tool_batch_t *b, size_t idx)
+{
+    if (b == NULL || idx >= AI_MAX_TOOL_CALLS) {
+        return NULL;
+    }
+    if (b->calls == NULL) {
+        b->calls = heap_caps_calloc_prefer(AI_MAX_TOOL_CALLS, sizeof(ai_tool_call_t), 2,
+                                           MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+        if (b->calls == NULL) {
+            return NULL;
+        }
+    }
+    if (idx + 1 > b->count) {
+        b->count = idx + 1;
+    }
+    return &b->calls[idx];
+}
+
+/** Build the request body with live device context and optional tool schema. */
+static char *build_request_json_ex(bool stream, bool with_tools, cJSON *extra_messages)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *messages = cJSON_CreateArray();
@@ -372,6 +422,14 @@ static char *build_request_json(bool stream)
     cJSON_AddBoolToObject(root, "stream", stream);
     cJSON_AddNumberToObject(root, "temperature", 0.7);
 
+    /* Inject live device context onto system message using a PSRAM scratch buffer
+     * so we never touch the stack or mutate s_system_prompt. */
+    char *sys_buf = heap_caps_malloc_prefer(2048, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    char *ctx_buf = heap_caps_malloc_prefer(1400, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    if (ctx_buf != NULL) {
+        ai_tools_build_context(ctx_buf, 1400);
+    }
+
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const esp_err_t hist = history_ensure_locked();
     for (size_t i = 0; hist == ESP_OK && i < s_message_count; i++) {
@@ -380,14 +438,42 @@ static char *build_request_json(bool stream)
             continue;
         }
         cJSON_AddStringToObject(msg, "role", s_messages[i].role);
-        cJSON_AddStringToObject(msg, "content", s_messages[i].content);
+        if (i == 0 && strcmp(s_messages[i].role, "system") == 0 &&
+            sys_buf != NULL && ctx_buf != NULL) {
+            snprintf(sys_buf, 2048, "%s%s", s_messages[i].content, ctx_buf);
+            cJSON_AddStringToObject(msg, "content", sys_buf);
+        } else {
+            cJSON_AddStringToObject(msg, "content", s_messages[i].content);
+        }
         cJSON_AddItemToArray(messages, msg);
     }
     xSemaphoreGive(s_lock);
 
+    free(sys_buf);
+    free(ctx_buf);
+
     if (hist != ESP_OK) {
         cJSON_Delete(root);
         return NULL;
+    }
+
+    if (extra_messages != NULL && cJSON_IsArray(extra_messages)) {
+        const cJSON *em = NULL;
+        cJSON_ArrayForEach(em, extra_messages) {
+            cJSON *dup = cJSON_Duplicate(em, true);
+            if (dup != NULL) {
+                cJSON_AddItemToArray(messages, dup);
+            }
+        }
+    }
+
+    /* DeepSeek reasoner does not accept tool definitions; attach only for deepseek-chat. */
+    if (with_tools && strcmp(s_model, "deepseek-chat") == 0) {
+        cJSON *tools = ai_tools_schema();
+        if (tools != NULL) {
+            cJSON_AddItemToObject(root, "tools", tools);
+            cJSON_AddStringToObject(root, "tool_choice", "auto");
+        }
     }
 
     char *json = cJSON_PrintUnformatted(root);
@@ -426,6 +512,7 @@ typedef struct {
     char pending[256];
     size_t pending_len;
     int64_t last_post_ms;
+    ai_tool_batch_t *tools;
 } ai_stream_ctx_t;
 
 #define AI_STREAM_COALESCE_CHARS 32
@@ -554,6 +641,35 @@ static void handle_sse_line(ai_stream_ctx_t *ctx, const char *line)
             stream_post(ctx, content->valuestring);
         }
     }
+
+    const cJSON *tcs = delta ? cJSON_GetObjectItemCaseSensitive(delta, "tool_calls") : NULL;
+    if (ctx->tools != NULL && cJSON_IsArray(tcs)) {
+        const cJSON *tc = NULL;
+        cJSON_ArrayForEach(tc, tcs) {
+            const cJSON *j_idx = cJSON_GetObjectItemCaseSensitive(tc, "index");
+            const size_t idx = (cJSON_IsNumber(j_idx) && j_idx->valueint >= 0)
+                                   ? (size_t)j_idx->valueint : 0;
+            ai_tool_call_t *slot = tool_batch_slot(ctx->tools, idx);
+            if (slot == NULL) {
+                continue;
+            }
+            const cJSON *j_id = cJSON_GetObjectItemCaseSensitive(tc, "id");
+            if (cJSON_IsString(j_id) && j_id->valuestring[0] != '\0') {
+                strlcpy(slot->id, j_id->valuestring, sizeof(slot->id));
+            }
+            const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
+            if (cJSON_IsObject(fn)) {
+                const cJSON *j_name = cJSON_GetObjectItemCaseSensitive(fn, "name");
+                if (cJSON_IsString(j_name) && j_name->valuestring[0] != '\0') {
+                    strlcpy(slot->name, j_name->valuestring, sizeof(slot->name));
+                }
+                const cJSON *j_args = cJSON_GetObjectItemCaseSensitive(fn, "arguments");
+                if (cJSON_IsString(j_args) && j_args->valuestring[0] != '\0') {
+                    strlcat(slot->args, j_args->valuestring, sizeof(slot->args));
+                }
+            }
+        }
+    }
     cJSON_Delete(root);
 }
 
@@ -611,7 +727,7 @@ static esp_err_t ai_http_event(esp_http_client_event_t *evt)
  * frees) for the non-streaming case, and the accumulated text for streaming.
  */
 static esp_err_t ai_perform(const char *body_json, bool stream, ai_chunk_cb_t on_chunk,
-                            void *chunk_arg, char **out)
+                            void *chunk_arg, char **out, ai_tool_batch_t *tools_out)
 {
     char key[128];
     if (!api_key(key, sizeof(key))) {
@@ -622,6 +738,7 @@ static esp_err_t ai_perform(const char *body_json, bool stream, ai_chunk_cb_t on
         .on_chunk = on_chunk,
         .chunk_arg = chunk_arg,
         .stream = stream,
+        .tools = tools_out,
     };
 
     char auth[160];
@@ -707,14 +824,90 @@ static esp_err_t ai_perform(const char *body_json, bool stream, ai_chunk_cb_t on
     const cJSON *message = first ? cJSON_GetObjectItemCaseSensitive(first, "message") : NULL;
     const cJSON *content = message ? cJSON_GetObjectItemCaseSensitive(message, "content") : NULL;
 
-    if (!cJSON_IsString(content) || content->valuestring[0] == '\0') {
-        cJSON_Delete(root);
-        return ESP_ERR_INVALID_RESPONSE;
+    /* Non-streaming tool_calls (if any). */
+    const cJSON *tcs = message ? cJSON_GetObjectItemCaseSensitive(message, "tool_calls") : NULL;
+    if (tools_out != NULL && cJSON_IsArray(tcs)) {
+        size_t idx = 0;
+        const cJSON *tc = NULL;
+        cJSON_ArrayForEach(tc, tcs) {
+            ai_tool_call_t *slot = tool_batch_slot(tools_out, idx++);
+            if (slot == NULL) {
+                break;
+            }
+            const cJSON *j_id = cJSON_GetObjectItemCaseSensitive(tc, "id");
+            if (cJSON_IsString(j_id)) {
+                strlcpy(slot->id, j_id->valuestring, sizeof(slot->id));
+            }
+            const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
+            if (cJSON_IsObject(fn)) {
+                const cJSON *j_name = cJSON_GetObjectItemCaseSensitive(fn, "name");
+                const cJSON *j_args = cJSON_GetObjectItemCaseSensitive(fn, "arguments");
+                if (cJSON_IsString(j_name)) strlcpy(slot->name, j_name->valuestring, sizeof(slot->name));
+                if (cJSON_IsString(j_args)) strlcpy(slot->args, j_args->valuestring, sizeof(slot->args));
+            }
+        }
     }
 
-    *out = strdup(content->valuestring);
+    if (cJSON_IsString(content) && content->valuestring[0] != '\0') {
+        *out = strdup(content->valuestring);
+        cJSON_Delete(root);
+        return (*out != NULL) ? ESP_OK : ESP_ERR_NO_MEM;
+    }
+
     cJSON_Delete(root);
-    return (*out != NULL) ? ESP_OK : ESP_ERR_NO_MEM;
+    if (tools_out != NULL && tools_out->count > 0) {
+        *out = NULL;
+        return ESP_OK;
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
+/** Execute a batch of tool calls and build assistant + tool follow-up messages. */
+static cJSON *execute_tools_to_messages(const ai_tool_batch_t *batch)
+{
+    cJSON *extra = cJSON_CreateArray();
+    cJSON *asst = cJSON_CreateObject();
+    cJSON *tc_arr = cJSON_CreateArray();
+    if (extra == NULL || asst == NULL || tc_arr == NULL) {
+        cJSON_Delete(extra);
+        cJSON_Delete(asst);
+        cJSON_Delete(tc_arr);
+        return NULL;
+    }
+
+    cJSON_AddStringToObject(asst, "role", "assistant");
+    cJSON_AddNullToObject(asst, "content");
+    cJSON_AddItemToObject(asst, "tool_calls", tc_arr);
+    cJSON_AddItemToArray(extra, asst);
+
+    for (size_t i = 0; i < batch->count; i++) {
+        const ai_tool_call_t *c = &batch->calls[i];
+        if (c->name[0] == '\0') {
+            continue;
+        }
+        const char *call_id = c->id[0] ? c->id : "call_0";
+
+        cJSON *tc_obj = cJSON_CreateObject();
+        cJSON *fn_obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(tc_obj, "id", call_id);
+        cJSON_AddStringToObject(tc_obj, "type", "function");
+        cJSON_AddStringToObject(fn_obj, "name", c->name);
+        cJSON_AddStringToObject(fn_obj, "arguments", c->args[0] ? c->args : "{}");
+        cJSON_AddItemToObject(tc_obj, "function", fn_obj);
+        cJSON_AddItemToArray(tc_arr, tc_obj);
+
+        char res_buf[256];
+        ai_tools_execute(c->name, c->args, res_buf, sizeof(res_buf));
+
+        cJSON *tmsg = cJSON_CreateObject();
+        cJSON_AddStringToObject(tmsg, "role", "tool");
+        cJSON_AddStringToObject(tmsg, "tool_call_id", call_id);
+        cJSON_AddStringToObject(tmsg, "content", res_buf);
+        cJSON_AddItemToArray(extra, tmsg);
+    }
+
+    (void)idle_face_express(IDLE_FACE_HAPPY, 1800);
+    return extra;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -742,20 +935,39 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     set_state(AI_STATE_THINKING);
     history_append("user", text);
 
-    char *body = build_request_json(false);
+    char *body = build_request_json_ex(false, true, NULL);
     if (body == NULL) {
         set_state(AI_STATE_ERROR);
         return ESP_ERR_NO_MEM;
     }
 
     char *answer = NULL;
-    esp_err_t err = ai_perform(body, false, NULL, NULL, &answer);
+    ai_tool_batch_t batch = { 0 };
+    esp_err_t err = ai_perform(body, false, NULL, NULL, &answer, &batch);
     cJSON_free(body);
 
-    if (err != ESP_OK) {
+    if (err == ESP_OK && batch.count > 0) {
+        free(answer);
+        answer = NULL;
+        cJSON *extra = execute_tools_to_messages(&batch);
+        tool_batch_free(&batch);
+        char *body2 = build_request_json_ex(false, false, extra);
+        cJSON_Delete(extra);
+        if (body2 == NULL) {
+            set_state(AI_STATE_ERROR);
+            return ESP_ERR_NO_MEM;
+        }
+        err = ai_perform(body2, false, NULL, NULL, &answer, NULL);
+        cJSON_free(body2);
+    } else {
+        tool_batch_free(&batch);
+    }
+
+    if (err != ESP_OK || answer == NULL) {
+        free(answer);
         set_state(AI_STATE_ERROR);
         (void)sys_event_post_to(AI_EVENT, AI_EVENT_ERROR, &err, sizeof(err));
-        return err;
+        return (err != ESP_OK) ? err : ESP_ERR_INVALID_RESPONSE;
     }
 
     strlcpy(reply, answer, len);
@@ -797,16 +1009,36 @@ esp_err_t ai_service_chat_stream(const char *text,
     set_state(AI_STATE_THINKING);
     history_append("user", text);
 
-    char *body = build_request_json(true);
+    char *body = build_request_json_ex(true, true, NULL);
     if (body == NULL) {
         set_state(AI_STATE_ERROR);
         return ESP_ERR_NO_MEM;
     }
 
     char *answer = NULL;
+    ai_tool_batch_t batch = { 0 };
     set_state(AI_STATE_SPEAKING);
-    esp_err_t err = ai_perform(body, true, on_chunk, arg, &answer);
+    esp_err_t err = ai_perform(body, true, on_chunk, arg, &answer, &batch);
     cJSON_free(body);
+
+    if (err == ESP_OK && batch.count > 0) {
+        free(answer);
+        answer = NULL;
+        set_state(AI_STATE_THINKING);
+        cJSON *extra = execute_tools_to_messages(&batch);
+        tool_batch_free(&batch);
+        char *body2 = build_request_json_ex(true, false, extra);
+        cJSON_Delete(extra);
+        if (body2 == NULL) {
+            set_state(AI_STATE_ERROR);
+            return ESP_ERR_NO_MEM;
+        }
+        set_state(AI_STATE_SPEAKING);
+        err = ai_perform(body2, true, on_chunk, arg, &answer, NULL);
+        cJSON_free(body2);
+    } else {
+        tool_batch_free(&batch);
+    }
 
     if (err != ESP_OK) {
         set_state(AI_STATE_ERROR);

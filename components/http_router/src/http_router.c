@@ -190,6 +190,8 @@ static esp_err_t send_options(httpd_req_t *req)
                        "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Headers",
                        "Content-Type,X-Auth-Token");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Private-Network", "true");
+    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
     httpd_resp_set_status(req, "204 No Content");
     return httpd_resp_send(req, NULL, 0);
 }

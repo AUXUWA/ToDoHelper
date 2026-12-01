@@ -239,6 +239,39 @@ static esp_err_t todos_item_done_handler(httpd_req_t *req)
     return todos_item_get_handler(req);
 }
 
+static esp_err_t todos_item_snooze_handler(httpd_req_t *req)
+{
+    uint32_t id = 0;
+    if (!http_path_segment_u32(req, SEG_ID, &id)) {
+        return http_reply_bad_request(req, "invalid id");
+    }
+
+    uint32_t minutes = 15;
+    char *body = NULL;
+    if (http_read_body(req, &body, NULL) == ESP_OK && body != NULL) {
+        cJSON *root = sys_json_parse(body, TODO_HTTP_JSON_MAX_DEPTH);
+        free(body);
+        if (root != NULL && cJSON_IsObject(root)) {
+            const cJSON *m = cJSON_GetObjectItemCaseSensitive(root, "minutes");
+            if (cJSON_IsNumber(m) && m->valueint > 0) {
+                minutes = (uint32_t)m->valueint;
+            }
+        }
+        cJSON_Delete(root);
+    }
+
+    esp_err_t err = todo_snooze(id, minutes);
+    if (err == ESP_ERR_NOT_FOUND) {
+        return http_reply_not_found(req);
+    }
+    if (err != ESP_OK) {
+        return http_reply_esp_error(req, err, "snooze todo");
+    }
+
+    (void)todo_mark_synced(id);
+    return todos_item_get_handler(req);
+}
+
 static esp_err_t todos_item_delete_handler(httpd_req_t *req)
 {
     uint32_t id = 0;
@@ -511,6 +544,7 @@ esp_err_t todo_manager_register_http(void)
         { "/api/v1/todos/import", HTTP_POST, todos_import_post_handler },
         { "/api/v1/todos/ack", HTTP_POST, todos_ack_post_handler },
         { "/api/v1/todos/*/done", HTTP_PATCH, todos_item_done_handler },
+        { "/api/v1/todos/*/snooze", HTTP_POST, todos_item_snooze_handler },
         { "/api/v1/todos/*", HTTP_GET, todos_item_get_handler },
         { "/api/v1/todos/*", HTTP_PUT, todos_item_put_handler },
         { "/api/v1/todos/*", HTTP_DELETE, todos_item_delete_handler },

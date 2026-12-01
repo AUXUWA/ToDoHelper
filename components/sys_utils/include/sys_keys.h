@@ -71,28 +71,36 @@ extern "C" {
 #define SYS_KEY_FIRST_BOOT     "first_boot"
 #define SYS_KEY_LANGUAGE       "language"
 
-/* ---- Words (FR5) ---- */
+/* ---- Night mode (auto-dim & quiet hours) ---- */
+#define SYS_KEY_NIGHT_EN       "night_en"
+#define SYS_KEY_NIGHT_START    "night_start"
+#define SYS_KEY_NIGHT_END      "night_end"
+#define SYS_KEY_NIGHT_BRT      "night_brt"
+
+/* ---- Focus / Pomodoro timer ---- */
+#define SYS_KEY_FOCUS_WORK     "focus_work"
+#define SYS_KEY_FOCUS_BREAK    "focus_brk"
+#define SYS_KEY_FOCUS_DAY      "focus_day"
+#define SYS_KEY_FOCUS_CNT      "focus_cnt"
+#define SYS_KEY_FOCUS_MIN      "focus_min"
+#define SYS_KEY_FOCUS_TOT      "focus_tot"
+
+/* ---- Words (FR5: self-maintained SD wordbooks + SSP-MMC) ---- */
 #define SYS_KEY_WORD_DAILY     "word_daily"
+#define SYS_KEY_WORD_REV_MAX   "word_rev_max"
 #define SYS_KEY_WORD_BOOK      "word_book"
+#define SYS_KEY_WORD_STREAK    "word_streak"
+#define SYS_KEY_WORD_LASTDAY   "word_lday"
+#define SYS_KEY_WORD_TDATE     "word_tday"
+#define SYS_KEY_WORD_TCOUNT    "word_tcnt"
 
-/* ---- MaiMemo OpenAPI (FR5, plans A/B/C) ----
- *
- * `SYS_KEY_MAIMEMO_TOKEN` is a bearer credential: it is written through
- * sys_config_set_str(), never logged and never returned by any HTTP route
- * (the same rule SYS_KEY_AI_API_KEY follows, requirement 8.8).
- *   - MODE selects where the study queue comes from: "cloud" (MaiMemo study
- *     API) or "local" (the book on the SD card).
- *   - PUSH enables plan C, sending words the user marks unknown back to the
- *     MaiMemo study plan. Off by default because it mutates cloud data. */
-#define SYS_KEY_MAIMEMO_TOKEN  "mm_token"
-#define SYS_KEY_MAIMEMO_MODE   "mm_mode"
-#define SYS_KEY_MAIMEMO_PUSH   "mm_push"
-
-/* ---- Sync / HTTP (FR2, 8.8) ---- */
+/* ---- Sync / HTTP / Cloud Relay (FR2, 8.8) ---- */
 #define SYS_KEY_SYNC_ENABLED   "sync_enabled"
 #define SYS_KEY_AUTH_TOKEN     "auth_token"
 #define SYS_KEY_HTTP_PORT      "http_port"
 #define SYS_KEY_MDNS_ENABLED   "mdns_enabled"
+#define SYS_KEY_RELAY_URL      "relay_url"
+#define SYS_KEY_RELAY_KEY      "relay_key"
 
 /* ---- AI (FR7, P2) ---- */
 #define SYS_KEY_AI_API_KEY     "ai_api_key"

@@ -295,16 +295,16 @@ static void set_state(wifi_mgr_state_t state)
 
     switch (state) {
     case WIFI_MGR_CONNECTING:
-        (void)th_bsp_led_set(TH_BSP_LED_WIFI);
-        break;
     case WIFI_MGR_CONNECTED:
-        (void)th_bsp_led_set(TH_BSP_LED_WIFI);
+        (void)th_bsp_led_set_base(TH_BSP_LED_WIFI);
         break;
     case WIFI_MGR_FAILED:
+        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
         (void)th_bsp_led_set(TH_BSP_LED_ERROR);
         break;
     case WIFI_MGR_DISCONNECTED:
     default:
+        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
         (void)th_bsp_led_set(TH_BSP_LED_OFF);
         break;
     }

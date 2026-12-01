@@ -46,195 +46,130 @@ ESP_EVENT_DEFINE_BASE(IDLE_FACE_EVENT);
 /* Tunables                                                                  */
 /* ------------------------------------------------------------------------- */
 
-/**
- * Autonomous behaviour intervals. Every one of them is re-rolled from a fresh
- * random value, so the face never repeats a rhythm (see "Randomisation" in the
- * component README).
- */
-/** Blink: the gap is re-rolled every time, and ~18% of blinks are doubled. */
-#define IDLE_FACE_BLINK_MIN_MS       2600
-#define IDLE_FACE_BLINK_MAX_MS       7500
-#define IDLE_FACE_BLINK_DUR_MIN_MS   110
-#define IDLE_FACE_BLINK_DUR_MAX_MS   165
-#define IDLE_FACE_BLINK_DOUBLE_PCT   18
-#define IDLE_FACE_BLINK_DOUBLE_MS    300
-/** Look-around: hold time is random too, so glances have different lengths. */
-#define IDLE_FACE_LOOK_MIN_MS        4000
-#define IDLE_FACE_LOOK_MAX_MS        12000
-#define IDLE_FACE_LOOK_HOLD_MIN_MS   900
-#define IDLE_FACE_LOOK_HOLD_MAX_MS   2000
-#define IDLE_FACE_LOOK_GAIN          0.16f  /**< per tick, ~180 ms settle */
-/** Micro-saccade: a few pixels of pupil drift, well below a full glance. */
-#define IDLE_FACE_SACCADE_MIN_MS     1800
-#define IDLE_FACE_SACCADE_MAX_MS     5200
-#define IDLE_FACE_SACCADE_GAIN       0.30f
-/** Breathing: the period is re-rolled after every cycle (~12-19 s). */
-#define IDLE_FACE_BREATH_MIN_MS      12000
-#define IDLE_FACE_BREATH_MAX_MS      19000
-#define IDLE_FACE_BREATH_AMP         0.030f
-#define IDLE_FACE_SYNC_PERIOD_MS     1800   /**< SYNCING pupil orbit */
-#define IDLE_FACE_TALK_PERIOD_MS     620    /**< SPEAKING "mouth-less" rhythm */
+/** Blink: interval re-rolled every time; ~22% are paired double blinks. */
+#define IDLE_FACE_BLINK_MIN_MS          2200
+#define IDLE_FACE_BLINK_MAX_MS          6200
+#define IDLE_FACE_BLINK_DUR_MIN_MS      105
+#define IDLE_FACE_BLINK_DUR_MAX_MS      160
+#define IDLE_FACE_BLINK_DOUBLE_PCT      22
+#define IDLE_FACE_BLINK_DOUBLE_MS       260
+/** Partial (squint) blink and rare slow blink. */
+#define IDLE_FACE_BLINK_PARTIAL_PCT     26
+#define IDLE_FACE_BLINK_PARTIAL_MIN     0.42f
+#define IDLE_FACE_BLINK_PARTIAL_SPAN    0.22f
+#define IDLE_FACE_BLINK_SLOW_PCT        10
+#define IDLE_FACE_BLINK_SLOW_MIN_MS     230
+#define IDLE_FACE_BLINK_SLOW_MAX_MS     360
+#define IDLE_FACE_BLINK_ASYM_PCT        32
+#define IDLE_FACE_BLINK_ASYM_MAX        0.28f
 
-/** Default duration for idle_face_express(). */
-#define IDLE_FACE_EXPRESS_DEFAULT_MS 1600
+/** 2-D look-around: pupils + gentle head follow-through. */
+#define IDLE_FACE_LOOK_MIN_MS           2800
+#define IDLE_FACE_LOOK_MAX_MS           7600
+#define IDLE_FACE_LOOK_HOLD_MIN_MS      750
+#define IDLE_FACE_LOOK_HOLD_MAX_MS      1850
+#define IDLE_FACE_LOOK_GAIN             0.20f
+#define IDLE_FACE_LOOK_DOUBLE_PCT       28
 
-/**
- * Expression cross-fade duration, derived from the effect table's `speed`
- * column: SPEED_FAST states snap (a blink must not take half a second),
- * everything else eases over a little under half a second.
- */
-#define IDLE_FACE_XFADE_MS           420
-#define IDLE_FACE_XFADE_FAST_MS      180
-
-/** Standby enter (eyes droop shut) / exit (eyes widen and settle). */
-#define IDLE_FACE_SLEEP_MS           950
-#define IDLE_FACE_WAKE_MS            420
-#define IDLE_FACE_WAKE_OVERSHOOT     0.12f
-
-/*
- * Richer idle behaviour (1.1).
- *
- * The face used to do four things: blink, glance, drift its pupils a little and
- * breathe. That is enough to look alive for a few seconds and repetitive after a
- * minute, which is exactly how long the standby screen stays up. Three more
- * layers fix that, all of them additive and all of them bounded:
- *
- *   1. spontaneous moods (s_antic_*) - a brief, random expression every 13-34 s;
- *   2. drowsiness (s_drowsy) - the longer nobody interacts, the shorter and
- *      more frequent the blinks, the droopier the gaze; any real interaction
- *      (an expression, waking up) wipes it out instantly;
- *   3. pupil dilation + whole-face drift - slow random walks that make the eye
- *      look alive rather than drawn.
- */
-
-/** Spontaneous mood: how often, and how long one lasts. */
-#define IDLE_FACE_ANTIC_MIN_MS          13000
-#define IDLE_FACE_ANTIC_MAX_MS          34000
-#define IDLE_FACE_ANTIC_HOLD_MIN_MS     320
-#define IDLE_FACE_ANTIC_HOLD_MAX_MS     900
-#define IDLE_FACE_ANTIC_LONG_MIN_MS     600   /**< for the slower moods (SLEEPY/THINKING) */
-#define IDLE_FACE_ANTIC_LONG_MAX_MS     1100
-
-/** Pupil dilation: slow random walk between constricted and dilated. */
-#define IDLE_FACE_DILATE_MIN_MS         5000
-#define IDLE_FACE_DILATE_MAX_MS         11000
-#define IDLE_FACE_DILATE_GAIN           0.05f
-#define IDLE_FACE_PUPIL_WIDE_MIN        1.05f
-#define IDLE_FACE_PUPIL_NARROW_MIN      0.91f
-
-/** Whole-face drift: two slow sines (irrational ratio) read as head movement. */
-#define IDLE_FACE_DRIFT_X_PX            3.0f
-#define IDLE_FACE_DRIFT_Y_PX            2.0f
-#define IDLE_FACE_DRIFT_GAIN            0.05f
-
-/** Drowsiness: 0 -> 1 while nothing happens, wiped out by activity. */
-#define IDLE_FACE_DROWSY_RISE_MS        150000  /**< fully drowsy after 2.5 minutes */
-#define IDLE_FACE_DROWSY_FALL_MS        3000
-#define IDLE_FACE_DROWSY_OPEN           0.10f   /**< eyes end up 10% shorter */
-#define IDLE_FACE_DROWSY_EYE_DY         5.0f    /**< and look 5 px lower */
-#define IDLE_FACE_DROWSY_BLINK_SPEEDUP  0.35f   /**< blink intervals shrink by up to 35% */
-#define IDLE_FACE_DROWSY_BLINK_LONGER   0.60f   /**< blink durations grow by up to 60% */
-
-/*
- * Richer idle behaviour (1.2).
- *
- * Everything above moves the eyes in *discrete events*: a blink happens, a glance
- * happens, a mood happens. The face still reads as "posing between events". These
- * layers add continuous or reflexive motion on top:
- *
- *   1. gaze wander - a slow 2-D orbit of both pupils, so the eyes are never
- *      perfectly still between glances (a real eye has continuous micro-drift);
- *   2. eyelid settle - a small overshoot when an eye re-opens, instead of the
- *      lid arriving exactly at its resting height;
- *   3. attention perk - occasionally the eyes widen and the pupils constrict for
- *      a moment, as if something was noticed, with no expression change at all;
- *   4. blink asymmetry - one lid sometimes comes down further than the other.
- *
- * All four are additive, bounded, and allocation-free: they only perturb values
- * that apply_params() already computes.
- */
-
-/** Gaze wander: two slow, mutually irrational sines trace a drifting ellipse. */
-#define IDLE_FACE_WANDER_X              0.16f   /**< pupil travel fraction, x */
-#define IDLE_FACE_WANDER_Y              0.10f   /**< pupil travel fraction, y */
-
-/** Eyelid settle: how far past the resting height a re-opened lid overshoots. */
-#define IDLE_FACE_SETTLE_OPEN           0.055f
-#define IDLE_FACE_SETTLE_MS             260
-
-/** Attention perk: widen + constrict for a beat, then fade. */
-#define IDLE_FACE_PERK_MIN_MS           17000
-#define IDLE_FACE_PERK_MAX_MS           46000
-#define IDLE_FACE_PERK_MS               520
-#define IDLE_FACE_PERK_OPEN             0.18f   /**< eye height gain at the peak */
-#define IDLE_FACE_PERK_PUPIL            (-0.10f)/**< pupils constrict (focus) */
-
-/** Blink asymmetry: how much the two lids may differ, and how often it matters. */
-#define IDLE_FACE_BLINK_ASYM_PCT        30
-#define IDLE_FACE_BLINK_ASYM_MAX        0.30f
-
-/*
- * Deeper idle behaviour (1.2, second batch).
- *
- * Every layer above moves *both eyes together*. These three add what a symmetric
- * rig cannot do:
- *
- *   5. breath eye-coupling - the eyes sink and rise a hair with the breath, which
- *      ties two unrelated animations into one body;
- *   6. per-eye saccade skew - the two eyes reach a micro-target a few tens of ms
- *      apart, so they are never perfectly synchronised;
- *   7. a drowsy nod - at high drowsiness the lids occasionally fall all the way
- *      shut and come back slowly: the "fighting sleep" beat. This is the payoff
- *      of the drowsiness layer and only ever runs when it is warranted.
- */
-
-/** Breath eye-coupling: vertical travel of both eyes per breath, in pixels. */
-#define IDLE_FACE_BREATH_EYE_DY         1.6f
-
-/**
- * Per-eye saccade skew: the two eyes reach a micro-target a little apart.
- *
- * Expressed as a fraction of the travel one eye still owes, so it needs no extra
- * timer - it simply scales the existing ease for one eye.
- */
+/** Micro-saccade: crisp small pupil jumps with per-eye arrival skew. */
+#define IDLE_FACE_SACCADE_MIN_MS        1400
+#define IDLE_FACE_SACCADE_MAX_MS        4200
 #define IDLE_FACE_SACCADE_SKEW          0.35f
 #define IDLE_FACE_SACCADE_SKEW_MIN_MS   25
 #define IDLE_FACE_SACCADE_SKEW_MAX_MS   90
 
-/** Drowsy nod: a slow full closure, only once drowsiness is high enough. */
-#define IDLE_FACE_NOD_MIN_DROWSY        0.55f
-#define IDLE_FACE_NOD_MIN_MS            8000    /**< earliest re-arm after a nod */
-#define IDLE_FACE_NOD_MAX_MS            26000
-#define IDLE_FACE_NOD_DUR_MIN_MS        520     /**< lid fully shut at the peak */
-#define IDLE_FACE_NOD_DUR_MAX_MS        900
-/** Chance per opportunity, so a nod stays an event rather than a rhythm. */
-#define IDLE_FACE_NOD_PCT               45
+/** Breathing: visible organic chest-eye coupling, re-rolled each cycle. */
+#define IDLE_FACE_BREATH_MIN_MS         6500
+#define IDLE_FACE_BREATH_MAX_MS         11500
+#define IDLE_FACE_BREATH_AMP            0.048f
+#define IDLE_FACE_BREATH_EYE_DY         3.5f
 
-/** Partial (squint) blink: the eyelid only comes part of the way down. */
-#define IDLE_FACE_BLINK_PARTIAL_PCT     28
-#define IDLE_FACE_BLINK_PARTIAL_MIN     0.40f
-#define IDLE_FACE_BLINK_PARTIAL_SPAN    0.22f
-/** The rare slow blink of someone reading or tired. */
-#define IDLE_FACE_BLINK_SLOW_PCT        9
-#define IDLE_FACE_BLINK_SLOW_MIN_MS     240
-#define IDLE_FACE_BLINK_SLOW_MAX_MS     380
-/** Chance that a glance is immediately followed by one to the other side. */
-#define IDLE_FACE_LOOK_DOUBLE_PCT       22
+#define IDLE_FACE_SYNC_PERIOD_MS        1700   /**< SYNCING pupil orbit */
+#define IDLE_FACE_TALK_PERIOD_MS        580    /**< SPEAKING arc cadence */
+
+/** Default duration for idle_face_express(). */
+#define IDLE_FACE_EXPRESS_DEFAULT_MS    1600
+
+/** Expression cross-fade duration. */
+#define IDLE_FACE_XFADE_MS              380
+#define IDLE_FACE_XFADE_FAST_MS         155
+
+/** Standby enter / exit envelopes. */
+#define IDLE_FACE_SLEEP_MS              950
+#define IDLE_FACE_WAKE_MS               420
+#define IDLE_FACE_WAKE_OVERSHOOT        0.14f
+
+/** Pupil dilation: lively random walk. */
+#define IDLE_FACE_DILATE_MIN_MS         3600
+#define IDLE_FACE_DILATE_MAX_MS         8200
+#define IDLE_FACE_DILATE_GAIN           0.07f
+#define IDLE_FACE_PUPIL_WIDE_MIN        1.06f
+#define IDLE_FACE_PUPIL_NARROW_MIN      0.88f
+
+/** Whole-face drift + gaze follow-through (utilises the 800x480 canvas). */
+#define IDLE_FACE_DRIFT_X_PX            12.0f
+#define IDLE_FACE_DRIFT_Y_PX            7.0f
+#define IDLE_FACE_LOOK_HEAD_X_PX        28.0f
+#define IDLE_FACE_LOOK_HEAD_Y_PX        14.0f
+#define IDLE_FACE_HEAD_GAIN             0.14f
+
+/** Continuous gaze wander: mutually irrational sines so eyes never freeze. */
+#define IDLE_FACE_WANDER_X              0.18f
+#define IDLE_FACE_WANDER_Y              0.12f
+
+/** Eyelid spring settle after blinking (damped overshoot). */
+#define IDLE_FACE_SETTLE_OPEN           0.085f
+#define IDLE_FACE_SETTLE_MS             320
+
+/** Attention perk: reflex widen + pupil focus + brow lift. */
+#define IDLE_FACE_PERK_MIN_MS           12000
+#define IDLE_FACE_PERK_MAX_MS           28000
+#define IDLE_FACE_PERK_MS               560
+#define IDLE_FACE_PERK_OPEN             0.18f
+#define IDLE_FACE_PERK_PUPIL            (-0.11f)
+
+/** Head shake (ERROR / dizzy shake-off). */
+#define IDLE_FACE_SHAKE_MS              480
+#define IDLE_FACE_SHAKE_AMP_PX          20.0f
+
+/** Drowsiness: 0 -> 1 over 2.5 minutes of no interaction, cleared by activity. */
+#define IDLE_FACE_DROWSY_RISE_MS        150000
+#define IDLE_FACE_DROWSY_FALL_MS        2500
+#define IDLE_FACE_DROWSY_OPEN           0.14f
+#define IDLE_FACE_DROWSY_EYE_DY         9.0f
+#define IDLE_FACE_DROWSY_BLINK_SPEEDUP  0.35f
+#define IDLE_FACE_DROWSY_BLINK_LONGER   0.60f
+
+/** Drowsy nod: slow asymmetric fall-asleep lid drop. */
+#define IDLE_FACE_NOD_MIN_DROWSY        0.55f
+#define IDLE_FACE_NOD_MIN_MS            8000
+#define IDLE_FACE_NOD_MAX_MS            22000
+#define IDLE_FACE_NOD_DUR_MIN_MS        650
+#define IDLE_FACE_NOD_DUR_MAX_MS        1050
+#define IDLE_FACE_NOD_PCT               48
+
+/** Playful mini-skit choreographer: lively autonomous performances. */
+#define IDLE_FACE_SKIT_FIRST_MIN_MS     2800
+#define IDLE_FACE_SKIT_FIRST_MAX_MS     5200
+#define IDLE_FACE_SKIT_MIN_MS           5500
+#define IDLE_FACE_SKIT_MAX_MS           12500
+
+/** Pre-created decorative prop counts (zero runtime allocation). */
+#define IDLE_FACE_SPARKLE_CNT           3
+#define IDLE_FACE_ZZZ_CNT               2
+#define IDLE_FACE_MOTE_CNT              3
+
+/** Fixed local canvas boxes for vector props so point updates never shift layout. */
+#define IDLE_FACE_BROW_BOX_W            128
+#define IDLE_FACE_BROW_BOX_H            64
+#define IDLE_FACE_SPARKLE_BOX           36
+#define IDLE_FACE_ZZZ_BOX_W             40
+#define IDLE_FACE_ZZZ_BOX_H             44
 
 /* ------------------------------------------------------------------------ */
 /* Effect table (requirement 11.2)                                           */
 /* ------------------------------------------------------------------------ */
 
-/**
- * Interpolated eye parameters.
- *
- * `open` scales the eye height, `pupil` the pupil visibility, `dx`/`dy` shift
- * the pupil inside the eye. `arc` morphs the outline into an upward arc (happy)
- * and `cross` switches to the X shape (error). `speed` is *not* a per-frame
- * lerp gain any more: it only selects the cross-fade duration (fast vs. slow)
- * when this state becomes the target, and it is stored per state so the table
- * stays the single source of truth for how each expression moves.
- */
 typedef struct {
     float open;
     float dx;
@@ -252,66 +187,112 @@ typedef struct {
 #define SPEED_SLOW   0.10f
 
 static const face_params_t s_effects[IDLE_FACE_MAX] = {
-    /* NORMAL     */ { 1.00f,  0.00f,  0.00f, 0.85f, 0.0f, 0.0f,   0.0f, 1.00f, SPEED_NORMAL },
-    /* BLINK      */ { 0.06f,  0.00f,  0.00f, 0.00f, 0.0f, 0.0f,   0.0f, 1.40f, SPEED_FAST },
+    /* NORMAL     */ { 1.00f,  0.00f,  0.00f, 0.90f, 0.0f, 0.0f,   0.0f, 1.00f, SPEED_NORMAL },
+    /* BLINK      */ { 0.06f,  0.00f,  0.00f, 0.00f, 0.0f, 0.0f,   0.0f, 1.35f, SPEED_FAST },
     /* LOOK_LEFT  */ { 1.00f, -0.95f,  0.00f, 1.00f, 0.0f, 0.0f,   0.0f, 1.00f, SPEED_NORMAL },
     /* LOOK_RIGHT */ { 1.00f,  0.95f,  0.00f, 1.00f, 0.0f, 0.0f,   0.0f, 1.00f, SPEED_NORMAL },
-    /* HAPPY      */ { 0.55f,  0.00f,  0.00f, 0.00f, 1.0f, 0.0f,  -8.0f, 1.30f, SPEED_NORMAL },
-    /* SLEEPY     */ { 0.38f,  0.00f,  0.55f, 0.30f, 0.0f, 0.0f,  22.0f, 1.10f, SPEED_SLOW },
-    /* ERROR      */ { 1.00f,  0.00f,  0.00f, 0.00f, 0.0f, 1.0f,   0.0f, 1.10f, SPEED_NORMAL },
+    /* HAPPY      */ { 0.56f,  0.00f,  0.00f, 0.00f, 1.0f, 0.0f, -10.0f, 1.30f, SPEED_NORMAL },
+    /* SLEEPY     */ { 0.36f,  0.00f,  0.55f, 0.32f, 0.0f, 0.0f,  24.0f, 1.10f, SPEED_SLOW },
+    /* ERROR      */ { 1.00f,  0.00f,  0.00f, 0.00f, 0.0f, 1.0f,   0.0f, 1.12f, SPEED_NORMAL },
     /* SYNCING    */ { 0.92f,  0.00f,  0.00f, 1.00f, 0.0f, 0.0f,   0.0f, 1.00f, SPEED_NORMAL },
-    /* THINKING   */ { 0.92f,  0.00f, -0.75f, 1.00f, 0.0f, 0.0f, -10.0f, 1.00f, SPEED_NORMAL },
-    /* LISTENING  */ { 1.28f,  0.00f,  0.00f, 1.00f, 0.0f, 0.0f,   0.0f, 1.20f, SPEED_NORMAL },
-    /* SPEAKING   */ { 0.78f,  0.00f,  0.00f, 0.00f, 0.8f, 0.0f,  -4.0f, 1.25f, SPEED_NORMAL },
+    /* THINKING   */ { 0.92f,  0.15f, -0.78f, 1.00f, 0.0f, 0.0f, -12.0f, 1.00f, SPEED_NORMAL },
+    /* LISTENING  */ { 1.24f,  0.00f,  0.00f, 1.00f, 0.0f, 0.0f,  -4.0f, 1.18f, SPEED_NORMAL },
+    /* SPEAKING   */ { 0.78f,  0.00f,  0.00f, 0.00f, 0.85f, 0.0f, -6.0f, 1.25f, SPEED_NORMAL },
 };
 
 /* ------------------------------------------------------------------------ */
-/* State                                                                     */
+/* Playful mini-skits (internal choreographer)                               */
+/* ------------------------------------------------------------------------ */
+
+typedef enum {
+    SKIT_NONE = 0,
+    SKIT_WINK,          /**< playful single-eye wink + twinkling star */
+    SKIT_CURIOUS_TILT,  /**< head-tilt + one raised brow o_O + curiosity dots */
+    SKIT_CHASE_FLY,     /**< glowing firefly w/ comet tail + stereo cross-eyed tracking */
+    SKIT_GIGGLE,        /**< happy bouncing ^ ^ arcs + joyful stars */
+    SKIT_PEEK_SCAN,     /**< sneaky lean left -> double-take -> lean right */
+    SKIT_SNEEZE,        /**< trembling anticipation -> ACHOO! pop -> startled */
+    SKIT_EYE_ROLL,      /**< playful circular eye-roll + dizzy head shake */
+    SKIT_STARRY_JOY,    /**< wide shiny eyes + twinkling 4-point corner stars */
+    SKIT_EUREKA,        /**< pondering tilt + dots -> AHA! flash -> proud smile */
+    SKIT_DOZE_JOLT,     /**< nodding off with floating Zzz -> startled snap awake */
+    SKIT_MAX,
+} idle_skit_t;
+
+typedef struct {
+    float x;
+    float y;
+    float radius;
+    float opa;
+} prop_sparkle_t;
+
+typedef struct {
+    float x;
+    float y;
+    float scale;
+    float opa;
+} prop_zzz_t;
+
+typedef struct {
+    float x;
+    float y;
+    float size;
+    float opa;
+} prop_mote_t;
+
+typedef struct {
+    float open_mul[2];
+    float open_add[2];
+    float width_mul[2];
+    float arc[2];
+    float eye_dx[2];
+    float eye_dy[2];
+    bool gaze_override;
+    float pupil_scale[2];
+    float head_x;
+    float head_y;
+    float head_tilt;
+    float gap_delta;
+    float brow_y[2];
+    float brow_tilt[2];
+    float brow_arch[2];
+    float brow_boost[2];
+    prop_sparkle_t sparkle[IDLE_FACE_SPARKLE_CNT];
+    prop_zzz_t zzz[IDLE_FACE_ZZZ_CNT];
+    prop_mote_t mote[IDLE_FACE_MOTE_CNT];
+} skit_pose_t;
+
+/* ------------------------------------------------------------------------ */
+/* LVGL objects & dirty-check caches                                         */
 /* ------------------------------------------------------------------------ */
 
 typedef struct {
     lv_obj_t *container;
     lv_obj_t *eye[2];
     lv_obj_t *pupil[2];
-    lv_obj_t *cross[2][2];   /**< two strokes per eye for the X shape */
+    lv_obj_t *cross[2][2];
+    lv_obj_t *brow[2];
+    lv_obj_t *sparkle[IDLE_FACE_SPARKLE_CNT][2];
+    lv_obj_t *zzz[IDLE_FACE_ZZZ_CNT];
+    lv_obj_t *mote[IDLE_FACE_MOTE_CNT];
     lv_timer_t *timer;
 } face_objects_t;
 
-/**
- * The values last written to one eye.
- *
- * LVGL style writes do not compare: every lv_obj_set_style_*() call marks the
- * object dirty and the whole 150x150 eye is repainted, even when the new value
- * is bit-identical to the old one. The animator ticks 30 times a second and
- * used to write 32 properties per tick (two eyes: outline, pupil, X strokes),
- * i.e. ~970 unconditional writes per second - most of them for values that had
- * not changed at all (ROADMAP v1.8.1 §5, AGENT.md 9.0.1.1 rule 2: compare
- * first, then write).
- *
- * So every value that is written to an eye is remembered here, and a write is
- * skipped when the value is the same as last time. `valid` is false until the
- * first write after the objects were created, so nothing is ever left at its
- * default.
- */
 typedef struct {
-    bool valid;                  /**< false -> the next tick writes everything */
+    bool valid;
     int32_t eye_w;
     int32_t eye_h;
     int32_t border_width;
     lv_opa_t border_opa;
     lv_border_side_t border_side;
     int32_t radius;
+    bool cross_hidden[2];
     lv_opa_t line_opa[2];
     int32_t line_width[2];
     int32_t pupil_size;
     int32_t pupil_radius;
     lv_opa_t pupil_bg_opa;
-    /*
-     * 位置（lv_obj_align 的偏移）。每帧都在算，但整数像素往往几十帧才变一次：
-     * 一次 align 写 3 个样式属性（align/x/y），每个都会 invalidate 两次并把整棵
-     * 树的 layout 标脏，而 lv_refr 每帧都会因此跑一遍全树布局。这里和尺寸/描边
-     * 一样，值没变就不写 —— 位置静止的帧完全不会触发重排。
-     */
+    bool pupil_hidden;
     int32_t eye_ax;
     int32_t eye_ay;
     int32_t pupil_ax;
@@ -320,16 +301,44 @@ typedef struct {
     int32_t line_ay[2];
 } eye_style_cache_t;
 
-/**
- * A cross-fade in flight.
- *
- * Expression switches used to snap because `s_current` was lerped towards the
- * new table row with a per-frame gain: the first frame already jumped a large
- * fraction of the way. Now `from` freezes the visual state the moment the
- * target changes, `elapsed_ms` is accumulated and the render values are
- * recomputed as `from -> target` through an ease curve. Nothing is allocated
- * and no LVGL animation object is involved.
- */
+typedef struct {
+    bool valid;
+    bool hidden;
+    lv_opa_t opa;
+    int32_t width;
+    int32_t ax;
+    int32_t ay;
+    int32_t py[5];
+} brow_cache_t;
+
+typedef struct {
+    bool valid;
+    bool hidden;
+    lv_opa_t opa;
+    int32_t radius;
+    int32_t ax;
+    int32_t ay;
+} sparkle_cache_t;
+
+typedef struct {
+    bool valid;
+    bool hidden;
+    lv_opa_t opa;
+    int32_t hw;
+    int32_t hh;
+    int32_t ax;
+    int32_t ay;
+} zzz_cache_t;
+
+typedef struct {
+    bool valid;
+    bool hidden;
+    lv_opa_t opa;
+    int32_t size;
+    int32_t ax;
+    int32_t ay;
+} mote_cache_t;
+
 typedef struct {
     face_params_t from;
     idle_face_state_t target;
@@ -340,15 +349,24 @@ typedef struct {
 static face_objects_t s_face;
 static bool s_attached;
 
-/** Last style values written to each eye (see eye_style_cache_t). */
 static eye_style_cache_t s_style_cache[2];
+static brow_cache_t s_brow_cache[2];
+static sparkle_cache_t s_sparkle_cache[IDLE_FACE_SPARKLE_CNT];
+static zzz_cache_t s_zzz_cache[IDLE_FACE_ZZZ_CNT];
+static mote_cache_t s_mote_cache[IDLE_FACE_MOTE_CNT];
+
+/** Static point buffers (LVGL lv_line keeps pointers to these). */
+static lv_point_precise_t s_cross_points[2][2][2];
+static lv_point_precise_t s_brow_points[2][5];
+static lv_point_precise_t s_sparkle_points[IDLE_FACE_SPARKLE_CNT][2][2];
+static lv_point_precise_t s_zzz_points[IDLE_FACE_ZZZ_CNT][4];
 
 static idle_face_state_t s_state = IDLE_FACE_NORMAL;
 static face_params_t s_current;
 static face_transition_t s_xfade;
-static float s_phase;              /**< 0..1, drives the SYNCING pupil orbit */
-static uint32_t s_breath_ms;       /**< elapsed time in the current breath */
-static uint32_t s_breath_period_ms;/**< re-rolled each cycle, 12-19 s */
+static float s_phase;               /**< 0..1, SYNCING orbit & SPEAKING cadence */
+static uint32_t s_breath_ms;
+static uint32_t s_breath_period_ms;
 
 /* transient override (idle_face_express) */
 static bool s_override_active;
@@ -361,49 +379,59 @@ static uint32_t s_next_blink_ms;
 static uint32_t s_blink_until_ms;
 static uint32_t s_next_look_ms;
 static uint32_t s_look_until_ms;
-static float s_look_dx;            /**< eased pupil offset, -1..1 */
+static float s_look_dx;
+static float s_look_dy;
 static float s_look_dx_target;
+static float s_look_dy_target;
 static uint32_t s_next_saccade_ms;
 static uint32_t s_saccade_hold_ms;
 static uint32_t s_saccade_from_ms;
 static float s_saccade_dx;
 static float s_saccade_dy;
 
-/* spontaneous idle moods (1.1): a brief random expression of its own */
-static bool s_antic_active;
-static idle_face_state_t s_antic_state = IDLE_FACE_NORMAL;
-static uint32_t s_antic_until_ms;
-static uint32_t s_next_antic_ms;
-
-/* longer-term liveliness: dilation, head drift, drowsiness */
+/* lively random-walk & smoothed head/brow channels */
 static float s_pupil_scale = 1.0f;
 static float s_pupil_scale_target = 1.0f;
 static uint32_t s_next_dilate_ms;
-static float s_drift_x;
-static float s_drift_y;
-static float s_blink_depth = 1.0f;   /**< 1 = full blink, < 1 = squint */
-static float s_drowsy;               /**< 0 = alert, 1 = about to nod off */
+static float s_head_x;
+static float s_head_y;
+static float s_head_tilt;
+static float s_gap_delta;
+static float s_brow_y_cur[2];
+static float s_brow_tilt_cur[2];
+static float s_brow_arch_cur[2];
+static float s_brow_opa_cur[2] = { 150.0f, 150.0f };
+static float s_blink_depth = 1.0f;
+static float s_drowsy;
 
-/* 1.2: continuous gaze wander, eyelid settle, attention perk, blink asymmetry */
-static float s_wander_x;             /**< pupil wander, -1..1 (eased) */
+/* continuous/reflex layers */
+static float s_wander_x;
 static float s_wander_y;
-static uint32_t s_next_perk_ms;      /**< when the next attention perk may start */
-static uint32_t s_perk_from_ms;      /**< 0 = no perk running */
-static uint32_t s_settle_from_ms;    /**< 0 = no eyelid settle running */
-/** Per-eye blink depth, so the two lids can differ (0 = left, 1 = right). */
+static uint32_t s_next_perk_ms;
+static uint32_t s_perk_from_ms;
+static uint32_t s_settle_from_ms;
+static uint32_t s_shake_from_ms;
 static float s_eye_lid[2] = { 1.0f, 1.0f };
 
-/* 1.2 batch 2: breath eye-coupling, per-eye saccade skew, drowsy nod */
-/** Per-eye saccade offset, so the two eyes never land at exactly the same time. */
+/* per-eye saccade skew + drowsy nod */
 static float s_saccade_dx_eye[2];
 static float s_saccade_dy_eye[2];
-static uint32_t s_saccade_skew_ms;   /**< remaining skew time; 0 = eyes in sync */
-static int s_saccade_skew_eye;       /**< which eye arrives late this time */
-static uint32_t s_next_nod_ms;       /**< when the next nod may be considered */
-static uint32_t s_nod_from_ms;       /**< 0 = no nod running */
-static uint32_t s_nod_dur_ms;        /**< how long the current nod lasts */
+static uint32_t s_saccade_skew_ms;
+static int s_saccade_skew_eye;
+static uint32_t s_next_nod_ms;
+static uint32_t s_nod_from_ms;
+static uint32_t s_nod_dur_ms;
 
-/* standby enter/exit envelope (see idle_face_standby_enter/exit) */
+/* playful skit choreographer */
+static idle_skit_t s_skit = SKIT_NONE;
+static idle_skit_t s_last_skit = SKIT_NONE;
+static idle_skit_t s_prev_skit = SKIT_NONE;
+static uint32_t s_skit_from_ms;
+static uint32_t s_skit_dur_ms;
+static uint32_t s_next_skit_ms;
+static int s_skit_side;             /**< 0 or 1: randomised left/right per skit */
+
+/* standby enter/exit envelope */
 static uint32_t s_motion_from_ms;
 static uint32_t s_motion_dur_ms;
 static float s_motion_from;
@@ -417,7 +445,7 @@ static const uint32_t s_eye_base_h = CONFIG_TODOHELPER_IDLE_EYE_HEIGHT;
 static const uint32_t s_eye_gap = CONFIG_TODOHELPER_IDLE_EYE_GAP;
 
 /* ------------------------------------------------------------------------ */
-/* Helpers                                                                   */
+/* Math & random helpers                                                     */
 /* ------------------------------------------------------------------------ */
 
 static uint32_t now_ms32(void)
@@ -444,14 +472,23 @@ static float clampf(float v, float lo, float hi)
     return v;
 }
 
-/** Cubic ease-in-out: zero slope at both ends, so no switch can "snap". */
 static float smoothstep01(float t)
 {
     t = clampf(t, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 
-/** Blend one component, snapping exactly onto the target when it is close. */
+/** Smooth 0->1->0 pulse over [t0, t1] with soft edges. */
+static float pulse_env(float t, float t0, float t1, float edge)
+{
+    if (t <= t0 || t >= t1) {
+        return 0.0f;
+    }
+    const float in = (edge > 0.0f) ? smoothstep01((t - t0) / edge) : 1.0f;
+    const float out = (edge > 0.0f) ? smoothstep01((t1 - t) / edge) : 1.0f;
+    return in * out;
+}
+
 static float xfade_value(float from, float to, float t, float snap)
 {
     const float delta = to - from;
@@ -459,6 +496,11 @@ static float xfade_value(float from, float to, float t, float snap)
         return to;
     }
     return from + delta * t;
+}
+
+static float ui_scale(void)
+{
+    return (float)s_eye_base_w / 150.0f;
 }
 
 static uint32_t xfade_duration_for(const face_params_t *p)
@@ -474,11 +516,10 @@ static const face_params_t *params_for(idle_face_state_t state)
     return &s_effects[state];
 }
 
-/** The expression that should actually be rendered right now. */
 static idle_face_state_t effective_state(void);
 
 /* ------------------------------------------------------------------------ */
-/* Expression cross-fade + standby envelope                                  */
+/* Expression cross-fade & bounded motion envelopes                          */
 /* ------------------------------------------------------------------------ */
 
 static void begin_xfade(idle_face_state_t target)
@@ -495,7 +536,6 @@ static void schedule_breath(uint32_t now)
     s_breath_period_ms = rand_between(IDLE_FACE_BREATH_MIN_MS, IDLE_FACE_BREATH_MAX_MS);
 }
 
-/** Start a one-shot 1 -> 0 (sleep) or 1 -> overshoot (wake) motion envelope. */
 static void begin_motion(uint32_t now, uint32_t duration_ms, float from, float to)
 {
     s_motion_from_ms = now;
@@ -505,7 +545,6 @@ static void begin_motion(uint32_t now, uint32_t duration_ms, float from, float t
     s_motion_active = true;
 }
 
-/** Bounded motion envelope, or 1.0 when no enter/exit animation is running. */
 static float motion_env(uint32_t now)
 {
     if (!s_motion_active) {
@@ -520,7 +559,6 @@ static float motion_env(uint32_t now)
     return s_motion_from + (s_motion_to - s_motion_from) * smoothstep01(t);
 }
 
-/** Extra eye opening while waking up: 0 at both ends, a small bump in the middle. */
 static float wake_env(uint32_t now)
 {
     if (!s_wake_active) {
@@ -535,14 +573,7 @@ static float wake_env(uint32_t now)
     return IDLE_FACE_WAKE_OVERSHOOT * sinf(t * (float)M_PI);
 }
 
-/**
- * Eyelid settle: a small overshoot just after a blink re-opens.
- *
- * Without it the lid arrives exactly at its resting height and stops, which reads
- * as a mechanical shutter. A real lid springs slightly past the resting position
- * and eases back. Like wake_env() this is a bounded bump that is zero at both
- * ends, so it can never leave the eye in a wrong state.
- */
+/** Damped spring overshoot right after a blink re-opens. */
 static float settle_env(uint32_t now)
 {
     if (s_settle_from_ms == 0) {
@@ -554,16 +585,11 @@ static float settle_env(uint32_t now)
         return 0.0f;
     }
     const float t = (float)elapsed / (float)IDLE_FACE_SETTLE_MS;
-    return IDLE_FACE_SETTLE_OPEN * sinf(t * (float)M_PI);
+    const float fade = 1.0f - t;
+    return IDLE_FACE_SETTLE_OPEN * sinf(t * 2.2f * (float)M_PI) * fade * fade;
 }
 
-/**
- * Attention perk: 0 at both ends, peaks in the middle.
- *
- * Driven by s_perk_from_ms; the caller starts it. Positive return widens the eye,
- * and the caller scales the pupil by (1 + perk * PERK_PUPIL/PERK_OPEN) so the
- * pupils constrict as the eyes open - the "focusing on something" reflex.
- */
+/** Attention perk: eyes widen + pupils focus + brows lift briefly. */
 static float perk_env(uint32_t now)
 {
     if (s_perk_from_ms == 0) {
@@ -578,23 +604,28 @@ static float perk_env(uint32_t now)
     return IDLE_FACE_PERK_OPEN * sinf(t * (float)M_PI);
 }
 
-/** True while a perk is in flight (the scheduler must not start another). */
 static bool perk_running(void)
 {
     return s_perk_from_ms != 0;
 }
 
-/**
- * Drowsy nod: 1.0 means "the lids are fully shut right now".
- *
- * Returns the *extra closure* to apply on top of the eye opening, so the caller
- * can simply multiply the eye height by (1 - nod).
- *
- * The curve is deliberately asymmetric: the lid falls over the first 35 % of the
- * duration and takes the remaining 65 % to come back up, which is what makes it
- * read as "losing the fight with sleep" instead of a slow blink. It is exactly 0
- * at both ends, so a nod can never leave an eye stuck shut.
- */
+/** Fast damped horizontal shake (ERROR / dizzy shake-off). */
+static float shake_env(uint32_t now)
+{
+    if (s_shake_from_ms == 0) {
+        return 0.0f;
+    }
+    const uint32_t elapsed = now - s_shake_from_ms;
+    if (elapsed >= IDLE_FACE_SHAKE_MS) {
+        s_shake_from_ms = 0;
+        return 0.0f;
+    }
+    const float t = (float)elapsed / (float)IDLE_FACE_SHAKE_MS;
+    const float damp = (1.0f - t) * (1.0f - t);
+    return IDLE_FACE_SHAKE_AMP_PX * sinf(t * 5.0f * (float)M_PI) * damp;
+}
+
+/** Drowsy nod: asymmetric fall-asleep lid drop (35% drop, 65% slow lift). */
 static float nod_env(uint32_t now)
 {
     if (s_nod_from_ms == 0) {
@@ -609,14 +640,11 @@ static float nod_env(uint32_t now)
     const float t = (float)elapsed / (float)s_nod_dur_ms;
     const float fall_end = 0.35f;
     if (t < fall_end) {
-        /* Falling asleep: smoothstep so the lid accelerates gently. */
         return smoothstep01(t / fall_end);
     }
-    /* Waking back up: slower, and eased out so it settles rather than snaps. */
     return 1.0f - smoothstep01((t - fall_end) / (1.0f - fall_end));
 }
 
-/** True while a nod is in flight (nothing else may take the lids). */
 static bool nod_running(void)
 {
     return s_nod_from_ms != 0;
@@ -648,16 +676,500 @@ static void update_xfade(uint32_t dt_ms)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Rendering                                                                 */
+/* Playful mini-skit choreography                                            */
 /* ------------------------------------------------------------------------ */
 
-/**
- * The eye's box.
- *
- * The height only moves with the breath, the drowsiness and the blinks, so it
- * is usually the same number for many ticks in a row. Writing it anyway
- * invalidates the whole 150x150 eye, so it is compared first.
- */
+static void skit_pose_init(skit_pose_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->open_mul[0] = 1.0f;
+    p->open_mul[1] = 1.0f;
+    p->width_mul[0] = 1.0f;
+    p->width_mul[1] = 1.0f;
+    p->pupil_scale[0] = 1.0f;
+    p->pupil_scale[1] = 1.0f;
+}
+
+/** Firefly curve in canvas-centred pixels (before ui_scale). */
+static void firefly_pos(float t, float dir, float *out_x, float *out_y)
+{
+    const float exit_boost = (t > 0.82f) ? ((t - 0.82f) / 0.18f) : 0.0f;
+    const float fx = dir * (245.0f * cosf(t * 2.25f * (float)M_PI) + 120.0f * exit_boost);
+    const float fy = -92.0f * sinf(t * 3.10f * (float)M_PI) - 22.0f - 75.0f * exit_boost;
+    *out_x = fx;
+    *out_y = fy;
+}
+
+/** Evaluate the active playful mini-skit into @p p. */
+static void eval_active_skit(uint32_t now, skit_pose_t *p)
+{
+    skit_pose_init(p);
+    if (s_skit == SKIT_NONE || s_skit_dur_ms == 0) {
+        return;
+    }
+
+    const uint32_t elapsed = now - s_skit_from_ms;
+    if (elapsed >= s_skit_dur_ms) {
+        s_skit = SKIT_NONE;
+        return;
+    }
+
+    const float t = (float)elapsed / (float)s_skit_dur_ms;
+    const int side = s_skit_side & 1;       /* 0 = left, 1 = right */
+    const int other = 1 - side;
+    const float dir = (side == 0) ? -1.0f : 1.0f;
+    const float sc = ui_scale();
+
+    switch (s_skit) {
+    case SKIT_WINK: {
+        /* 0..0.16 anticipation widen, 0.16..0.78 cheeky wink + star, 0.78..1.00 spring open */
+        const float env = pulse_env(t, 0.0f, 1.0f, 0.14f);
+        const float wink = pulse_env(t, 0.14f, 0.82f, 0.11f);
+        const float antic = pulse_env(t, 0.0f, 0.20f, 0.08f);
+
+        p->open_add[side] = 0.09f * antic;
+        p->open_mul[side] = 1.0f - 0.42f * wink;
+        p->arc[side] = (wink > 0.35f) ? 1.0f : 0.0f;
+
+        p->open_mul[other] = 1.0f + 0.12f * wink;
+        p->pupil_scale[other] = 1.0f + 0.10f * wink;
+        p->gaze_override = true;
+        p->eye_dx[other] = dir * 0.25f * wink;
+        p->eye_dy[other] = -0.10f * wink;
+
+        p->head_x = dir * 16.0f * env;
+        p->head_y = -6.0f * wink;
+        p->head_tilt = -dir * 10.0f * env;
+
+        p->brow_y[side] = -14.0f * wink;
+        p->brow_arch[side] = 0.85f * wink;
+        p->brow_boost[side] = wink;
+        p->brow_y[other] = -8.0f * wink;
+        p->brow_arch[other] = 0.35f * wink;
+        p->brow_boost[other] = 0.6f * wink;
+
+        /* Crisp 4-point star twinkling outside the winking eye */
+        const float sp = pulse_env(t, 0.22f, 0.84f, 0.14f);
+        if (sp > 0.02f) {
+            const float tw = 0.75f + 0.25f * sinf(t * 14.0f * (float)M_PI);
+            p->sparkle[0].x = dir * 235.0f * sc;
+            p->sparkle[0].y = (-42.0f - 14.0f * (t - 0.22f)) * sc;
+            p->sparkle[0].radius = (5.0f + 10.0f * sp * tw) * sc;
+            p->sparkle[0].opa = sp;
+        }
+        break;
+    }
+
+    case SKIT_CURIOUS_TILT: {
+        /* Puppy head-tilt + asymmetrical o_O brow raise + floating curiosity dots */
+        const float env = pulse_env(t, 0.0f, 1.0f, 0.16f);
+        const float peek = sinf(t * 2.0f * (float)M_PI);
+
+        p->head_tilt = dir * 18.0f * env;
+        p->head_x = dir * 22.0f * env;
+        p->head_y = -6.0f * env;
+        p->gap_delta = -6.0f * env;
+
+        /* High side opens wide with arched brow; low side squints with flat brow */
+        p->open_mul[side] = 1.0f + 0.18f * env;
+        p->open_mul[other] = 1.0f - 0.28f * env;
+        p->pupil_scale[side] = 1.0f + 0.08f * env;
+        p->pupil_scale[other] = 1.0f - 0.08f * env;
+
+        p->gaze_override = true;
+        p->eye_dx[0] = clampf(dir * 0.45f * env + 0.22f * peek * env, -1.0f, 1.0f);
+        p->eye_dx[1] = p->eye_dx[0];
+        p->eye_dy[0] = -0.22f * env;
+        p->eye_dy[1] = -0.22f * env;
+
+        p->brow_y[side] = -22.0f * env;
+        p->brow_arch[side] = 0.90f * env;
+        p->brow_tilt[side] = -0.25f * env;
+        p->brow_boost[side] = env;
+
+        p->brow_y[other] = 10.0f * env;
+        p->brow_arch[other] = -0.30f * env;
+        p->brow_tilt[other] = 0.45f * env;
+        p->brow_boost[other] = env;
+
+        /* Three small curiosity dots rising above the raised brow */
+        for (int m = 0; m < 3; m++) {
+            const float start = 0.12f + (float)m * 0.10f;
+            const float mp = pulse_env(t, start, 0.88f, 0.12f);
+            if (mp > 0.02f) {
+                const float bob = sinf((t * 4.0f + (float)m * 0.7f) * (float)M_PI) * 4.0f;
+                p->mote[m].x = dir * (165.0f + (float)m * 24.0f) * sc;
+                p->mote[m].y = (-118.0f - (float)m * 16.0f + bob) * sc;
+                p->mote[m].size = (6.0f + (float)m * 2.5f) * sc;
+                p->mote[m].opa = mp * 0.85f;
+            }
+        }
+        break;
+    }
+
+    case SKIT_CHASE_FLY: {
+        /* A glowing firefly zips around the screen; both eyes track it in stereo! */
+        const float fly_opa = pulse_env(t, 0.0f, 0.90f, 0.10f);
+        float fx = 0.0f, fy = 0.0f;
+        firefly_pos(t, dir, &fx, &fy);
+
+        const float base_eye_x = (float)(s_eye_gap / 2 + s_eye_base_w / 2);
+        p->head_x = clampf(fx * 0.16f, -42.0f, 42.0f) * fly_opa;
+        p->head_y = clampf(fy * 0.15f, -24.0f, 24.0f) * fly_opa;
+        p->head_tilt = clampf(fx * 0.035f, -10.0f, 10.0f) * fly_opa;
+
+        p->gaze_override = true;
+        for (int i = 0; i < 2; i++) {
+            const float ex = ((i == 0) ? -base_eye_x : base_eye_x) + p->head_x * sc;
+            const float ey = p->head_y * sc;
+            const float vx = fx * sc - ex;
+            const float vy = fy * sc - ey;
+            const float dist = sqrtf(vx * vx + vy * vy) + 46.0f * sc;
+            p->eye_dx[i] = clampf((vx / dist) * 1.18f, -1.0f, 1.0f) * fly_opa;
+            p->eye_dy[i] = clampf((vy / dist) * 1.18f, -1.0f, 1.0f) * fly_opa;
+            p->open_mul[i] = 1.0f + 0.12f * fly_opa;
+            p->pupil_scale[i] = 1.0f - 0.08f * fly_opa;
+            p->brow_y[i] = -12.0f * fly_opa + clampf(vy * 0.06f, -8.0f, 6.0f) * fly_opa;
+            p->brow_arch[i] = 0.50f * fly_opa;
+            p->brow_boost[i] = fly_opa;
+        }
+
+        /* Head mote + 2 fading comet-tail motes */
+        static const float k_lag[3] = { 0.000f, 0.030f, 0.062f };
+        static const float k_sz[3] = { 14.0f, 10.0f, 7.0f };
+        static const float k_op[3] = { 1.00f, 0.58f, 0.28f };
+        for (int m = 0; m < 3; m++) {
+            const float tm = t - k_lag[m];
+            if (tm > 0.0f && tm < 0.92f) {
+                float mx = 0.0f, my = 0.0f;
+                firefly_pos(tm, dir, &mx, &my);
+                const float mo = pulse_env(tm, 0.0f, 0.90f, 0.09f) * k_op[m];
+                const float shimmer = (m == 0) ? (0.88f + 0.12f * sinf(t * 28.0f * (float)M_PI)) : 1.0f;
+                p->mote[m].x = mx * sc;
+                p->mote[m].y = my * sc;
+                p->mote[m].size = k_sz[m] * shimmer * sc;
+                p->mote[m].opa = mo;
+            }
+        }
+
+        /* Tiny vanishing sparkle when the firefly darts away */
+        const float pop = pulse_env(t, 0.80f, 0.98f, 0.06f);
+        if (pop > 0.02f) {
+            float px = 0.0f, py = 0.0f;
+            firefly_pos(0.86f, dir, &px, &py);
+            p->sparkle[0].x = px * sc;
+            p->sparkle[0].y = py * sc;
+            p->sparkle[0].radius = (4.0f + 9.0f * pop) * sc;
+            p->sparkle[0].opa = pop;
+        }
+        break;
+    }
+
+    case SKIT_GIGGLE: {
+        /* 3 rhythmic joyful hops with smiling ^ ^ arcs & twinkling stars */
+        const float env = pulse_env(t, 0.0f, 1.0f, 0.14f);
+        const float hop = fabsf(sinf(t * 3.0f * (float)M_PI));
+        const float arc_on = (env > 0.30f) ? 1.0f : 0.0f;
+
+        for (int i = 0; i < 2; i++) {
+            p->arc[i] = arc_on;
+            p->open_mul[i] = 0.56f + 0.16f * hop;
+            p->width_mul[i] = 1.0f + 0.08f * (1.0f - hop) * env;
+            p->brow_y[i] = (-14.0f - 8.0f * hop) * env;
+            p->brow_arch[i] = (0.75f + 0.25f * hop) * env;
+            p->brow_boost[i] = env;
+        }
+        p->head_y = (-8.0f - 18.0f * hop) * env;
+        p->head_x = 10.0f * sinf(t * 3.0f * (float)M_PI) * env;
+        p->head_tilt = 7.0f * sinf(t * 3.0f * (float)M_PI) * env;
+
+        /* 3 staggered stars popping around the face */
+        static const float k_sx[3] = { -240.0f, 240.0f, 0.0f };
+        static const float k_sy[3] = { -72.0f, -64.0f, -142.0f };
+        for (int s = 0; s < 3; s++) {
+            const float st = 0.10f + (float)s * 0.12f;
+            const float sp = pulse_env(t, st, 0.92f, 0.14f);
+            if (sp > 0.02f) {
+                const float tw = 0.65f + 0.35f * sinf((t * 10.0f + (float)s * 1.1f) * (float)M_PI);
+                p->sparkle[s].x = k_sx[s] * sc;
+                p->sparkle[s].y = (k_sy[s] - 18.0f * t) * sc;
+                p->sparkle[s].radius = (5.0f + 9.0f * sp * tw) * sc;
+                p->sparkle[s].opa = sp;
+            }
+        }
+        break;
+    }
+
+    case SKIT_PEEK_SCAN: {
+        /* Sneaky peek to one side -> quick double-take -> inspect other side -> return */
+        float look_x = 0.0f;
+        float squint = 0.0f;
+        float wide = 0.0f;
+        if (t < 0.42f) {
+            const float e = pulse_env(t, 0.0f, 0.42f, 0.12f);
+            look_x = dir * e;
+            squint = e;
+        } else if (t < 0.88f) {
+            const float e = pulse_env(t, 0.42f, 0.88f, 0.10f);
+            look_x = -dir * 0.92f * e;
+            wide = e;
+        }
+
+        p->head_x = look_x * 54.0f;
+        p->head_y = -6.0f * wide + 5.0f * squint;
+        p->head_tilt = look_x * 8.0f;
+        p->gaze_override = true;
+
+        for (int i = 0; i < 2; i++) {
+            p->eye_dx[i] = clampf(look_x * 0.92f, -1.0f, 1.0f);
+            p->eye_dy[i] = 0.08f * squint - 0.12f * wide;
+            p->open_mul[i] = 1.0f - 0.24f * squint + 0.14f * wide;
+            p->brow_y[i] = 6.0f * squint - 14.0f * wide;
+            p->brow_tilt[i] = 0.40f * squint;
+            p->brow_arch[i] = 0.65f * wide;
+            p->brow_boost[i] = clampf(squint + wide, 0.0f, 1.0f);
+        }
+        break;
+    }
+
+    case SKIT_SNEEZE: {
+        /* 0..0.46 trembling build-up -> 0.46..0.64 ACHOO! -> 0.64..1.00 startled recovery */
+        if (t < 0.46f) {
+            const float u = smoothstep01(t / 0.46f);
+            const float shiver = sinf(t * 48.0f * (float)M_PI) * 3.5f * u;
+            p->head_x = shiver;
+            p->head_y = -24.0f * u;
+            p->gap_delta = -10.0f * u;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f - 0.48f * u;
+                p->width_mul[i] = 1.0f + 0.08f * u;
+                p->brow_y[i] = 12.0f * u;
+                p->brow_tilt[i] = 0.85f * u;
+                p->brow_arch[i] = -0.35f * u;
+                p->brow_boost[i] = u;
+            }
+        } else if (t < 0.65f) {
+            const float u = (t - 0.46f) / 0.19f;
+            const float slam = sinf(u * (float)M_PI);
+            p->head_y = -24.0f * (1.0f - smoothstep01(u * 2.0f)) + 34.0f * slam;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = clampf(0.10f + 0.40f * (1.0f - slam), 0.06f, 1.0f);
+                p->width_mul[i] = 1.0f + 0.18f * slam;
+                p->brow_y[i] = 16.0f * slam;
+                p->brow_tilt[i] = 0.95f * slam;
+                p->brow_boost[i] = 1.0f;
+            }
+            /* Cartoon burst sparkles flying outward on ACHOO! */
+            const float burst = pulse_env(u, 0.08f, 0.95f, 0.18f);
+            if (burst > 0.02f) {
+                for (int s = 0; s < 2; s++) {
+                    const float sd = (s == 0) ? -1.0f : 1.0f;
+                    p->sparkle[s].x = sd * (190.0f + 65.0f * u) * sc;
+                    p->sparkle[s].y = (35.0f + 35.0f * u) * sc;
+                    p->sparkle[s].radius = (5.0f + 8.0f * burst) * sc;
+                    p->sparkle[s].opa = burst;
+                }
+            }
+        } else {
+            const float u = (t - 0.65f) / 0.35f;
+            const float startled = pulse_env(u, 0.0f, 1.0f, 0.22f);
+            p->head_y = -10.0f * startled;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f + 0.20f * startled;
+                p->pupil_scale[i] = 1.0f - 0.12f * startled;
+                p->brow_y[i] = -20.0f * startled;
+                p->brow_arch[i] = 0.85f * startled;
+                p->brow_boost[i] = startled;
+            }
+        }
+        break;
+    }
+
+    case SKIT_EYE_ROLL: {
+        /* 0..0.74 playful circular eye-roll -> 0.74..1.00 quick dizzy shake-off */
+        if (t < 0.74f) {
+            const float u = t / 0.74f;
+            const float env = pulse_env(u, 0.0f, 1.0f, 0.15f);
+            const float ang = dir * u * 3.0f * (float)M_PI;
+            p->gaze_override = true;
+            for (int i = 0; i < 2; i++) {
+                const float phase_off = (i == 1) ? 0.35f : 0.0f;
+                p->eye_dx[i] = 0.86f * cosf(ang + phase_off) * env;
+                p->eye_dy[i] = 0.82f * sinf(ang + phase_off) * env;
+                p->brow_y[i] = -10.0f * env + 6.0f * sinf(ang + (float)i * (float)M_PI) * env;
+                p->brow_arch[i] = 0.45f * env;
+                p->brow_boost[i] = env;
+            }
+            p->head_x = 16.0f * cosf(ang) * env;
+            p->head_y = 10.0f * sinf(ang) * env;
+            p->head_tilt = 9.0f * cosf(ang) * env;
+        } else {
+            const float u = (t - 0.74f) / 0.26f;
+            const float damp = (1.0f - u) * (1.0f - u);
+            p->head_x = 22.0f * sinf(u * 4.5f * (float)M_PI) * damp;
+            const float blink = pulse_env(u, 0.20f, 0.72f, 0.18f);
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f - 0.82f * blink;
+                p->width_mul[i] = 1.0f + 0.12f * blink;
+            }
+        }
+        break;
+    }
+
+    case SKIT_STARRY_JOY: {
+        /* Big shining admiring eyes + 3 twinkling 4-point corner stars */
+        const float env = pulse_env(t, 0.0f, 1.0f, 0.16f);
+        const float pulse = 0.5f + 0.5f * sinf(t * 4.0f * (float)M_PI);
+
+        p->head_y = (-10.0f - 5.0f * pulse) * env;
+        p->head_tilt = 7.0f * sinf(t * 2.0f * (float)M_PI) * env;
+        p->gaze_override = true;
+
+        for (int i = 0; i < 2; i++) {
+            p->open_mul[i] = 1.0f + (0.16f + 0.05f * pulse) * env;
+            p->pupil_scale[i] = 1.0f + (0.18f + 0.06f * pulse) * env;
+            p->eye_dx[i] = 0.08f * sinf(t * 2.0f * (float)M_PI) * env;
+            p->eye_dy[i] = -0.18f * env;
+            p->brow_y[i] = (-16.0f - 4.0f * pulse) * env;
+            p->brow_arch[i] = 0.80f * env;
+            p->brow_boost[i] = env;
+        }
+
+        static const float k_x[3] = { -232.0f, 232.0f, 206.0f };
+        static const float k_y[3] = { -66.0f, -72.0f, 52.0f };
+        for (int s = 0; s < 3; s++) {
+            const float sp = pulse_env(t, 0.08f + 0.06f * (float)s, 0.94f, 0.14f);
+            if (sp > 0.02f) {
+                const float tw = 0.45f + 0.55f * fabsf(sinf((t * 5.5f + (float)s * 0.7f) * (float)M_PI));
+                p->sparkle[s].x = k_x[s] * sc;
+                p->sparkle[s].y = k_y[s] * sc;
+                p->sparkle[s].radius = (4.0f + 11.0f * tw) * sp * sc;
+                p->sparkle[s].opa = sp * (0.5f + 0.5f * tw);
+            }
+        }
+        break;
+    }
+
+    case SKIT_EUREKA: {
+        /* 0..0.52 pondering tilt + thought dots -> 0.52..0.76 AHA! flash -> 0.76..1.00 proud smile */
+        if (t < 0.52f) {
+            const float u = t / 0.52f;
+            const float env = pulse_env(u, 0.0f, 1.0f, 0.18f);
+            p->head_tilt = dir * 12.0f * env;
+            p->head_x = dir * 14.0f * env;
+            p->gaze_override = true;
+            for (int i = 0; i < 2; i++) {
+                p->eye_dx[i] = dir * 0.55f * env;
+                p->eye_dy[i] = -0.72f * env;
+                p->open_mul[i] = 1.0f - 0.10f * env;
+                p->brow_y[i] = (i == side ? -14.0f : 6.0f) * env;
+                p->brow_arch[i] = (i == side ? 0.65f : -0.20f) * env;
+                p->brow_tilt[i] = (i == side ? 0.0f : 0.35f) * env;
+                p->brow_boost[i] = env;
+            }
+            for (int m = 0; m < 3; m++) {
+                const float mp = pulse_env(u, 0.12f + (float)m * 0.14f, 0.96f, 0.14f);
+                if (mp > 0.02f) {
+                    p->mote[m].x = dir * (170.0f + (float)m * 22.0f) * sc;
+                    p->mote[m].y = (-104.0f - (float)m * 22.0f) * sc;
+                    p->mote[m].size = (6.0f + (float)m * 3.0f) * sc;
+                    p->mote[m].opa = mp * 0.85f;
+                }
+            }
+        } else if (t < 0.76f) {
+            const float u = (t - 0.52f) / 0.24f;
+            const float aha = pulse_env(u, 0.0f, 1.0f, 0.20f);
+            p->head_y = -20.0f * aha;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f + 0.24f * aha;
+                p->pupil_scale[i] = 1.0f - 0.10f * aha;
+                p->brow_y[i] = -24.0f * aha;
+                p->brow_arch[i] = 0.95f * aha;
+                p->brow_boost[i] = aha;
+            }
+            /* Bright eureka double-sparkle above the raised brow */
+            p->sparkle[0].x = dir * 170.0f * sc;
+            p->sparkle[0].y = -148.0f * sc;
+            p->sparkle[0].radius = (6.0f + 10.0f * aha) * sc;
+            p->sparkle[0].opa = aha;
+
+            p->sparkle[1].x = dir * 214.0f * sc;
+            p->sparkle[1].y = -114.0f * sc;
+            p->sparkle[1].radius = (4.0f + 7.0f * aha) * sc;
+            p->sparkle[1].opa = aha * 0.85f;
+        } else {
+            const float u = (t - 0.76f) / 0.24f;
+            const float smile = pulse_env(u, 0.0f, 1.0f, 0.24f);
+            p->head_y = -8.0f * smile;
+            for (int i = 0; i < 2; i++) {
+                p->arc[i] = (smile > 0.35f) ? 1.0f : 0.0f;
+                p->open_mul[i] = 1.0f - 0.42f * smile;
+                p->brow_y[i] = -12.0f * smile;
+                p->brow_arch[i] = 0.70f * smile;
+                p->brow_boost[i] = smile;
+            }
+        }
+        break;
+    }
+
+    case SKIT_DOZE_JOLT: {
+        /* 0..0.66 nodding off with rising vector Zzz -> 0.66..1.00 startled snap awake! */
+        if (t < 0.66f) {
+            const float u = t / 0.66f;
+            const float droop = smoothstep01(u / 0.45f);
+            const float sway = sinf(u * 2.5f * (float)M_PI) * 10.0f * droop;
+            p->head_x = sway;
+            p->head_y = 26.0f * droop;
+            p->head_tilt = 8.0f * sinf(u * 2.0f * (float)M_PI) * droop;
+            p->gaze_override = true;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f - 0.76f * droop;
+                p->eye_dy[i] = 0.60f * droop;
+                p->brow_y[i] = 12.0f * droop;
+                p->brow_tilt[i] = -0.60f * droop;
+                p->brow_arch[i] = -0.25f * droop;
+                p->brow_boost[i] = 0.75f * droop;
+            }
+            /* Two staggered vector Z glyphs drifting up-right */
+            for (int z = 0; z < IDLE_FACE_ZZZ_CNT; z++) {
+                const float zu = u - (float)z * 0.24f;
+                const float zp = pulse_env(zu, 0.08f, 0.74f, 0.16f);
+                if (zp > 0.02f) {
+                    const float prog = clampf((zu - 0.08f) / 0.66f, 0.0f, 1.0f);
+                    p->zzz[z].x = (195.0f + 54.0f * prog + 10.0f * sinf(prog * 3.0f * (float)M_PI)) * sc;
+                    p->zzz[z].y = (-42.0f - 108.0f * prog) * sc;
+                    p->zzz[z].scale = (0.62f + 0.48f * prog) * (z == 0 ? 1.0f : 0.78f);
+                    p->zzz[z].opa = zp;
+                }
+            }
+        } else {
+            const float u = (t - 0.66f) / 0.34f;
+            const float jolt = pulse_env(u, 0.0f, 0.90f, 0.15f);
+            const float look_lr = sinf(u * 2.5f * (float)M_PI) * jolt;
+            p->head_y = -18.0f * pulse_env(u, 0.0f, 0.50f, 0.12f);
+            p->head_x = 18.0f * look_lr;
+            p->gaze_override = true;
+            for (int i = 0; i < 2; i++) {
+                p->open_mul[i] = 1.0f + 0.24f * jolt;
+                p->pupil_scale[i] = 1.0f - 0.14f * jolt;
+                p->eye_dx[i] = clampf(0.82f * look_lr, -1.0f, 1.0f);
+                p->brow_y[i] = -24.0f * jolt;
+                p->brow_arch[i] = 0.90f * jolt;
+                p->brow_boost[i] = jolt;
+            }
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Dirty-checked LVGL primitive writers                                      */
+/* ------------------------------------------------------------------------ */
+
 static void eye_size_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t w, int32_t h)
 {
     if (cache->valid && cache->eye_w == w && cache->eye_h == h) {
@@ -668,13 +1180,6 @@ static void eye_size_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t w, i
     cache->eye_h = h;
 }
 
-/**
- * The eye's outline: border width, opacity, side and the circular radius.
- *
- * These four only change when the expression changes (a thicker outline for
- * some states, no border in the X shape, a half outline for the happy arc),
- * so they are written on change only.
- */
 static void eye_outline_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t border,
                               lv_opa_t border_opa, lv_border_side_t border_side)
 {
@@ -689,8 +1194,6 @@ static void eye_outline_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t b
     lv_obj_set_style_border_width(eye, border, 0);
     lv_obj_set_style_border_opa(eye, border_opa, 0);
     lv_obj_set_style_border_side(eye, border_side, 0);
-    /* A radius equal to half the height turns the outline into an ellipse;
-     * for the happy arc the bottom half is simply not drawn. */
     lv_obj_set_style_radius(eye, LV_RADIUS_CIRCLE, 0);
 
     cache->border_width = border;
@@ -699,10 +1202,22 @@ static void eye_outline_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t b
     cache->radius = LV_RADIUS_CIRCLE;
 }
 
-/** The pupil: size, circular shape and opacity. */
 static void pupil_style_apply(lv_obj_t *pupil, eye_style_cache_t *cache, int32_t size,
                               lv_opa_t bg_opa)
 {
+    const bool hide = (bg_opa <= 2 || size <= 2);
+    if (!cache->valid || cache->pupil_hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(pupil, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(pupil, LV_OBJ_FLAG_HIDDEN);
+        }
+        cache->pupil_hidden = hide;
+    }
+    if (hide) {
+        return;
+    }
+
     if (!cache->valid) {
         lv_obj_set_size(pupil, size, size);
         lv_obj_set_style_radius(pupil, LV_RADIUS_CIRCLE, 0);
@@ -727,27 +1242,272 @@ static void pupil_style_apply(lv_obj_t *pupil, eye_style_cache_t *cache, int32_t
     }
 }
 
-/** One stroke of the X shape: opacity and width. */
-static void line_style_apply(lv_obj_t *line, eye_style_cache_t *cache, int k, lv_opa_t opa,
-                             int32_t width)
+static void cross_line_apply(lv_obj_t *line, eye_style_cache_t *cache, int k, bool show,
+                             int32_t width, int32_t ax, int32_t ay)
 {
-    if (!cache->valid) {
-        lv_obj_set_style_line_opa(line, opa, 0);
-        lv_obj_set_style_line_width(line, width, 0);
-        cache->line_opa[k] = opa;
-        cache->line_width[k] = width;
+    const bool hide = !show;
+    if (!cache->valid || cache->cross_hidden[k] != hide) {
+        if (hide) {
+            lv_obj_add_flag(line, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(line, LV_OBJ_FLAG_HIDDEN);
+        }
+        cache->cross_hidden[k] = hide;
+    }
+    if (hide) {
         return;
     }
 
-    if (cache->line_opa[k] != opa) {
-        lv_obj_set_style_line_opa(line, opa, 0);
-        cache->line_opa[k] = opa;
+    if (!cache->valid || cache->line_opa[k] != LV_OPA_COVER) {
+        lv_obj_set_style_line_opa(line, LV_OPA_COVER, 0);
+        cache->line_opa[k] = LV_OPA_COVER;
     }
-    if (cache->line_width[k] != width) {
+    if (!cache->valid || cache->line_width[k] != width) {
         lv_obj_set_style_line_width(line, width, 0);
         cache->line_width[k] = width;
     }
+    if (!cache->valid || cache->line_ax[k] != ax || cache->line_ay[k] != ay) {
+        cache->line_ax[k] = ax;
+        cache->line_ay[k] = ay;
+        lv_obj_align(line, LV_ALIGN_CENTER, ax, ay);
+    }
 }
+
+static void brow_apply(int i, lv_opa_t opa, int32_t ax, int32_t ay, float tilt, float arch,
+                       int32_t line_w)
+{
+    lv_obj_t *brow = s_face.brow[i];
+    if (brow == NULL) {
+        return;
+    }
+    brow_cache_t *c = &s_brow_cache[i];
+    const bool hide = (opa <= 4);
+
+    if (!c->valid || c->hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(brow, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(brow, LV_OBJ_FLAG_HIDDEN);
+        }
+        c->hidden = hide;
+    }
+    if (hide) {
+        c->valid = true;
+        return;
+    }
+
+    const int32_t box_w = IDLE_FACE_BROW_BOX_W;
+    const int32_t box_h = IDLE_FACE_BROW_BOX_H;
+    const float mid_y = (float)box_h * 0.5f;
+    const float margin = 8.0f;
+
+    const float y_inner = clampf(mid_y + tilt * 14.0f, margin, (float)box_h - margin);
+    const float y_outer = clampf(mid_y - tilt * 14.0f, margin, (float)box_h - margin);
+    const float y0 = (i == 0) ? y_outer : y_inner;
+    const float y2 = (i == 0) ? y_inner : y_outer;
+    const float y_ctrl = clampf(0.5f * (y0 + y2) - arch * 24.0f, 2.0f, (float)box_h - 2.0f);
+
+    /* 5-point quadratic Bezier for silky curved eyebrows (no sharp chevron). */
+    static const float k_u[5] = { 0.00f, 0.25f, 0.50f, 0.75f, 1.00f };
+    const float x0 = 12.0f;
+    const float x_span = (float)(box_w - 24);
+    bool pts_changed = !c->valid;
+    for (int k = 0; k < 5; k++) {
+        const float u = k_u[k];
+        const float omt = 1.0f - u;
+        const float yf = omt * omt * y0 + 2.0f * omt * u * y_ctrl + u * u * y2;
+        const int32_t yi = (int32_t)clampf(yf, margin, (float)box_h - margin);
+        if (c->py[k] != yi || !c->valid) {
+            pts_changed = true;
+            c->py[k] = yi;
+            s_brow_points[i][k] = (lv_point_precise_t){
+                .x = (lv_value_precise_t)(int32_t)(x0 + x_span * u),
+                .y = (lv_value_precise_t)yi,
+            };
+        }
+    }
+    if (pts_changed) {
+        lv_line_set_points(brow, s_brow_points[i], 5);
+    }
+    if (!c->valid || c->opa != opa) {
+        lv_obj_set_style_line_opa(brow, opa, 0);
+        c->opa = opa;
+    }
+    if (!c->valid || c->width != line_w) {
+        lv_obj_set_style_line_width(brow, line_w, 0);
+        c->width = line_w;
+    }
+    if (!c->valid || c->ax != ax || c->ay != ay) {
+        c->ax = ax;
+        c->ay = ay;
+        lv_obj_align(brow, LV_ALIGN_CENTER, ax, ay);
+    }
+    c->valid = true;
+}
+
+static void sparkle_apply(int s, const prop_sparkle_t *sp)
+{
+    lv_obj_t *h_line = s_face.sparkle[s][0];
+    lv_obj_t *v_line = s_face.sparkle[s][1];
+    if (h_line == NULL || v_line == NULL) {
+        return;
+    }
+
+    sparkle_cache_t *c = &s_sparkle_cache[s];
+    const lv_opa_t opa = (lv_opa_t)(clampf(sp->opa, 0.0f, 1.0f) * (float)LV_OPA_COVER);
+    const int32_t r = (int32_t)clampf(sp->radius, 0.0f, (float)(IDLE_FACE_SPARKLE_BOX / 2 - 2));
+    const bool hide = (opa <= 4 || r < 3);
+
+    if (!c->valid || c->hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(h_line, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(v_line, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(h_line, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(v_line, LV_OBJ_FLAG_HIDDEN);
+        }
+        c->hidden = hide;
+    }
+    if (hide) {
+        c->valid = true;
+        return;
+    }
+
+    const int32_t mid = IDLE_FACE_SPARKLE_BOX / 2;
+    if (!c->valid || c->radius != r) {
+        /* Slightly taller vertical ray reads as a magical star glint, not a '+'. */
+        const int32_t rx = (int32_t)((float)r * 0.85f);
+        const int32_t ry = (r + 2 < mid - 2) ? (r + 2) : (mid - 2);
+        s_sparkle_points[s][0][0] = (lv_point_precise_t){ .x = (lv_value_precise_t)(mid - rx),
+                                                          .y = (lv_value_precise_t)mid };
+        s_sparkle_points[s][0][1] = (lv_point_precise_t){ .x = (lv_value_precise_t)(mid + rx),
+                                                          .y = (lv_value_precise_t)mid };
+        s_sparkle_points[s][1][0] = (lv_point_precise_t){ .x = (lv_value_precise_t)mid,
+                                                          .y = (lv_value_precise_t)(mid - ry) };
+        s_sparkle_points[s][1][1] = (lv_point_precise_t){ .x = (lv_value_precise_t)mid,
+                                                          .y = (lv_value_precise_t)(mid + ry) };
+        lv_line_set_points(h_line, s_sparkle_points[s][0], 2);
+        lv_line_set_points(v_line, s_sparkle_points[s][1], 2);
+        c->radius = r;
+    }
+    if (!c->valid || c->opa != opa) {
+        lv_obj_set_style_line_opa(h_line, opa, 0);
+        lv_obj_set_style_line_opa(v_line, opa, 0);
+        c->opa = opa;
+    }
+    const int32_t ax = (int32_t)sp->x;
+    const int32_t ay = (int32_t)sp->y;
+    if (!c->valid || c->ax != ax || c->ay != ay) {
+        c->ax = ax;
+        c->ay = ay;
+        lv_obj_align(h_line, LV_ALIGN_CENTER, ax, ay);
+        lv_obj_align(v_line, LV_ALIGN_CENTER, ax, ay);
+    }
+    c->valid = true;
+}
+
+static void zzz_apply(int z, const prop_zzz_t *zp)
+{
+    lv_obj_t *line = s_face.zzz[z];
+    if (line == NULL) {
+        return;
+    }
+
+    zzz_cache_t *c = &s_zzz_cache[z];
+    const lv_opa_t opa = (lv_opa_t)(clampf(zp->opa, 0.0f, 1.0f) * (float)LV_OPA_COVER);
+    const float sc = clampf(zp->scale, 0.0f, 1.3f);
+    const int32_t hw = (int32_t)clampf(12.0f * sc, 0.0f, (float)(IDLE_FACE_ZZZ_BOX_W / 2 - 3));
+    const int32_t hh = (int32_t)clampf(14.0f * sc, 0.0f, (float)(IDLE_FACE_ZZZ_BOX_H / 2 - 3));
+    const bool hide = (opa <= 4 || hw < 4 || hh < 4);
+
+    if (!c->valid || c->hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(line, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(line, LV_OBJ_FLAG_HIDDEN);
+        }
+        c->hidden = hide;
+    }
+    if (hide) {
+        c->valid = true;
+        return;
+    }
+
+    if (!c->valid || c->hw != hw || c->hh != hh) {
+        const int32_t cx = IDLE_FACE_ZZZ_BOX_W / 2;
+        const int32_t cy = IDLE_FACE_ZZZ_BOX_H / 2;
+        s_zzz_points[z][0] = (lv_point_precise_t){ .x = (lv_value_precise_t)(cx - hw),
+                                                   .y = (lv_value_precise_t)(cy - hh) };
+        s_zzz_points[z][1] = (lv_point_precise_t){ .x = (lv_value_precise_t)(cx + hw),
+                                                   .y = (lv_value_precise_t)(cy - hh) };
+        s_zzz_points[z][2] = (lv_point_precise_t){ .x = (lv_value_precise_t)(cx - hw),
+                                                   .y = (lv_value_precise_t)(cy + hh) };
+        s_zzz_points[z][3] = (lv_point_precise_t){ .x = (lv_value_precise_t)(cx + hw),
+                                                   .y = (lv_value_precise_t)(cy + hh) };
+        lv_line_set_points(line, s_zzz_points[z], 4);
+        c->hw = hw;
+        c->hh = hh;
+    }
+    if (!c->valid || c->opa != opa) {
+        lv_obj_set_style_line_opa(line, opa, 0);
+        c->opa = opa;
+    }
+    const int32_t ax = (int32_t)zp->x;
+    const int32_t ay = (int32_t)zp->y;
+    if (!c->valid || c->ax != ax || c->ay != ay) {
+        c->ax = ax;
+        c->ay = ay;
+        lv_obj_align(line, LV_ALIGN_CENTER, ax, ay);
+    }
+    c->valid = true;
+}
+
+static void mote_apply(int m, const prop_mote_t *mp)
+{
+    lv_obj_t *dot = s_face.mote[m];
+    if (dot == NULL) {
+        return;
+    }
+
+    mote_cache_t *c = &s_mote_cache[m];
+    const lv_opa_t opa = (lv_opa_t)(clampf(mp->opa, 0.0f, 1.0f) * (float)LV_OPA_COVER);
+    const int32_t sz = (int32_t)clampf(mp->size, 0.0f, 24.0f);
+    const bool hide = (opa <= 4 || sz < 3);
+
+    if (!c->valid || c->hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
+        }
+        c->hidden = hide;
+    }
+    if (hide) {
+        c->valid = true;
+        return;
+    }
+
+    if (!c->valid || c->size != sz) {
+        lv_obj_set_size(dot, sz, sz);
+        c->size = sz;
+    }
+    if (!c->valid || c->opa != opa) {
+        lv_obj_set_style_bg_opa(dot, opa, 0);
+        c->opa = opa;
+    }
+    const int32_t ax = (int32_t)mp->x;
+    const int32_t ay = (int32_t)mp->y;
+    if (!c->valid || c->ax != ax || c->ay != ay) {
+        c->ax = ax;
+        c->ay = ay;
+        lv_obj_align(dot, LV_ALIGN_CENTER, ax, ay);
+    }
+    c->valid = true;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Main renderer                                                             */
+/* ------------------------------------------------------------------------ */
 
 static void apply_params(uint32_t now)
 {
@@ -756,86 +1516,205 @@ static void apply_params(uint32_t now)
     }
 
     const idle_face_state_t state = effective_state();
+    const float sc = ui_scale();
+    const float slow_s = (float)now * 0.001f;
 
-    /* Breathing: amplitude-scaled, and suppressed while the eyes are shut, so
-     * a slow breath cannot re-open a sleeping eye. */
+    /* Evaluate playful mini-skit when neutral (never fights explicit expressions). */
+    skit_pose_t pose;
+    if (state == IDLE_FACE_NORMAL && !s_override_active && s_state == IDLE_FACE_NORMAL) {
+        eval_active_skit(now, &pose);
+    } else {
+        skit_pose_init(&pose);
+    }
+
+    /* Speaking cadence (two-harmonic syllable rhythm on the upper arcs). */
+    float talk_open = 0.0f;
+    float talk_dy = 0.0f;
+    if (state == IDLE_FACE_SPEAKING) {
+        const float raw = 0.5f + 0.34f * sinf(s_phase * 2.0f * (float)M_PI) +
+                          0.18f * sinf(s_phase * 4.0f * (float)M_PI + 0.7f);
+        talk_open = 0.24f * raw;
+        talk_dy = -8.0f * raw;
+    }
+
+    /* Breathing: organic eye height + chest-coupled vertical lift. */
     const float breath_phase = (s_breath_period_ms == 0)
                                    ? 0.0f
                                    : (float)s_breath_ms / (float)s_breath_period_ms;
-    const float breath =
-        1.0f + (IDLE_FACE_BREATH_AMP * motion_env(now)) * sinf(breath_phase * 2.0f * (float)M_PI);
-    float open = s_current.open * breath * motion_env(now) + wake_env(now);
+    const float breath_sin = sinf(breath_phase * 2.0f * (float)M_PI);
+    const float breath = 1.0f + (IDLE_FACE_BREATH_AMP * motion_env(now)) * breath_sin;
+    float base_open = (s_current.open + talk_open) * breath * motion_env(now) + wake_env(now);
 
-    /* Drowsiness shortens the eye; a partial blink then only closes it part of
-     * the way, which is what turns a mechanical shutter into a squint. */
-    open *= 1.0f - (IDLE_FACE_DROWSY_OPEN * s_drowsy);
+    base_open *= 1.0f - (IDLE_FACE_DROWSY_OPEN * s_drowsy);
 
-    /*
-     * Attention perk and eyelid settle: two more bounded bumps on the same open
-     * value. The perk widens both eyes; the settle is the lid springing just past
-     * its resting height after a blink. Both are zero at their endpoints, so
-     * neither can leave the eye stuck open or shut.
-     */
     const float perk = perk_env(now);
-    open += perk;
-    open += settle_env(now);
+    base_open += perk;
+    base_open += settle_env(now);
 
     if (state == IDLE_FACE_BLINK && s_blink_depth < 0.999f) {
-        open = 1.0f - (1.0f - open) * s_blink_depth;
+        base_open = 1.0f - (1.0f - base_open) * s_blink_depth;
     }
 
-    /*
-     * Drowsy nod (1.2 batch 2): a slow full closure applied after everything
-     * else, because it is the strongest "the lid wins" signal - a perk or a
-     * breath must not be able to re-open a lid that is falling asleep. Applied
-     * multiplicatively so it scales whatever height the layers above produced.
-     */
     const float nod = nod_env(now);
     if (nod > 0.0f) {
-        open *= 1.0f - nod;
+        base_open *= 1.0f - nod;
     }
-    open = clampf(open, 0.04f, 1.6f);
+    base_open = clampf(base_open, 0.04f, 1.6f);
 
-    const int32_t eye_w = (int32_t)((float)s_eye_base_w * (1.0f + 0.05f * s_current.arc));
+    /* Explicit-state embellishments (brows, sparkles, Zzz, thought dots). */
+    float state_brow_y[2] = { 0.0f, 0.0f };
+    float state_brow_tilt[2] = { 0.0f, 0.0f };
+    float state_brow_arch[2] = { 0.20f, 0.20f };
+    float state_brow_opa[2] = { 145.0f, 145.0f };
+    float state_head_y = talk_dy;
+
+    if (state == IDLE_FACE_HAPPY) {
+        const float hb = fabsf(sinf(slow_s * 5.2f));
+        state_head_y -= 6.0f * hb;
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = -14.0f - 4.0f * hb;
+            state_brow_arch[i] = 0.85f;
+            state_brow_opa[i] = (float)LV_OPA_COVER;
+        }
+        /* Gentle joyful corner sparkles */
+        const float tw0 = 0.55f + 0.45f * sinf(slow_s * 7.5f);
+        const float tw1 = 0.55f + 0.45f * sinf(slow_s * 7.5f + 2.2f);
+        pose.sparkle[0] = (prop_sparkle_t){ -230.0f * sc, -66.0f * sc, (6.0f + 7.0f * tw0) * sc, tw0 };
+        pose.sparkle[1] = (prop_sparkle_t){ 230.0f * sc, -66.0f * sc, (6.0f + 7.0f * tw1) * sc, tw1 };
+    } else if (state == IDLE_FACE_ERROR) {
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = 10.0f;
+            state_brow_tilt[i] = 0.90f;
+            state_brow_arch[i] = -0.25f;
+            state_brow_opa[i] = (float)LV_OPA_COVER;
+        }
+    } else if (state == IDLE_FACE_SLEEPY) {
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = 10.0f;
+            state_brow_tilt[i] = -0.60f;
+            state_brow_arch[i] = -0.20f;
+            state_brow_opa[i] = 200.0f;
+        }
+        /* Gentle floating Zzz loop */
+        for (int z = 0; z < IDLE_FACE_ZZZ_CNT; z++) {
+            const float cyc = fmodf(slow_s * 0.34f + (float)z * 0.50f, 1.0f);
+            const float zp = pulse_env(cyc, 0.0f, 1.0f, 0.22f);
+            pose.zzz[z] = (prop_zzz_t){
+                .x = (195.0f + 56.0f * cyc + 8.0f * sinf(cyc * 4.0f * (float)M_PI)) * sc,
+                .y = (-36.0f - 104.0f * cyc) * sc,
+                .scale = (0.60f + 0.48f * cyc) * (z == 0 ? 1.0f : 0.78f),
+                .opa = zp,
+            };
+        }
+    } else if (state == IDLE_FACE_THINKING) {
+        state_brow_y[0] = -14.0f;
+        state_brow_arch[0] = 0.65f;
+        state_brow_y[1] = 6.0f;
+        state_brow_tilt[1] = 0.40f;
+        state_brow_opa[0] = (float)LV_OPA_COVER;
+        state_brow_opa[1] = (float)LV_OPA_COVER;
+        for (int m = 0; m < 3; m++) {
+            const float bob = sinf(slow_s * 3.6f - (float)m * 0.9f);
+            pose.mote[m] = (prop_mote_t){
+                .x = (176.0f + (float)m * 22.0f) * sc,
+                .y = (-104.0f - (float)m * 18.0f + 5.0f * bob) * sc,
+                .size = (6.0f + (float)m * 2.5f) * sc,
+                .opa = 0.65f + 0.30f * (0.5f + 0.5f * bob),
+            };
+        }
+    } else if (state == IDLE_FACE_LISTENING) {
+        const float att = 0.5f + 0.5f * sinf(slow_s * 4.2f);
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = -16.0f - 5.0f * att;
+            state_brow_arch[i] = 0.75f;
+            state_brow_opa[i] = (float)LV_OPA_COVER;
+        }
+    } else if (state == IDLE_FACE_SPEAKING) {
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = -10.0f + talk_dy * 0.8f;
+            state_brow_arch[i] = 0.55f + 0.35f * (talk_open / 0.24f);
+            state_brow_opa[i] = 225.0f;
+        }
+    } else if (state == IDLE_FACE_SYNCING) {
+        for (int i = 0; i < 2; i++) {
+            const float w = sinf((s_phase * 2.0f + (float)i * 0.5f) * (float)M_PI);
+            state_brow_y[i] = -8.0f + 6.0f * w;
+            state_brow_arch[i] = 0.40f + 0.25f * w;
+            state_brow_opa[i] = 210.0f;
+        }
+    } else {
+        /* Neutral/Blink: gentle living brows that respond to perk, drowsiness & blinks */
+        const float perk_norm = (IDLE_FACE_PERK_OPEN > 0.0f) ? (perk / IDLE_FACE_PERK_OPEN) : 0.0f;
+        for (int i = 0; i < 2; i++) {
+            state_brow_y[i] = -16.0f * perk_norm + 8.0f * s_drowsy + 6.0f * nod +
+                              (state == IDLE_FACE_BLINK ? 8.0f : 0.0f);
+            state_brow_tilt[i] = -0.35f * s_drowsy - 0.30f * nod;
+            state_brow_arch[i] = 0.22f + 0.55f * perk_norm - 0.25f * s_drowsy;
+            state_brow_opa[i] = 145.0f + 110.0f * clampf(perk_norm + pose.brow_boost[i], 0.0f, 1.0f);
+        }
+        /* Show subtle Zzz during deep drowsy nods too! */
+        if (nod > 0.25f && s_skit == SKIT_NONE) {
+            pose.zzz[0] = (prop_zzz_t){
+                .x = (205.0f + 18.0f * nod) * sc,
+                .y = (-52.0f - 36.0f * nod) * sc,
+                .scale = 0.72f + 0.22f * nod,
+                .opa = (nod - 0.25f) * 1.1f,
+            };
+        }
+    }
+
+    /* Smooth head & brow targets so preempting any skit never snaps. */
+    const bool neutral_face = (state == IDLE_FACE_NORMAL && !s_override_active && s_state == IDLE_FACE_NORMAL);
+    const float drift_gate = neutral_face ? 1.0f : 0.0f;
+    const float drift_x = IDLE_FACE_DRIFT_X_PX * drift_gate *
+                          (0.6f * sinf(slow_s * 0.37f) + 0.4f * sinf(slow_s * 0.21f));
+    const float drift_y = IDLE_FACE_DRIFT_Y_PX * drift_gate *
+                          (0.6f * sinf(slow_s * 0.29f) + 0.4f * sinf(slow_s * 0.16f));
+
+    const float look_head_x = (s_skit == SKIT_NONE) ? (s_look_dx * IDLE_FACE_LOOK_HEAD_X_PX) : 0.0f;
+    const float look_head_y = (s_skit == SKIT_NONE) ? (s_look_dy * IDLE_FACE_LOOK_HEAD_Y_PX) : 0.0f;
+
+    const float target_head_x = (drift_x + look_head_x + pose.head_x) * sc;
+    const float target_head_y = (drift_y + look_head_y + pose.head_y + state_head_y) * sc;
+    const float target_tilt = (pose.head_tilt + ((s_skit == SKIT_NONE) ? s_look_dx * 4.5f : 0.0f)) * sc;
+    const float target_gap = pose.gap_delta * sc;
+
+    s_head_x = xfade_value(s_head_x, target_head_x, IDLE_FACE_HEAD_GAIN, 0.05f);
+    s_head_y = xfade_value(s_head_y, target_head_y, IDLE_FACE_HEAD_GAIN, 0.05f);
+    s_head_tilt = xfade_value(s_head_tilt, target_tilt, 0.16f, 0.05f);
+    s_gap_delta = xfade_value(s_gap_delta, target_gap, 0.18f, 0.05f);
+
+    for (int i = 0; i < 2; i++) {
+        const float by_want = (state_brow_y[i] + pose.brow_y[i]) * sc;
+        const float bt_want = clampf(state_brow_tilt[i] + pose.brow_tilt[i], -1.0f, 1.0f);
+        const float ba_want = clampf(state_brow_arch[i] + pose.brow_arch[i], -1.0f, 1.0f);
+        const float bo_want = clampf(state_brow_opa[i], 0.0f, (float)LV_OPA_COVER);
+
+        s_brow_y_cur[i] = xfade_value(s_brow_y_cur[i], by_want, 0.24f, 0.05f);
+        s_brow_tilt_cur[i] = xfade_value(s_brow_tilt_cur[i], bt_want, 0.24f, 0.005f);
+        s_brow_arch_cur[i] = xfade_value(s_brow_arch_cur[i], ba_want, 0.24f, 0.005f);
+        s_brow_opa_cur[i] = xfade_value(s_brow_opa_cur[i], bo_want, 0.22f, 0.5f);
+    }
+
+    const float breath_lift = IDLE_FACE_BREATH_EYE_DY * sc * breath_sin * motion_env(now);
+    const float shake_x = shake_env(now) * sc;
+
+    const int32_t face_x = (int32_t)(s_head_x + shake_x);
+    const int32_t face_y = (int32_t)(s_current.eye_dy * sc +
+                                     (IDLE_FACE_DROWSY_EYE_DY * sc * s_drowsy) +
+                                     s_head_y + breath_lift);
+
+    /* Fake 3-D perspective foreshortening when turning the head horizontally. */
+    const float turn = clampf(s_head_x / (54.0f * sc), -1.0f, 1.0f);
+    const float persp_gap = -8.0f * sc * fabsf(turn);
+    const int32_t dyn_gap = (int32_t)((float)s_eye_gap + s_gap_delta + persp_gap);
+
     const int32_t border = (int32_t)((float)CONFIG_TODOHELPER_IDLE_LINE_WIDTH *
                                      s_current.width_scale);
+    const int32_t brow_lw = (CONFIG_TODOHELPER_IDLE_LINE_WIDTH > 2)
+                                ? (CONFIG_TODOHELPER_IDLE_LINE_WIDTH - 2)
+                                : CONFIG_TODOHELPER_IDLE_LINE_WIDTH;
     const bool cross_mode = s_current.cross > 0.5f;
-    const bool arc_mode = !cross_mode && s_current.arc > 0.5f;
-    const float pupil_fade = sqrtf(clampf(open, 0.0f, 1.0f));
-
-    /*
-     * Per-eye lid depth. Usually both eyes share s_blink_depth, but an asymmetric
-     * blink (one lid further down than the other) is one of the small tells that
-     * separates a face from a metronome, so a fraction of blinks split the depth.
-     * A perk is also never perfectly symmetric for the same reason.
-     */
-    const float lid_l = (state == IDLE_FACE_BLINK) ? s_eye_lid[0] : 1.0f;
-    const float lid_r = (state == IDLE_FACE_BLINK) ? s_eye_lid[1] : 1.0f;
-    const int32_t eye_h_eye[2] = {
-        (int32_t)((float)s_eye_base_h *
-                  clampf(1.0f - (1.0f - open) * lid_l, 0.04f, 1.6f)),
-        (int32_t)((float)s_eye_base_h *
-                  clampf(1.0f - (1.0f - open) * lid_r, 0.04f, 1.6f)),
-    };
-
-    /*
-     * Breath eye-coupling (1.2 batch 2): a breathing body moves its eyes with the
-     * chest, so the same sine that scales the eye height also lifts the whole eye
-     * pair a hair. It uses the breath phase already computed above, so there is no
-     * second clock to keep in sync - the two can never drift apart.
-     *
-     * Deliberately tiny (1.6 px): larger reads as the face bobbing rather than
-     * breathing.
-     */
-    const float breath_lift =
-        IDLE_FACE_BREATH_EYE_DY * sinf(breath_phase * 2.0f * (float)M_PI) * motion_env(now);
-
-    /* Whole-face drift, the drowsy droop and the breath lift move both eyes (and
-     * the X strokes, aligned here too so they stay in register) together. */
-    const int32_t face_x = (int32_t)s_drift_x;
-    const int32_t face_y =
-        (int32_t)(s_current.eye_dy + (IDLE_FACE_DROWSY_EYE_DY * s_drowsy) + s_drift_y +
-                  breath_lift);
 
     for (int i = 0; i < 2; i++) {
         lv_obj_t *eye = s_face.eye[i];
@@ -845,12 +1724,33 @@ static void apply_params(uint32_t now)
             continue;
         }
 
-        const int32_t eye_x = (i == 0) ? -(int32_t)(s_eye_gap / 2 + s_eye_base_w / 2)
-                                       : (int32_t)(s_eye_gap / 2 + s_eye_base_w / 2);
+        const float lid = (state == IDLE_FACE_BLINK) ? s_eye_lid[i] : 1.0f;
+        float open_i = clampf(1.0f - (1.0f - base_open) * lid, 0.04f, 1.6f);
+        open_i = clampf(open_i * pose.open_mul[i] + pose.open_add[i], 0.04f, 1.6f);
 
-        eye_size_apply(eye, cache, eye_w, arc_mode ? eye_h_eye[i] / 2 : eye_h_eye[i]);
+        const float arc_val = (pose.arc[i] > s_current.arc) ? pose.arc[i] : s_current.arc;
+        const bool arc_mode = !cross_mode && (arc_val > 0.5f);
+
+        /* Volume-preserving squash-and-stretch + 3-D turn foreshortening. */
+        const float squash = (open_i < 1.0f)
+                                 ? (1.0f + 0.13f * (1.0f - open_i))
+                                 : (1.0f - 0.07f * clampf(open_i - 1.0f, 0.0f, 0.5f));
+        const float persp_w = (i == 0) ? (1.0f + 0.06f * turn) : (1.0f - 0.06f * turn);
+        const float persp_h = (i == 0) ? (1.0f + 0.04f * turn) : (1.0f - 0.04f * turn);
+
+        const int32_t eye_w = (int32_t)((float)s_eye_base_w *
+                                        (1.0f + 0.05f * arc_val) *
+                                        squash * persp_w * pose.width_mul[i]);
+        const int32_t eye_h = (int32_t)((float)s_eye_base_h * open_i * persp_h);
+        const int32_t render_h = arc_mode ? (eye_h / 2 > 8 ? eye_h / 2 : 8) : (eye_h > 8 ? eye_h : 8);
+
+        const int32_t eye_x = (i == 0) ? -(int32_t)(dyn_gap / 2 + (int32_t)s_eye_base_w / 2)
+                                       : (int32_t)(dyn_gap / 2 + (int32_t)s_eye_base_w / 2);
+        const int32_t tilt_dy = (i == 0) ? -(int32_t)s_head_tilt : (int32_t)s_head_tilt;
+
+        eye_size_apply(eye, cache, eye_w, render_h);
         const int32_t eye_ax = eye_x + face_x;
-        const int32_t eye_ay = face_y;
+        const int32_t eye_ay = face_y + tilt_dy;
         if (!cache->valid || cache->eye_ax != eye_ax || cache->eye_ay != eye_ay) {
             cache->eye_ax = eye_ax;
             cache->eye_ay = eye_ay;
@@ -861,90 +1761,94 @@ static void apply_params(uint32_t now)
                           cross_mode ? LV_OPA_TRANSP : LV_OPA_COVER,
                           arc_mode ? LV_BORDER_SIDE_TOP : LV_BORDER_SIDE_FULL);
 
-        /* Pupil: kept inside the eye and shifted by dx/dy. */
+        /* Eyebrow floating cleanly above the eye outline */
+        const int32_t brow_rest_gap = (int32_t)(24.0f * sc);
+        const int32_t brow_ax = eye_ax;
+        const int32_t brow_ay = eye_ay - (render_h / 2) - brow_rest_gap + (int32_t)s_brow_y_cur[i];
+        brow_apply(i, (lv_opa_t)s_brow_opa_cur[i], brow_ax, brow_ay,
+                   s_brow_tilt_cur[i], s_brow_arch_cur[i], brow_lw);
+
+        /* Pupil */
         if (pupil != NULL) {
-            /* Dilation + a little extra when the face is paying attention.
-             * A perk constricts the pupils as the eyes widen - the focusing
-             * reflex - which is what stops the widen from reading as surprise. */
-            float scale = s_pupil_scale;
+            float scale = s_pupil_scale * pose.pupil_scale[i];
             if (state == IDLE_FACE_LISTENING) {
-                scale *= 1.06f;
+                scale *= 1.08f;
             }
             if (perk > 0.0f) {
                 scale *= 1.0f + (perk / IDLE_FACE_PERK_OPEN) * IDLE_FACE_PERK_PUPIL;
             }
+            const int32_t min_dim = (eye_w < eye_h) ? eye_w : eye_h;
             const int32_t pupil_size =
-                (int32_t)((float)eye_h_eye[i] * 0.34f * clampf(scale, 0.5f, 1.5f));
+                (int32_t)((float)min_dim * 0.35f * clampf(scale, 0.5f, 1.5f));
             const int32_t travel_x = (eye_w - pupil_size) / 2 - border;
-            const int32_t travel_y = (eye_h_eye[i] - pupil_size) / 2 - border;
+            const int32_t travel_y = (eye_h - pupil_size) / 2 - border;
 
+            const float pupil_fade = sqrtf(clampf(open_i, 0.0f, 1.0f));
             float opacity = s_current.pupil;
             if (arc_mode || cross_mode) {
                 opacity = 0.0f;
             }
             opacity *= pupil_fade;
-            if (opacity < 0.0f) {
-                opacity = 0.0f;
-            }
-            if (opacity > 1.0f) {
-                opacity = 1.0f;
-            }
-            pupil_style_apply(pupil, cache, pupil_size, (lv_opa_t)(opacity * LV_OPA_COVER));
+            opacity = clampf(opacity, 0.0f, 1.0f);
+            pupil_style_apply(pupil, cache, pupil_size, (lv_opa_t)(opacity * (float)LV_OPA_COVER));
 
-            /* The table's dx/dy, plus the idle glance, plus this eye's own
-             * micro-saccade offset, plus the continuous gaze wander. */
-            float dx = s_current.dx + s_look_dx + s_saccade_dx + s_saccade_dx_eye[i] + s_wander_x;
-            float dy = s_current.dy + s_saccade_dy + s_saccade_dy_eye[i] + s_wander_y;
-            dx = clampf(dx, -1.0f, 1.0f);
-            dy = clampf(dy, -1.0f, 1.0f);
+            if (!cache->pupil_hidden) {
+                float dx, dy;
+                if (state == IDLE_FACE_SYNCING) {
+                    dx = 0.78f * cosf(s_phase * 2.0f * (float)M_PI);
+                    dy = 0.78f * sinf(s_phase * 2.0f * (float)M_PI);
+                } else if (state == IDLE_FACE_THINKING) {
+                    dx = s_current.dx + 0.35f * sinf(slow_s * 1.4f);
+                    dy = s_current.dy + 0.08f * cosf(slow_s * 2.1f);
+                } else if (pose.gaze_override) {
+                    dx = pose.eye_dx[i];
+                    dy = pose.eye_dy[i];
+                } else {
+                    dx = s_current.dx + s_look_dx + s_saccade_dx + s_saccade_dx_eye[i] +
+                         s_wander_x + pose.eye_dx[i];
+                    dy = s_current.dy + s_look_dy + s_saccade_dy + s_saccade_dy_eye[i] +
+                         s_wander_y + pose.eye_dy[i];
+                }
+                dx = clampf(dx, -1.0f, 1.0f);
+                dy = clampf(dy, -1.0f, 1.0f);
 
-            /* SYNCING walks the pupil around a small circle. */
-            if (state == IDLE_FACE_SYNCING) {
-                dx = 0.75f * cosf(s_phase * 2.0f * (float)M_PI);
-                dy = 0.75f * sinf(s_phase * 2.0f * (float)M_PI);
-            }
-
-            const int32_t pupil_ax = (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0));
-            const int32_t pupil_ay = (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0));
-            if (!cache->valid || cache->pupil_ax != pupil_ax || cache->pupil_ay != pupil_ay) {
-                cache->pupil_ax = pupil_ax;
-                cache->pupil_ay = pupil_ay;
-                lv_obj_align(pupil, LV_ALIGN_CENTER, pupil_ax, pupil_ay);
+                const int32_t pupil_ax = (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0));
+                const int32_t pupil_ay = (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0));
+                if (!cache->valid || cache->pupil_ax != pupil_ax || cache->pupil_ay != pupil_ay) {
+                    cache->pupil_ax = pupil_ax;
+                    cache->pupil_ay = pupil_ay;
+                    lv_obj_align(pupil, LV_ALIGN_CENTER, pupil_ax, pupil_ay);
+                }
             }
         }
 
-        /* X strokes use the full eye box; show them only in ERROR. */
+        /* X strokes (only visible in ERROR) */
         for (int k = 0; k < 2; k++) {
             lv_obj_t *line = s_face.cross[i][k];
-            if (line == NULL) {
-                continue;
-            }
-            line_style_apply(line, cache, k, cross_mode ? LV_OPA_COVER : LV_OPA_TRANSP, border);
-            /* 两条线共用偏移，但位置缓存必须分别记：第一趟写过 k=0 之后，
-             * 第二趟若共用一份缓存就会把 k=1 的 align 一起跳过。
-             * 不可见时（只在 ERROR 表情才显示）不必跟随眼睛移动重新对齐：
-             * 每帧 4 次 align 会白白把 4 个对象标记为脏，而画面上看不到。 */
-            if (cross_mode && (!cache->valid || cache->line_ax[k] != eye_x + face_x ||
-                               cache->line_ay[k] != face_y)) {
-                cache->line_ax[k] = eye_x + face_x;
-                cache->line_ay[k] = face_y;
-                lv_obj_align(line, LV_ALIGN_CENTER, cache->line_ax[k], cache->line_ay[k]);
+            if (line != NULL) {
+                cross_line_apply(line, cache, k, cross_mode, border, eye_ax, eye_ay);
             }
         }
 
-        /* Everything of this eye has been written at least once now. */
         cache->valid = true;
+    }
+
+    /* Update decorative props (completely skipped when hidden). */
+    for (int s = 0; s < IDLE_FACE_SPARKLE_CNT; s++) {
+        sparkle_apply(s, &pose.sparkle[s]);
+    }
+    for (int z = 0; z < IDLE_FACE_ZZZ_CNT; z++) {
+        zzz_apply(z, &pose.zzz[z]);
+    }
+    for (int m = 0; m < IDLE_FACE_MOTE_CNT; m++) {
+        mote_apply(m, &pose.mote[m]);
     }
 }
 
 /* ------------------------------------------------------------------------ */
-/* Auto behaviour                                                            */
+/* Auto behaviour & skit scheduling                                          */
 /* ------------------------------------------------------------------------ */
 
-/**
- * Blink interval. Drowsiness shortens it (tired eyes blink more often), which is
- * the effect that makes a long standby session feel like it winds down.
- */
 static void schedule_next_blink(uint32_t now)
 {
     const uint32_t span = IDLE_FACE_BLINK_MAX_MS - IDLE_FACE_BLINK_MIN_MS;
@@ -955,9 +1859,13 @@ static void schedule_next_blink(uint32_t now)
     s_next_blink_ms = now + rand_between(IDLE_FACE_BLINK_MIN_MS, hi);
 }
 
-static void schedule_next_antic(uint32_t now)
+static void schedule_next_skit(uint32_t now, bool first)
 {
-    s_next_antic_ms = now + rand_between(IDLE_FACE_ANTIC_MIN_MS, IDLE_FACE_ANTIC_MAX_MS);
+    if (first) {
+        s_next_skit_ms = now + rand_between(IDLE_FACE_SKIT_FIRST_MIN_MS, IDLE_FACE_SKIT_FIRST_MAX_MS);
+    } else {
+        s_next_skit_ms = now + rand_between(IDLE_FACE_SKIT_MIN_MS, IDLE_FACE_SKIT_MAX_MS);
+    }
 }
 
 static void schedule_next_dilate(uint32_t now)
@@ -975,29 +1883,11 @@ static void schedule_next_saccade(uint32_t now)
     s_next_saccade_ms = now + rand_between(IDLE_FACE_SACCADE_MIN_MS, IDLE_FACE_SACCADE_MAX_MS);
 }
 
-/**
- * Blinking, glancing and pupil drift only make sense for the plain idle
- * expression: an ERROR or THINKING face must not blink itself back to neutral.
- * A deliberately requested SLEEPY face (notification trigger or AI state) is
- * excluded for the same reason - it means something, so it must not be blinked
- * away. Standby itself does *not* use SLEEPY any more (see standby_enter): it
- * keeps NORMAL and lets all of this keep running.
- */
 static bool state_allows_idle_antics(idle_face_state_t state)
 {
     return state == IDLE_FACE_NORMAL;
 }
 
-/**
- * Drop a temporary expression whose time is up.
- *
- * Shared by the animator tick and the standby hand-over on purpose: the animator
- * timer only starts when the idle page is created, so the *first* hand-over can
- * still see an override that expired minutes ago (measured on hardware: a 2.5 s
- * `wifi_connected` expression from t=7.7 s was still flagged active at t=82 s,
- * which made the first standby entry silently refuse). Expiring it here as well
- * makes the hand-over independent of whether a tick has run yet.
- */
 static void override_expire_due(uint32_t now)
 {
     if (!s_override_active || (int32_t)(now - s_override_until_ms) < 0) {
@@ -1013,41 +1903,66 @@ static void override_expire_due(uint32_t now)
     }
 }
 
-/**
- * Start a spontaneous idle mood: a short, random expression with no reason
- * behind it, which is what an otherwise perfectly regular face lacks.
- *
- * The table is the whole "personality": repetition is the weighting, so the two
- * human-looking moods dominate and the rest are seasoning. Every mood is short,
- * every mood cross-fades in and out through the normal machinery, and none of
- * them can outlive its hold (tick_behaviour drops it on a timer).
- */
-static void start_antic(uint32_t now)
+/** Pick and launch a playful mini-skit without repeating the recent two. */
+static void start_skit(uint32_t now)
 {
-    static const idle_face_state_t moods[] = {
-        IDLE_FACE_HAPPY,      /* squint-smile */
-        IDLE_FACE_HAPPY,
-        IDLE_FACE_SLEEPY,     /* lazy half-close */
-        IDLE_FACE_LISTENING,  /* a moment of attention: eyes widen */
-        IDLE_FACE_THINKING,   /* glance up, as if recalling something */
-        IDLE_FACE_SPEAKING,   /* tiny arc pulse, the mouth-free mumble */
+    /* Weighted pool: the most charming skits appear slightly more often. */
+    static const idle_skit_t k_pool[] = {
+        SKIT_WINK,
+        SKIT_WINK,
+        SKIT_CURIOUS_TILT,
+        SKIT_CURIOUS_TILT,
+        SKIT_CHASE_FLY,
+        SKIT_CHASE_FLY,
+        SKIT_GIGGLE,
+        SKIT_GIGGLE,
+        SKIT_PEEK_SCAN,
+        SKIT_SNEEZE,
+        SKIT_EYE_ROLL,
+        SKIT_STARRY_JOY,
+        SKIT_EUREKA,
+        SKIT_DOZE_JOLT,
     };
 
-    const idle_face_state_t mood = moods[esp_random() % (sizeof(moods) / sizeof(moods[0]))];
-
-    uint32_t hold;
-    if (mood == IDLE_FACE_SLEEPY || mood == IDLE_FACE_THINKING) {
-        hold = rand_between(IDLE_FACE_ANTIC_LONG_MIN_MS, IDLE_FACE_ANTIC_LONG_MAX_MS);
+    idle_skit_t pick = SKIT_WINK;
+    if (s_drowsy >= 0.55f && (esp_random() % 100u) < 35u && s_last_skit != SKIT_DOZE_JOLT) {
+        pick = SKIT_DOZE_JOLT;
     } else {
-        hold = rand_between(IDLE_FACE_ANTIC_HOLD_MIN_MS, IDLE_FACE_ANTIC_HOLD_MAX_MS);
+        for (int tries = 0; tries < 8; tries++) {
+            const idle_skit_t cand = k_pool[esp_random() % (sizeof(k_pool) / sizeof(k_pool[0]))];
+            if (cand != s_last_skit && cand != s_prev_skit) {
+                pick = cand;
+                break;
+            }
+            pick = cand;
+        }
     }
 
-    s_antic_active = true;
-    s_antic_state = mood;
-    s_antic_until_ms = now + hold;
-    schedule_next_antic(now + hold);
+    uint32_t dur = 2400;
+    switch (pick) {
+    case SKIT_WINK:         dur = rand_between(1750, 2250); break;
+    case SKIT_CURIOUS_TILT: dur = rand_between(2500, 3200); break;
+    case SKIT_CHASE_FLY:    dur = rand_between(3900, 4700); break;
+    case SKIT_GIGGLE:       dur = rand_between(2100, 2600); break;
+    case SKIT_PEEK_SCAN:    dur = rand_between(2900, 3600); break;
+    case SKIT_SNEEZE:       dur = rand_between(2450, 2850); break;
+    case SKIT_EYE_ROLL:     dur = rand_between(2200, 2700); break;
+    case SKIT_STARRY_JOY:   dur = rand_between(2400, 3000); break;
+    case SKIT_EUREKA:       dur = rand_between(2800, 3400); break;
+    case SKIT_DOZE_JOLT:    dur = rand_between(3400, 4100); break;
+    default:                dur = 2200; break;
+    }
 
-    SYS_LOGD(TAG, "idle mood %d for %u ms (drowsy %u%%)", (int)mood, (unsigned)hold, (unsigned)(s_drowsy * 100.0f));
+    s_prev_skit = s_last_skit;
+    s_last_skit = pick;
+    s_skit = pick;
+    s_skit_from_ms = now;
+    s_skit_dur_ms = dur;
+    s_skit_side = (int)(esp_random() & 1u);
+    schedule_next_skit(now + dur, false);
+
+    SYS_LOGD(TAG, "idle skit %d (side=%d) for %u ms (drowsy %u%%)",
+             (int)pick, s_skit_side, (unsigned)dur, (unsigned)(s_drowsy * 100.0f));
 }
 
 static void tick_behaviour(uint32_t now)
@@ -1055,37 +1970,30 @@ static void tick_behaviour(uint32_t now)
     override_expire_due(now);
 
     const idle_face_state_t base = s_override_active ? s_override_state : s_state;
-    /* Idle antics are allowed only when nothing else is expressing anything. */
     const bool idle_ok = state_allows_idle_antics(base) && !s_override_active;
 
-    /* A spontaneous mood never outlives its hold, and is dropped the moment
-     * something more important takes over the face. Rescheduling the blink and
-     * the glance here also keeps a mood from ending in an immediate blink. */
-    if (s_antic_active && (now >= s_antic_until_ms || !idle_ok)) {
-        s_antic_active = false;
-        schedule_next_blink(now);
-        schedule_next_look(now);
+    /* End active skit on timeout or preemption. */
+    if (s_skit != SKIT_NONE) {
+        if (!idle_ok || (now - s_skit_from_ms) >= s_skit_dur_ms) {
+            s_skit = SKIT_NONE;
+            schedule_next_blink(now);
+            schedule_next_look(now);
+        }
     }
 
-    if (!idle_ok || s_antic_active) {
-        /* Let a glance that is already in flight settle back to centre. The blink
-         * is cancelled rather than completed: cutting a mood in half with an
-         * eyelid looks broken, and the mood itself is the more interesting shape. */
+    if (!idle_ok || s_skit != SKIT_NONE) {
         s_look_dx_target = 0.0f;
+        s_look_dy_target = 0.0f;
         s_saccade_dx = 0.0f;
         s_saccade_dy = 0.0f;
         s_blink_until_ms = 0;
         return;
     }
 
-    /* Finish an in-flight blink first: it overrides everything else. */
+    /* Finish an in-flight blink first. */
     if (s_blink_until_ms != 0 && now >= s_blink_until_ms) {
         s_blink_until_ms = 0;
-        /* The lid springs slightly past its resting height before settling
-         * (1.2). Without it the eye arrives and stops, which looks mechanical. */
         s_settle_from_ms = now;
-        /* Occasionally follow up immediately: real eyes blink in bursts, and a
-         * single fixed interval is exactly what makes an idle face look fake. */
         if ((esp_random() % 100u) < IDLE_FACE_BLINK_DOUBLE_PCT) {
             s_next_blink_ms = now + IDLE_FACE_BLINK_DOUBLE_MS;
         } else {
@@ -1093,43 +2001,42 @@ static void tick_behaviour(uint32_t now)
         }
     }
 
+    /* Finish or chain a 2-D glance. */
     if (s_look_until_ms != 0 && now >= s_look_until_ms) {
         s_look_until_ms = 0;
         if (((esp_random() % 100u) < IDLE_FACE_LOOK_DOUBLE_PCT) &&
             (s_look_dx_target > 0.2f || s_look_dx_target < -0.2f)) {
-            /* Second glance to the other side: people rarely look exactly once,
-             * and the pair reads as "scanning the room" rather than a twitch. */
-            s_look_dx_target = -s_look_dx_target * (0.55f + (float)rand_between(0, 2500) / 10000.0f);
+            s_look_dx_target = -s_look_dx_target * (0.55f + (float)rand_between(0, 3000) / 10000.0f);
+            s_look_dy_target = (float)((int32_t)rand_between(0, 801) - 450) / 1000.0f;
             s_look_until_ms = now + rand_between(IDLE_FACE_LOOK_HOLD_MIN_MS,
                                                  IDLE_FACE_LOOK_HOLD_MAX_MS);
             schedule_next_look(now + IDLE_FACE_LOOK_HOLD_MAX_MS);
         } else {
             s_look_dx_target = 0.0f;
+            s_look_dy_target = 0.0f;
             schedule_next_look(now);
         }
     }
 
-    /* Micro-saccade: a few pixels of pupil drift, held for a moment and then
-     * released. The hold countdown lives on the tick, the trigger here. */
+    /* Micro-saccade with per-eye arrival skew. */
     if (s_saccade_hold_ms != 0) {
-        const uint32_t elapsed = now - s_saccade_from_ms;
-        if (elapsed >= s_saccade_hold_ms) {
+        if ((now - s_saccade_from_ms) >= s_saccade_hold_ms) {
             s_saccade_hold_ms = 0;
         }
     }
     if (s_saccade_hold_ms == 0 && s_next_saccade_ms != 0 &&
         (int32_t)(now - s_next_saccade_ms) >= 0) {
-        s_saccade_dx = (float)((int32_t)rand_between(0, 201) - 100) / 1000.0f;
-        s_saccade_dy = (float)((int32_t)rand_between(0, 161) - 80) / 1000.0f;
-        s_saccade_hold_ms = rand_between(220, 700);
+        s_saccade_dx = (float)((int32_t)rand_between(0, 241) - 120) / 1000.0f;
+        s_saccade_dy = (float)((int32_t)rand_between(0, 201) - 100) / 1000.0f;
+        s_saccade_hold_ms = rand_between(220, 680);
         s_saccade_from_ms = now;
-        /* One eye arrives late, and which one is re-rolled every time. */
         s_saccade_skew_eye = (int)(esp_random() & 1u);
         s_saccade_skew_ms = rand_between(IDLE_FACE_SACCADE_SKEW_MIN_MS,
                                          IDLE_FACE_SACCADE_SKEW_MAX_MS);
         schedule_next_saccade(now);
     }
 
+    /* Trigger blink (full, partial squint, slow, or asymmetric). */
     if (s_blink_until_ms == 0 && (int32_t)(now - s_next_blink_ms) >= 0) {
         uint32_t duration;
         if ((esp_random() % 100u) < IDLE_FACE_BLINK_SLOW_PCT) {
@@ -1137,29 +2044,19 @@ static void tick_behaviour(uint32_t now)
         } else {
             duration = rand_between(IDLE_FACE_BLINK_DUR_MIN_MS, IDLE_FACE_BLINK_DUR_MAX_MS);
         }
-        /* Drowsy lids move slower. */
         duration += (uint32_t)((float)duration * IDLE_FACE_DROWSY_BLINK_LONGER * s_drowsy);
 
-        /* Full or partial: an eyelid that sometimes stops halfway is most of the
-         * difference between a face and an animation. */
         s_blink_depth = ((esp_random() % 100u) < IDLE_FACE_BLINK_PARTIAL_PCT)
                             ? (IDLE_FACE_BLINK_PARTIAL_MIN +
                                (float)rand_between(0, (uint32_t)(IDLE_FACE_BLINK_PARTIAL_SPAN * 1000.0f)) /
                                    1000.0f)
                             : 1.0f;
 
-        /*
-         * Asymmetric blink (1.2): sometimes one lid travels further than the
-         * other. Both stay within the same full/partial class, so this only ever
-         * skews the pair - it can never turn a full blink into a half one.
-         */
         s_eye_lid[0] = s_blink_depth;
         s_eye_lid[1] = s_blink_depth;
         if ((esp_random() % 100u) < IDLE_FACE_BLINK_ASYM_PCT) {
             const float skew = (float)rand_between(0, (uint32_t)(IDLE_FACE_BLINK_ASYM_MAX * 1000.0f)) /
                                1000.0f;
-            /* Which eye lags is random too, otherwise the face always squints the
-             * same way and the asymmetry itself becomes the pattern. */
             const float deeper = clampf(s_blink_depth + skew, IDLE_FACE_BLINK_PARTIAL_MIN, 1.0f);
             const float shallower = clampf(s_blink_depth - skew, IDLE_FACE_BLINK_PARTIAL_MIN, 1.0f);
             if ((esp_random() & 1u) != 0u) {
@@ -1175,36 +2072,30 @@ static void tick_behaviour(uint32_t now)
         schedule_next_blink(now + duration);
     }
 
+    /* Trigger 2-D glance (horizontal + vertical aim). */
     if (s_blink_until_ms == 0 && s_look_until_ms == 0 &&
         (int32_t)(now - s_next_look_ms) >= 0) {
-        /* Glances are eased through s_look_dx instead of a state switch, so an
-         * interrupted glance continues from where the pupils actually are. */
         s_look_dx_target = ((esp_random() & 1u) ? -1.0f : 1.0f) *
-                           (0.75f + (float)rand_between(0, 2000) / 10000.0f);
-        s_look_until_ms = now + rand_between(IDLE_FACE_LOOK_HOLD_MIN_MS,
-                                             IDLE_FACE_LOOK_HOLD_MAX_MS);
-        schedule_next_look(now + rand_between(IDLE_FACE_LOOK_HOLD_MIN_MS,
-                                              IDLE_FACE_LOOK_HOLD_MAX_MS));
+                           (0.65f + (float)rand_between(0, 3000) / 10000.0f);
+        s_look_dy_target = (float)((int32_t)rand_between(0, 951) - 520) / 1000.0f;
+        const uint32_t hold = rand_between(IDLE_FACE_LOOK_HOLD_MIN_MS, IDLE_FACE_LOOK_HOLD_MAX_MS);
+        s_look_until_ms = now + hold;
+        schedule_next_look(now + hold);
     }
 
-    /* Spontaneous mood: only from a settled, centred face, so it never fights a
-     * glance that is still moving. */
-    if (s_blink_until_ms == 0 && s_look_until_ms == 0 &&
-        (s_look_dx < 0.15f && s_look_dx > -0.15f) && s_next_antic_ms != 0 &&
-        (int32_t)(now - s_next_antic_ms) >= 0) {
-        start_antic(now);
+    /* Trigger playful mini-skit when eyes are not mid-blink or mid-nod. */
+    if (s_blink_until_ms == 0 && !nod_running() && !perk_running() &&
+        s_next_skit_ms != 0 && (int32_t)(now - s_next_skit_ms) >= 0) {
+        s_look_until_ms = 0;
+        s_look_dx_target = 0.0f;
+        s_look_dy_target = 0.0f;
+        start_skit(now);
+        return;
     }
 
-    /*
-     * Attention perk (1.2): the eyes widen and the pupils tighten for ~0.5 s as
-     * if something was noticed. No expression change is involved, which is what
-     * makes it read as a reflex rather than a mood.
-     *
-     * It must not start while an eye is shut or a mood owns the face (the mood
-     * already sets the eye shape, and a perk on top would fight it), and it never
-     * starts twice - perk_env() clears the timestamp when it finishes.
-     */
-    if (!perk_running() && s_blink_until_ms == 0 && s_look_until_ms == 0 && !s_antic_active) {
+    /* Attention perk reflex. */
+    if (!perk_running() && s_blink_until_ms == 0 && s_look_until_ms == 0 &&
+        s_skit == SKIT_NONE && !nod_running()) {
         if (s_next_perk_ms == 0) {
             s_next_perk_ms = now + rand_between(IDLE_FACE_PERK_MIN_MS, IDLE_FACE_PERK_MAX_MS);
         } else if ((int32_t)(now - s_next_perk_ms) >= 0) {
@@ -1215,23 +2106,13 @@ static void tick_behaviour(uint32_t now)
     }
 }
 
-/** True while a spontaneous mood owns the face (used by the renderer). */
-static bool antic_showing(void)
-{
-    return s_antic_active;
-}
-
-/** The expression that should actually be rendered right now. */
 static idle_face_state_t effective_state(void)
 {
     if (s_blink_until_ms != 0) {
-        return IDLE_FACE_BLINK;      /* an eyelid is not a mood: it always wins */
+        return IDLE_FACE_BLINK;
     }
     if (s_override_active) {
-        return s_override_state;     /* notifications and AI outrank idle moods */
-    }
-    if (antic_showing()) {
-        return s_antic_state;        /* a spontaneous idle mood */
+        return s_override_state;
     }
     return s_state;
 }
@@ -1240,15 +2121,6 @@ static idle_face_state_t effective_state(void)
 /* Automatic expressions (requirement 11.2 trigger column)                   */
 /* ------------------------------------------------------------------------ */
 
-/**
- * Maps an L0 notification name to an expression.
- *
- * This is deliberately the *whole* coupling between idle_face and the business
- * layer: producers call `sys_notify("wifi_connected")` (L0) and never learn that
- * a face exists, while adding a reaction here is one table row and needs no
- * changes anywhere else. `ai_service` is the one exception that calls
- * `idle_face_express()` directly, because it has a real state machine of its own.
- */
 typedef struct {
     const char *notification;
     idle_face_state_t state;
@@ -1256,14 +2128,25 @@ typedef struct {
 } idle_trigger_t;
 
 static const idle_trigger_t s_triggers[] = {
-    { "wifi_connected", IDLE_FACE_HAPPY,    2500 },
-    { "wifi_failed",    IDLE_FACE_ERROR,    3500 },
-    { "net_offline",    IDLE_FACE_SLEEPY,   4000 },
-    { "net_online",     IDLE_FACE_HAPPY,    1800 },
-    { "todo_done",      IDLE_FACE_HAPPY,    2000 },
-    { "sync_started",   IDLE_FACE_SYNCING,  9000 },
-    { "sync_done",      IDLE_FACE_HAPPY,    1500 },
-    { "widget_done",    IDLE_FACE_HAPPY,    1500 },
+    { "wifi_connected", IDLE_FACE_HAPPY,     2500 },
+    { "wifi_failed",    IDLE_FACE_ERROR,     3500 },
+    { "net_offline",    IDLE_FACE_SLEEPY,    4000 },
+    { "net_online",     IDLE_FACE_HAPPY,     1800 },
+    { "todo_done",      IDLE_FACE_HAPPY,     2000 },
+    { "sync_started",   IDLE_FACE_SYNCING,   9000 },
+    { "sync_done",      IDLE_FACE_HAPPY,     1500 },
+    { "widget_done",    IDLE_FACE_HAPPY,     1500 },
+    { "todo_due",       IDLE_FACE_LISTENING, 4500 },
+    { "focus_done",     IDLE_FACE_HAPPY,     4500 },
+    /* Remote expression triggers (e.g. POST /api/v1/device/control). */
+    { "face_normal",    IDLE_FACE_NORMAL,    2500 },
+    { "face_happy",     IDLE_FACE_HAPPY,     4000 },
+    { "face_sleepy",    IDLE_FACE_SLEEPY,    4500 },
+    { "face_error",     IDLE_FACE_ERROR,     3500 },
+    { "face_syncing",   IDLE_FACE_SYNCING,   4500 },
+    { "face_thinking",  IDLE_FACE_THINKING,  4500 },
+    { "face_listening", IDLE_FACE_LISTENING, 4500 },
+    { "face_speaking",  IDLE_FACE_SPEAKING,  4500 },
 };
 
 static void notify_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -1281,34 +2164,17 @@ static void notify_handler(void *arg, esp_event_base_t base, int32_t id, void *d
         if (strcmp(note->name, s_triggers[i].notification) != 0) {
             continue;
         }
-        SYS_LOGD(TAG, "trigger '%s' -> state %d for %u ms", note->name, (int)s_triggers[i].state, (unsigned)s_triggers[i].duration_ms);
+        SYS_LOGD(TAG, "trigger '%s' -> state %d for %u ms", note->name,
+                 (int)s_triggers[i].state, (unsigned)s_triggers[i].duration_ms);
         (void)idle_face_express(s_triggers[i].state, s_triggers[i].duration_ms);
         return;
     }
 }
 
 /* ------------------------------------------------------------------------ */
-/* Timer                                                                     */
+/* Timer & main tick                                                         */
 /* ------------------------------------------------------------------------ */
 
-/**
- * Start or stop the animator.
- *
- * The animator is the only thing that keeps the face alive, and it is also the
- * most expensive thing on the standby screen: 30 ticks a second, each of them
- * writing about 26 LVGL properties. It therefore only runs while the standby
- * screen is actually on display.
- *
- * ui_core creates the page lazily and then only *hides* it, so a timer that is
- * never stopped would keep waking the LVGL task 30 times a second for the rest
- * of the machine's life, painting objects nobody can see - exactly the shape
- * AGENT.md 9.0.1.1 rule 4 ("timers need an owner") forbids, and the same
- * mistake the page tick timers in ui_core avoid with pause/resume.
- *
- * Stopping the animator does not disturb the animation itself: every layer is
- * driven by absolute time or by its own schedule, and standby_enter() re-seeds
- * that schedule when the screen comes back.
- */
 static void face_animator_set_running(bool running)
 {
     if (s_face.timer == NULL) {
@@ -1324,8 +2190,6 @@ static void face_animator_set_running(bool running)
 static void face_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    /* lv_timer callbacks already run in the LVGL task, so no lock is needed
-     * (AGENT.md 9.0.1). Never use esp_timer for anything that touches LVGL. */
     (void)idle_face_tick((uint32_t)sys_time_ms());
 }
 
@@ -1335,29 +2199,17 @@ esp_err_t idle_face_tick(uint32_t now_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /*
-     * Drive the behaviour timeline BEFORE reading effective_state().
-     *
-     * This call is load-bearing, not a refactor nicety: tick_behaviour() is where
-     * the temporary-expression expiry lives (s_override_until_ms is read nowhere
-     * else) and where the next blink / glance / micro-saccade is triggered and
-     * finished. Without it the face never blinks or looks around on its own, and
-     * an expression set by idle_face_express() would never end - it would stay on
-     * screen forever.
-     *
-     * It runs first because it can clear the override and start a blink, and
-     * effective_state() reports exactly those.
-     */
     tick_behaviour(now_ms);
 
     const idle_face_state_t want = effective_state();
     if (want != s_xfade.target) {
         begin_xfade(want);
+        if (want == IDLE_FACE_ERROR) {
+            s_shake_from_ms = now_ms;
+        }
         SYS_LOGD(TAG, "state -> %d", (int)want);
     }
 
-    /* Shortest path between two 33 ms ticks, so a 64-bit wraparound of
-     * esp_timer_get_time() or a stalled timer cannot freeze the animation. */
     static uint32_t s_prev_now;
     uint32_t dt_ms = now_ms - s_prev_now;
     s_prev_now = now_ms;
@@ -1367,24 +2219,15 @@ esp_err_t idle_face_tick(uint32_t now_ms)
 
     update_xfade(dt_ms);
 
-    /* Idle glance: a fast, small correction on top of the expression, kept in
-     * its own lane so a look cannot fight an expression cross-fade. The
-     * micro-saccade is *held* while it is triggered, then released. */
+    /* Smooth 2-D glance & micro-saccade release. */
     s_look_dx += (s_look_dx_target - s_look_dx) * IDLE_FACE_LOOK_GAIN;
+    s_look_dy += (s_look_dy_target - s_look_dy) * IDLE_FACE_LOOK_GAIN;
     if (s_saccade_hold_ms == 0) {
-        s_saccade_dx = xfade_value(s_saccade_dx, 0.0f, 0.18f, 0.002f);
-        s_saccade_dy = xfade_value(s_saccade_dy, 0.0f, 0.18f, 0.002f);
+        s_saccade_dx = xfade_value(s_saccade_dx, 0.0f, 0.20f, 0.002f);
+        s_saccade_dy = xfade_value(s_saccade_dy, 0.0f, 0.20f, 0.002f);
     }
 
-    /*
-     * Per-eye saccade skew (1.2 batch 2): the two eyes land on a micro-target a
-     * few tens of milliseconds apart, so they are never perfectly synchronised.
-     *
-     * Implemented as a decaying offset on one eye rather than a second state
-     * machine: when the shared saccade fires, one eye gets a small extra offset
-     * that bleeds away over ~60 ms. Which eye lags is chosen at random each time,
-     * otherwise the same eye would always arrive late and that becomes the tell.
-     */
+    /* Per-eye saccade skew. */
     if (s_saccade_skew_ms > 0) {
         const float remain = (float)s_saccade_skew_ms / (float)IDLE_FACE_SACCADE_SKEW_MAX_MS;
         s_saccade_dx_eye[s_saccade_skew_eye] =
@@ -1393,6 +2236,8 @@ esp_err_t idle_face_tick(uint32_t now_ms)
             s_saccade_dy * IDLE_FACE_SACCADE_SKEW * remain;
         s_saccade_dx_eye[1 - s_saccade_skew_eye] = 0.0f;
         s_saccade_dy_eye[1 - s_saccade_skew_eye] = 0.0f;
+        const uint32_t step = (dt_ms < s_saccade_skew_ms) ? dt_ms : s_saccade_skew_ms;
+        s_saccade_skew_ms -= step;
     } else {
         s_saccade_dx_eye[0] = 0.0f;
         s_saccade_dy_eye[0] = 0.0f;
@@ -1400,20 +2245,12 @@ esp_err_t idle_face_tick(uint32_t now_ms)
         s_saccade_dy_eye[1] = 0.0f;
     }
 
-    /*
-     * Slow layers (1.1): drowsiness, head drift and pupil dilation.
-     *
-     * They share one property: they change over seconds to minutes, not frames,
-     * so they read as a living face rather than as an animation. All three are
-     * eased, so switching them off (an expression arrives) never snaps.
-     */
+    /* Slow drowsiness accumulation (skits do NOT reset it). */
     const bool neutral_face =
         state_allows_idle_antics(s_override_active ? s_override_state : s_state) &&
         !s_override_active;
 
     if (neutral_face) {
-        /* A spontaneous mood is fidgeting, not attention: it must NOT reset the
-         * drowsiness, otherwise the accumulation below would never get anywhere. */
         s_drowsy += (float)dt_ms / (float)IDLE_FACE_DROWSY_RISE_MS;
         if (s_drowsy > 1.0f) {
             s_drowsy = 1.0f;
@@ -1425,24 +2262,9 @@ esp_err_t idle_face_tick(uint32_t now_ms)
         }
     }
 
-    /*
-     * Drowsy nod (1.2 batch 2): the payoff of the drowsiness layer. Once the face
-     * is properly sleepy it occasionally loses the fight and the lids fall all the
-     * way shut before easing back up - something no blink can express, because a
-     * blink is fast and this is slow.
-     *
-     * Gated three ways so it stays an event rather than a rhythm: it needs high
-     * drowsiness, it re-arms on a long random interval, and each opportunity only
-     * fires with NOD_PCT probability. It also never interrupts a blink, a glance
-     * or a mood, and never runs during an expression.
-     */
-    if (s_saccade_skew_ms > 0) {
-        const uint32_t step = (dt_ms < s_saccade_skew_ms) ? dt_ms : s_saccade_skew_ms;
-        s_saccade_skew_ms -= step;
-    }
-
+    /* Drowsy nod once drowsiness is high. */
     if (!nod_running() && neutral_face && s_blink_until_ms == 0 && s_look_until_ms == 0 &&
-        !s_antic_active && !perk_running()) {
+        s_skit == SKIT_NONE && !perk_running()) {
         if (s_next_nod_ms == 0) {
             s_next_nod_ms = now_ms + rand_between(IDLE_FACE_NOD_MIN_MS, IDLE_FACE_NOD_MAX_MS);
         } else if ((int32_t)(now_ms - s_next_nod_ms) >= 0) {
@@ -1450,7 +2272,6 @@ esp_err_t idle_face_tick(uint32_t now_ms)
                 (esp_random() % 100u) < IDLE_FACE_NOD_PCT) {
                 s_nod_dur_ms = rand_between(IDLE_FACE_NOD_DUR_MIN_MS, IDLE_FACE_NOD_DUR_MAX_MS);
                 s_nod_from_ms = now_ms;
-                /* A nod owns the lids, so nothing may blink across it. */
                 s_blink_until_ms = 0;
                 schedule_next_blink(now_ms + s_nod_dur_ms + IDLE_FACE_BLINK_MIN_MS);
                 SYS_LOGD(TAG, "drowsy nod for %u ms (drowsy %u%%)",
@@ -1460,60 +2281,37 @@ esp_err_t idle_face_tick(uint32_t now_ms)
         }
     }
 
-    /* Two sines with an irrational frequency ratio: the pattern never repeats
-     * audibly, and the amplitude is small enough to read as head movement. It
-     * keeps running during a mood - it is the head, not the expression. */
+    /* Continuous gaze wander (two incommensurate Lissajous axes). */
     const float slow_s = (float)now_ms * 0.001f;
-    const float drift_gate = neutral_face ? 1.0f : 0.0f;
-    const float drift_x_want = IDLE_FACE_DRIFT_X_PX * drift_gate *
-                               (0.6f * sinf(slow_s * 0.31f) + 0.4f * sinf(slow_s * 0.17f));
-    const float drift_y_want = IDLE_FACE_DRIFT_Y_PX * drift_gate *
-                               (0.6f * sinf(slow_s * 0.23f) + 0.4f * sinf(slow_s * 0.13f));
-    s_drift_x = xfade_value(s_drift_x, drift_x_want, IDLE_FACE_DRIFT_GAIN, 0.01f);
-    s_drift_y = xfade_value(s_drift_y, drift_y_want, IDLE_FACE_DRIFT_GAIN, 0.01f);
-
-    /*
-     * Continuous gaze wander (1.2).
-     *
-     * The blink/glance/saccade layers are all *events*: between them the pupils
-     * are perfectly still, which is the one thing a real eye never is. This adds a
-     * slow two-axis Lissajous drift on top, so there is always a little motion.
-     * Frequencies are deliberately incommensurate (0.041 / 0.029 and 0.037 /
-     * 0.021 Hz) so the path never visibly closes.
-     *
-     * Eased rather than written directly, so switching it off (an expression
-     * arrives) or on again never snaps the pupils.
-     */
-    const float wander_gate = neutral_face ? 1.0f : 0.0f;
+    const float wander_gate = (neutral_face && s_skit == SKIT_NONE) ? 1.0f : 0.0f;
     const float wander_x_want =
-        IDLE_FACE_WANDER_X * wander_gate * (0.7f * sinf(slow_s * 0.26f) + 0.3f * sinf(slow_s * 0.41f));
+        IDLE_FACE_WANDER_X * wander_gate * (0.7f * sinf(slow_s * 0.32f) + 0.3f * sinf(slow_s * 0.51f));
     const float wander_y_want =
-        IDLE_FACE_WANDER_Y * wander_gate * (0.6f * sinf(slow_s * 0.19f) + 0.4f * sinf(slow_s * 0.33f));
-    s_wander_x = xfade_value(s_wander_x, wander_x_want, 0.06f, 0.002f);
-    s_wander_y = xfade_value(s_wander_y, wander_y_want, 0.06f, 0.002f);
+        IDLE_FACE_WANDER_Y * wander_gate * (0.6f * sinf(slow_s * 0.24f) + 0.4f * sinf(slow_s * 0.43f));
+    s_wander_x = xfade_value(s_wander_x, wander_x_want, 0.08f, 0.002f);
+    s_wander_y = xfade_value(s_wander_y, wander_y_want, 0.08f, 0.002f);
 
+    /* Pupil dilation walk. */
     if (s_next_dilate_ms == 0 || (int32_t)(now_ms - s_next_dilate_ms) >= 0) {
         if ((esp_random() & 1u) != 0u) {
             s_pupil_scale_target = IDLE_FACE_PUPIL_WIDE_MIN +
-                                   (float)rand_between(0, 90) / 1000.0f;
+                                   (float)rand_between(0, 110) / 1000.0f;
         } else {
             s_pupil_scale_target = IDLE_FACE_PUPIL_NARROW_MIN +
-                                   (float)rand_between(0, 60) / 1000.0f;
+                                   (float)rand_between(0, 70) / 1000.0f;
         }
         schedule_next_dilate(now_ms);
     }
     s_pupil_scale = xfade_value(s_pupil_scale, s_pupil_scale_target, IDLE_FACE_DILATE_GAIN, 0.001f);
 
-    /* Breathing runs on its own clock; the period is re-rolled every cycle so
-     * the rhythm never becomes a metronome. */
+    /* Organic breathing clock. */
     s_breath_ms += dt_ms;
     if (s_breath_ms >= s_breath_period_ms) {
         s_breath_ms = 0;
         schedule_breath(now_ms);
     }
 
-    /* SYNCING orbits its pupils; SPEAKING pulses the eye arcs, which is the
-     * mouth-free way of showing a talking rhythm. */
+    /* Phase clock for SYNCING orbit & SPEAKING rhythmic arcs. */
     float cycles_per_ms = 0.0f;
     if (want == IDLE_FACE_SYNCING) {
         cycles_per_ms = 1.0f / (float)IDLE_FACE_SYNC_PERIOD_MS;
@@ -1533,6 +2331,29 @@ esp_err_t idle_face_tick(uint32_t now_ms)
 /* Public state control                                                      */
 /* ------------------------------------------------------------------------ */
 
+static void reset_idle_layers(uint32_t now, bool first_skit)
+{
+    s_skit = SKIT_NONE;
+    s_drowsy = 0.0f;
+    s_blink_until_ms = 0;
+    s_look_until_ms = 0;
+    s_look_dx_target = 0.0f;
+    s_look_dy_target = 0.0f;
+    s_perk_from_ms = 0;
+    s_settle_from_ms = 0;
+    s_shake_from_ms = 0;
+    s_eye_lid[0] = 1.0f;
+    s_eye_lid[1] = 1.0f;
+    s_nod_from_ms = 0;
+    s_saccade_skew_ms = 0;
+    s_next_perk_ms = now + rand_between(IDLE_FACE_PERK_MIN_MS, IDLE_FACE_PERK_MAX_MS);
+    schedule_next_blink(now);
+    schedule_next_look(now);
+    schedule_next_saccade(now);
+    schedule_next_skit(now, first_skit);
+    schedule_next_dilate(now);
+}
+
 esp_err_t idle_face_set_state(idle_face_state_t state)
 {
     if (state >= IDLE_FACE_MAX) {
@@ -1544,32 +2365,14 @@ esp_err_t idle_face_set_state(idle_face_state_t state)
 
     s_override_active = false;
     s_state = state;
-
-    /* A new explicit expression cancels any pending blink/look/standby motion,
-     * ends a spontaneous mood and resets the drowsiness: this is activity. */
-    s_blink_until_ms = 0;
-    s_look_until_ms = 0;
-    s_look_dx_target = 0.0f;
     s_motion_active = false;
     s_wake_active = false;
-    s_antic_active = false;
-    s_drowsy = 0.0f;
-    /* 1.2 layers: a new expression takes the eyes, so drop any perk and lid
-     * settle (a perk mid-expression would widen an ERROR face) and put both lids
-     * back to neutral. The gaze wander eases to zero by itself via its gate. */
-    s_perk_from_ms = 0;
-    s_settle_from_ms = 0;
-    s_eye_lid[0] = 1.0f;
-    s_eye_lid[1] = 1.0f;
-    s_nod_from_ms = 0;
-    s_saccade_skew_ms = 0;
+
     const uint32_t now = now_ms32();
-    s_next_perk_ms = 0;
-    schedule_next_blink(now);
-    schedule_next_look(now);
-    schedule_next_saccade(now);
-    schedule_next_antic(now);
-    schedule_next_dilate(now);
+    reset_idle_layers(now, false);
+    if (state == IDLE_FACE_ERROR) {
+        s_shake_from_ms = now;
+    }
 
     SYS_LOGD(TAG, "state -> %d", (int)state);
     (void)sys_event_post_to(IDLE_FACE_EVENT, IDLE_FACE_EVENT_STATE_CHANGED,
@@ -1594,14 +2397,12 @@ esp_err_t idle_face_express(idle_face_state_t state, uint32_t duration_ms)
     if (!s_override_active) {
         s_state_before_override = s_state;
     }
+    const uint32_t now = now_ms32();
     s_override_active = true;
     s_override_state = state;
-    s_override_until_ms = now_ms32() + duration_ms;
+    s_override_until_ms = now + duration_ms;
 
-    /* Something real is happening: drop the mood and the drowsiness so the
-     * expression is not shown through half-closed, tired eyes. The 1.2 layers go
-     * with them - a perk or a lid settle must not deform an expression. */
-    s_antic_active = false;
+    s_skit = SKIT_NONE;
     s_drowsy = 0.0f;
     s_perk_from_ms = 0;
     s_settle_from_ms = 0;
@@ -1609,25 +2410,17 @@ esp_err_t idle_face_express(idle_face_state_t state, uint32_t duration_ms)
     s_eye_lid[1] = 1.0f;
     s_nod_from_ms = 0;
     s_saccade_skew_ms = 0;
+    if (state == IDLE_FACE_ERROR) {
+        s_shake_from_ms = now;
+    }
 
     (void)sys_event_post_to(IDLE_FACE_EVENT, IDLE_FACE_EVENT_STATE_CHANGED,
                             &state, sizeof(state));
     return ESP_OK;
 }
 
-/**
- * Fall asleep: only from a neutral face, and never on top of an active
- * notification expression. The eyes ease shut over IDLE_FACE_SLEEP_MS and stay
- * half closed (the SLEEPY pose) for as long as the standby screen is up.
- *
- * Called by the idle page's on_show, which happens on the first creation and on
- * every wake-to-standby cycle.
- */
 esp_err_t idle_face_standby_enter(void)
 {
-    /* Only from a neutral face: a live notification expression (WiFi failed,
-     * syncing, AI thinking) must not be buried under the sleep pose. An expression
-     * that has already timed out does not count - see override_expire_due(). */
     override_expire_due(now_ms32());
     if (s_state != IDLE_FACE_NORMAL || s_override_active) {
         SYS_LOGD(TAG, "standby enter refused (state=%d override=%d)", (int)s_state,
@@ -1637,73 +2430,21 @@ esp_err_t idle_face_standby_enter(void)
 
     const uint32_t now = now_ms32();
     s_override_active = false;
-    /*
-     * Stay AWAKE in standby.
-     *
-     * The first revision of this feature eased the eyes shut into the SLEEPY pose
-     * and held them there for the whole standby period. That suppressed blinking,
-     * glancing and saccades - i.e. it made the standby screen *less* animated,
-     * while the request was to enrich it. So the face keeps its live NORMAL
-     * parameters and all of the new motion keeps running.
-     *
-     * To get the sleeping face instead, change all three together:
-     *   s_state = IDLE_FACE_SLEEPY;
-     *   begin_motion(now, IDLE_FACE_SLEEP_MS, 1.0f, 0.0f);
-     *   s_current = *params_for(IDLE_FACE_SLEEPY);
-     * (s_current must be moved too, otherwise the cross-fade fights the envelope.)
-     */
     s_wake_active = false;
-    /* A constant 1.0 envelope: no visual effect, but it keeps the motion machinery
-     * exercised (and keeps begin_motion() referenced). */
     begin_motion(now, IDLE_FACE_SLEEP_MS, 1.0f, 1.0f);
 
-    /* Standby is the one place the long-term behaviour matters, so make sure the
-     * playbook starts from scratch: alert, no leftover mood, first blink, glance
-     * and mood scheduled from now. Drowsiness then builds up on its own over the
-     * next couple of minutes (see the slow layers in idle_face_tick). */
-    s_drowsy = 0.0f;
-    s_antic_active = false;
-    /* 1.2 layers restart from neutral as well, so the standby screen always opens
-     * on the same clean face. */
-    s_perk_from_ms = 0;
-    s_settle_from_ms = 0;
-    s_eye_lid[0] = 1.0f;
-    s_eye_lid[1] = 1.0f;
-    s_nod_from_ms = 0;
-    s_saccade_skew_ms = 0;
-    s_next_perk_ms = now + rand_between(IDLE_FACE_PERK_MIN_MS, IDLE_FACE_PERK_MAX_MS);
     s_wander_x = 0.0f;
     s_wander_y = 0.0f;
-    schedule_next_blink(now);
-    schedule_next_look(now);
-    schedule_next_saccade(now);
-    schedule_next_antic(now);
-    schedule_next_dilate(now);
+    reset_idle_layers(now, true);
 
     (void)sys_event_post_to(IDLE_FACE_EVENT, IDLE_FACE_EVENT_STATE_CHANGED,
                             &s_state, sizeof(s_state));
-    SYS_LOGD(TAG, "standby enter (face stays awake)");
+    SYS_LOGD(TAG, "standby enter (live expressive face)");
     return ESP_OK;
 }
 
-/**
- * Wake up: the eyes widen briefly and settle back.
- *
- * Called by the idle page's on_hide, i.e. the moment the standby screen is left.
- * ui_core keeps the outgoing page visible for UI_PAGE_ANIM_OUT_MS (240 ms) while
- * it cross-fades to the next page, and that window is exactly what makes this
- * animation visible - the page used to be hidden in the same frame, which cut
- * the whole sequence off before a single frame of it could be rendered.
- *
- * The overshoot peak therefore sits at ~200 ms (see IDLE_FACE_WAKE_MS), i.e.
- * inside the visible window.
- */
 esp_err_t idle_face_standby_exit(void)
 {
-    /* A notification/AI expression is on screen: it owns the face and must not be
-     * replaced by a yawn. (Standby itself no longer uses the SLEEPY pose, so there
-     * is no pose to check for - see idle_face_standby_enter().) A stale override
-     * does not count here either. */
     override_expire_due(now_ms32());
     if (s_override_active) {
         return ESP_ERR_INVALID_STATE;
@@ -1714,28 +2455,9 @@ esp_err_t idle_face_standby_exit(void)
     s_wake_active = true;
     s_motion_active = false;
 
-    /* Waking up wipes out the drowsiness and the current mood: the user is back.
-     * The 1.2 layers are cleared too so the wake overshoot is the only thing
-     * moving the eyelids at that moment. */
-    s_drowsy = 0.0f;
-    s_antic_active = false;
-    s_blink_until_ms = 0;
-    s_look_until_ms = 0;
-    s_look_dx_target = 0.0f;
-    s_perk_from_ms = 0;
-    s_settle_from_ms = 0;
-    s_eye_lid[0] = 1.0f;
-    s_eye_lid[1] = 1.0f;
-    s_nod_from_ms = 0;
-    s_saccade_skew_ms = 0;
-    s_next_perk_ms = 0;
-
     s_state = IDLE_FACE_NORMAL;
+    reset_idle_layers(now, false);
     schedule_next_blink(now + IDLE_FACE_WAKE_MS);
-    schedule_next_look(now);
-    schedule_next_saccade(now);
-    schedule_next_antic(now);
-    schedule_next_dilate(now);
 
     (void)sys_event_post_to(IDLE_FACE_EVENT, IDLE_FACE_EVENT_STATE_CHANGED,
                             &s_state, sizeof(s_state));
@@ -1754,10 +2476,9 @@ bool idle_face_is_attached(void)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Construction                                                              */
+/* Construction (all objects created once, zero runtime allocation)          */
 /* ------------------------------------------------------------------------ */
 
-/** Build the two X strokes of one eye and return them through @p out. */
 static esp_err_t build_cross_lines(lv_obj_t *parent, lv_obj_t *out[2],
                                    lv_point_precise_t points[2][2])
 {
@@ -1781,17 +2502,92 @@ static esp_err_t build_cross_lines(lv_obj_t *parent, lv_obj_t *out[2],
         lv_obj_set_style_line_color(out[k], UI_COLOR_IDLE_FG, 0);
         lv_obj_set_style_line_width(out[k], CONFIG_TODOHELPER_IDLE_LINE_WIDTH, 0);
         lv_obj_set_style_line_rounded(out[k], true, 0);
-        lv_obj_set_style_line_opa(out[k], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_line_opa(out[k], LV_OPA_COVER, 0);
+        lv_obj_add_flag(out[k], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(out[k], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(out[k], LV_OBJ_FLAG_CLICKABLE);
         lv_obj_align(out[k], LV_ALIGN_CENTER, 0, 0);
     }
     return ESP_OK;
 }
 
-/**
- * Point storage for lv_line must outlive the call, hence file scope.
- * Index 0/1 = left/right eye, then stroke, then the two endpoints.
- */
-static lv_point_precise_t s_cross_points[2][2][2];
+static esp_err_t build_props(lv_obj_t *canvas)
+{
+    const int32_t brow_lw = (CONFIG_TODOHELPER_IDLE_LINE_WIDTH > 2)
+                                ? (CONFIG_TODOHELPER_IDLE_LINE_WIDTH - 2)
+                                : CONFIG_TODOHELPER_IDLE_LINE_WIDTH;
+
+    /* 1. Two curved 3-point white eyebrows */
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = lv_line_create(canvas);
+        if (b == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        lv_obj_set_size(b, IDLE_FACE_BROW_BOX_W, IDLE_FACE_BROW_BOX_H);
+        lv_obj_set_style_line_color(b, UI_COLOR_IDLE_FG, 0);
+        lv_obj_set_style_line_width(b, brow_lw, 0);
+        lv_obj_set_style_line_rounded(b, true, 0);
+        lv_obj_set_style_line_opa(b, 150, 0);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        s_face.brow[i] = b;
+    }
+
+    /* 2. Three 4-point twinkling white star sparkles (2 crossed strokes each) */
+    for (int s = 0; s < IDLE_FACE_SPARKLE_CNT; s++) {
+        for (int k = 0; k < 2; k++) {
+            lv_obj_t *ln = lv_line_create(canvas);
+            if (ln == NULL) {
+                return ESP_ERR_NO_MEM;
+            }
+            lv_obj_set_size(ln, IDLE_FACE_SPARKLE_BOX, IDLE_FACE_SPARKLE_BOX);
+            lv_obj_set_style_line_color(ln, UI_COLOR_IDLE_FG, 0);
+            lv_obj_set_style_line_width(ln, 4, 0);
+            lv_obj_set_style_line_rounded(ln, true, 0);
+            lv_obj_set_style_line_opa(ln, LV_OPA_TRANSP, 0);
+            lv_obj_add_flag(ln, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(ln, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+            s_face.sparkle[s][k] = ln;
+        }
+    }
+
+    /* 3. Two floating vector Z glyphs (4-point polylines, zero font overhead) */
+    for (int z = 0; z < IDLE_FACE_ZZZ_CNT; z++) {
+        lv_obj_t *ln = lv_line_create(canvas);
+        if (ln == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        lv_obj_set_size(ln, IDLE_FACE_ZZZ_BOX_W, IDLE_FACE_ZZZ_BOX_H);
+        lv_obj_set_style_line_color(ln, UI_COLOR_IDLE_FG, 0);
+        lv_obj_set_style_line_width(ln, 4, 0);
+        lv_obj_set_style_line_rounded(ln, true, 0);
+        lv_obj_set_style_line_opa(ln, LV_OPA_TRANSP, 0);
+        lv_obj_add_flag(ln, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(ln, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+        s_face.zzz[z] = ln;
+    }
+
+    /* 4. Three glowing circular motes (firefly + comet trail / curiosity dots) */
+    for (int m = 0; m < IDLE_FACE_MOTE_CNT; m++) {
+        lv_obj_t *dot = lv_obj_create(canvas);
+        if (dot == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        lv_obj_remove_style_all(dot);
+        lv_obj_set_size(dot, 10, 10);
+        lv_obj_set_style_bg_color(dot, UI_COLOR_IDLE_FG, 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+        s_face.mote[m] = dot;
+    }
+
+    return ESP_OK;
+}
 
 esp_err_t idle_face_attach(lv_obj_t *parent)
 {
@@ -1802,7 +2598,6 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
         return ESP_OK;
     }
 
-    /* Full-bleed black background (requirement 11.1). */
     lv_obj_set_style_pad_all(parent, 0, 0);
     lv_obj_set_style_bg_color(parent, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, 0);
@@ -1819,7 +2614,6 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
     lv_obj_remove_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
 
     for (int i = 0; i < 2; i++) {
-        /* Outline-only object: a white ellipse drawn with the border. */
         s_face.eye[i] = lv_obj_create(canvas);
         if (s_face.eye[i] == NULL) {
             return ESP_ERR_NO_MEM;
@@ -1835,7 +2629,6 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
         lv_obj_remove_flag(s_face.eye[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(s_face.eye[i], LV_OBJ_FLAG_CLICKABLE);
 
-        /* Pupil, a child of the eye so it moves with it. */
         s_face.pupil[i] = lv_obj_create(s_face.eye[i]);
         if (s_face.pupil[i] == NULL) {
             return ESP_ERR_NO_MEM;
@@ -1847,56 +2640,42 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
         lv_obj_remove_flag(s_face.pupil[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(s_face.pupil[i], LV_OBJ_FLAG_CLICKABLE);
 
-        /* X strokes live on the canvas, aligned with the eye box. */
         if (build_cross_lines(canvas, s_face.cross[i], s_cross_points[i]) != ESP_OK) {
             return ESP_ERR_NO_MEM;
         }
-        for (int k = 0; k < 2; k++) {
-            lv_obj_align(s_face.cross[i][k], LV_ALIGN_CENTER,
-                         (i == 0) ? -(int32_t)(s_eye_gap / 2 + s_eye_base_w / 2)
-                                  : (int32_t)(s_eye_gap / 2 + s_eye_base_w / 2),
-                         0);
-        }
+    }
+
+    if (build_props(canvas) != ESP_OK) {
+        return ESP_ERR_NO_MEM;
     }
 
     s_face.container = canvas;
     s_attached = true;
 
-    /* Fresh objects: the cached "last written" values belong to the previous
-     * ones, so forget them and let the next tick write everything once. */
     memset(s_style_cache, 0, sizeof(s_style_cache));
+    memset(s_brow_cache, 0, sizeof(s_brow_cache));
+    memset(s_sparkle_cache, 0, sizeof(s_sparkle_cache));
+    memset(s_zzz_cache, 0, sizeof(s_zzz_cache));
+    memset(s_mote_cache, 0, sizeof(s_mote_cache));
 
-    /* Start from the current state without a visible jump. */
     s_current = *params_for(s_state);
     s_current.arc = 0.0f;
     s_current.cross = 0.0f;
     s_xfade.target = s_state;
+
     const uint32_t now = now_ms32();
     s_breath_period_ms = rand_between(IDLE_FACE_BREATH_MIN_MS, IDLE_FACE_BREATH_MAX_MS);
-    /* Start the breath at a random point of its cycle. */
     s_breath_ms = rand_between(0, s_breath_period_ms);
     s_phase = (float)rand_between(0, 1000) / 1000.0f;
-    schedule_next_blink(now);
-    schedule_next_look(now);
-    schedule_next_saccade(now);
-    /* Seed the long-term clocks too, so the face is fully alive even before the
-     * first standby_enter() (which re-seeds them anyway). */
-    schedule_next_antic(now);
-    schedule_next_dilate(now);
+    reset_idle_layers(now, true);
     apply_params(now);
 
-    /*
-     * The animator starts running right away: the page that owns the face
-     * pauses it again as soon as the face leaves the screen (see
-     * face_animator_set_running()), and a face attached directly into another
-     * page has no such hook and must keep breathing.
-     */
     s_face.timer = lv_timer_create(face_timer_cb, IDLE_FACE_TICK_MS, NULL);
     if (s_face.timer == NULL) {
         SYS_LOGW(TAG, "animator timer unavailable");
     }
 
-    SYS_LOGI(TAG, "idle face attached (%ux%u eyes, gap %u)",
+    SYS_LOGI(TAG, "idle face attached (%ux%u eyes, gap %u, 10 playful skits)",
              (unsigned)s_eye_base_w, (unsigned)s_eye_base_h, (unsigned)s_eye_gap);
     return ESP_OK;
 }
@@ -1910,40 +2689,16 @@ static esp_err_t idle_page_create(lv_obj_t *parent)
     return idle_face_attach(parent);
 }
 
-/** Entering the standby screen: the face falls asleep. */
 static esp_err_t idle_page_on_show(void)
 {
-    /*
-     * The standby screen is on display now, so the animator may run again.
-     *
-     * It is resumed *before* standby_enter() on purpose: a live notification
-     * expression makes standby_enter() refuse, and that expression still has
-     * to be animated - the face is on screen either way.
-     */
     face_animator_set_running(true);
-
-    /* Not a neutral face (an expression is live): keep it displayed as is. */
     (void)idle_face_standby_enter();
     return ESP_OK;
 }
 
-/** Leaving the standby screen: the face wakes up. */
 static esp_err_t idle_page_on_hide(void)
 {
     const esp_err_t err = idle_face_standby_exit();
-
-    /*
-     * The page is on its way out (ui_core swaps pages in a single frame), so
-     * the animator has nothing left to draw. Stopping it here is what keeps
-     * the LVGL task from being woken 30 times a second for a face nobody can
-     * see.
-     *
-     * The wake envelope set up by standby_exit() therefore never gets a frame.
-     * That is not a regression: the page switch is an atomic same-frame swap
-     * (see the note in idle_face.h), so the envelope was never rendered
-     * anyway. It is cleared by the next standby_enter(), so nothing is left
-     * half applied.
-     */
     face_animator_set_running(false);
     return err;
 }
@@ -1965,7 +2720,6 @@ esp_err_t idle_face_init(void)
 {
     esp_err_t err = ui_page_register(&s_idle_page, 1);
     if (err == ESP_ERR_INVALID_STATE) {
-        /* Already registered by a previous init: harmless. */
         err = ESP_OK;
     }
     if (err != ESP_OK) {
@@ -1973,8 +2727,6 @@ esp_err_t idle_face_init(void)
         return err;
     }
 
-    /* Subscribe at boot, not at attach: the page is created lazily on the first
-     * idle timeout, but the target expression must already be live by then. */
     static bool subscribed;
     if (!subscribed) {
         if (sys_notify_subscribe(notify_handler, NULL, NULL) == ESP_OK) {
@@ -1984,7 +2736,8 @@ esp_err_t idle_face_init(void)
         }
     }
 
-    SYS_LOGI(TAG, "ready (%d states, %u triggers)", IDLE_FACE_MAX,
-             (unsigned)(sizeof(s_triggers) / sizeof(s_triggers[0])));
+    SYS_LOGI(TAG, "ready (%d states, %u triggers, %d skits)", IDLE_FACE_MAX,
+             (unsigned)(sizeof(s_triggers) / sizeof(s_triggers[0])),
+             (int)(SKIT_MAX - 1));
     return ESP_OK;
 }
