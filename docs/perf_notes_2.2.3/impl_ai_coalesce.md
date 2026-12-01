@@ -1,0 +1,5 @@
+- ai_stream_chunk_cb no longer posts per delta: handle_sse_line -> stream_post() batches into ctx->pending[512].
+- Post when pending >= 32 chars, OR >= 40 ms since last post, OR delta ends with 。！？；\n or ". "; first delta posts immediately (last_post_ms==0).
+- Single flush point in ai_perform after esp_http_client_perform (covers success/[DONE]/error/abort) + on [DONE]; tail bytes preserved so UI == ctx->full == history.
+- No locks: pending is private to the streaming ctx, callbacks serialized on th_ai. Non-stream path untouched.
+- Risk: abort flush may deliver one final chunk before AI_EVENT_ERROR (UI should tolerate chunk-after-error).

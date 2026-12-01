@@ -119,6 +119,11 @@ static uint32_t s_last_scroll_ms;
  */
 static bool s_stream_active;
 
+/** 流式文本有没刷到控件上（40 ms 节流用）。 */
+static bool s_stream_dirty;
+/** 节流定时器：只在推送过程中跑，回答结束就暂停。 */
+static lv_timer_t *s_stream_timer;
+
 /** Create one empty bubble; *out_label receives its label. */
 static lv_obj_t *bubble_create(bool from_user, lv_obj_t **out_label)
 {
@@ -339,6 +344,71 @@ static void bubbles_build(void)
     }
 }
 
+/** 这一块是不是句末（。！？；或换行）：句末立刻出字，读起来才连贯。 */
+static bool chunk_ends_sentence(const char *chunk)
+{
+    const size_t len = strlen(chunk);
+    if (len == 0u) {
+        return false;
+    }
+    if (chunk[len - 1u] == '\n') {
+        return true;
+    }
+    if (len >= 2u && chunk[len - 2u] == '.' && chunk[len - 1u] == ' ') {
+        return true;
+    }
+    if (len >= 3u) {
+        /*
+         * 必须比完整的三字节序列，不能只看尾字节：0x81/0x82/0x9F/0x9B 也是
+         * 普通汉字/全角字符的尾字节（约 6% 的字符），只看尾字节会把大半
+         * 流式块误判成句末，节流就形同虚设。
+         */
+        const unsigned char *p = (const unsigned char *)chunk + len - 3u;
+        if (p[0] == 0xE3 && p[1] == 0x80 && p[2] == 0x82) {   /* 。U+3002 */
+            return true;
+        }
+        if (p[0] == 0xEF && p[1] == 0xBC &&
+            (p[2] == 0x81 || p[2] == 0x9F || p[2] == 0x9B)) { /* ！？； */
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 把攒着的流式文本刷到控件上（40 ms 节流的那一次「真正的活儿」）。
+ *
+ * stream_chunk() 每秒可能来几十块，控件树却每秒只被摸一次：字数一样，
+ * 重建/排版/滚动的次数少了一个数量级。
+ */
+static void stream_flush(void)
+{
+    if (!s_stream_dirty || !s_visible || s_scroll == NULL) {
+        return;
+    }
+    s_stream_dirty = false;
+
+    if (s_stream_bubble == NULL) {
+        s_stream_bubble = bubble_create(false, &s_stream_label);
+        if (s_stream_bubble == NULL) {
+            /* 建不出气泡：文本留在 s_stream_text 里，等下一个气泡。 */
+            return;
+        }
+    }
+
+    /* set_text_static: the label borrows our buffer, so a growing answer does not
+     * re-allocate on every chunk. */
+    lv_label_set_text_static(s_stream_label, s_stream_text);
+    bubble_trim();
+    bubble_scroll_to(s_stream_bubble, true);
+}
+
+static void stream_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    stream_flush();
+}
+
 /**
  * Append a streamed chunk to the reply bubble, creating it on the first chunk.
  *
@@ -353,6 +423,8 @@ static void stream_chunk(const char *chunk)
         return;
     }
 
+    const char *const chunk_start = chunk;
+
     if (!s_stream_active) {
         /* 第一块：一段新的回答。 */
         s_stream_active = true;
@@ -361,50 +433,74 @@ static void stream_chunk(const char *chunk)
         s_stream_bubble = NULL;
     }
 
+    /* 第一块（或刚换了气泡）要立刻出字，其余交给 40 ms 节流。 */
+    bool refresh_now = (s_stream_len == 0u);
+
     size_t n = strlen(chunk);
-    if (n > sizeof(s_stream_text) - 1u - s_stream_len) {
-        n = sizeof(s_stream_text) - 1u - s_stream_len;
-        if (n == 0u) {
-            /* Buffer full: start a fresh bubble so the tail is not lost.
-             * 页面不在屏幕上时没有气泡可开，这段文字就截断在这里。 */
-            if (s_visible) {
-                s_stream_bubble = bubble_create(false, &s_stream_label);
-                s_stream_len = 0;
-                s_stream_text[0] = '\0';
-                n = strlen(chunk);
-                if (n > sizeof(s_stream_text) - 1u) {
-                    n = sizeof(s_stream_text) - 1u;
-                }
+    while (n > 0u) {
+        const size_t room = sizeof(s_stream_text) - 1u - s_stream_len;
+        if (room == 0u) {
+            /*
+             * Buffer full: freeze the old bubble and start a new one so the tail
+             * is not lost. The bubble's label borrows s_stream_text, so copy the
+             * text in first - otherwise reusing the buffer would blank it (the
+             * v1.13.2 "reply turns empty" bug, same as stream_finish()).
+             */
+            stream_flush();
+            if (!s_visible) {
+                /* 页面不在屏幕上：没有气泡可开，剩下的文字只能截断（与旧行为一致）。 */
+                break;
             }
+            if (s_stream_label != NULL) {
+                lv_label_set_text(s_stream_label, s_stream_text);
+            }
+            s_stream_bubble = bubble_create(false, &s_stream_label);
+            if (s_stream_bubble == NULL) {
+                break;
+            }
+            s_stream_len = 0u;
+            s_stream_text[0] = '\0';
+            refresh_now = true;
+            continue;
         }
+
+        const size_t take = (n < room) ? n : room;
+        memcpy(&s_stream_text[s_stream_len], chunk, take);
+        s_stream_len += take;
+        s_stream_text[s_stream_len] = '\0';
+        chunk += take;
+        n -= take;
     }
-    memcpy(&s_stream_text[s_stream_len], chunk, n);
-    s_stream_len += n;
-    s_stream_text[s_stream_len] = '\0';
+
+    /* 活口交给 stream_flush()：这里只标脏（40 ms 节流的入口）。 */
+    s_stream_dirty = true;
 
     if (!s_visible) {
-        /* 页面不在屏幕上：文本攒着，回来的时候再建气泡。 */
+        /* 页面不在屏幕上：只攒文本，不碰控件（铁律四），回来时再建气泡。 */
         return;
     }
 
-    if (s_stream_bubble == NULL) {
-        s_stream_bubble = bubble_create(false, &s_stream_label);
-        if (s_stream_bubble == NULL) {
-            /* 建不出气泡：这段文本先攒着，等下一个气泡（或者页面回来时）。 */
-            return;
-        }
+    if (s_stream_timer != NULL) {
+        lv_timer_resume(s_stream_timer);
     }
 
-    /* set_text_static: the label borrows our buffer, so a growing answer does not
-     * re-allocate on every chunk. */
-    lv_label_set_text_static(s_stream_label, s_stream_text);
-    bubble_trim();
-    bubble_scroll_to(s_stream_bubble, true);
+    /* 第一块和句末立刻出字，其余等定时刷。 */
+    if (!refresh_now && !chunk_ends_sentence(chunk_start)) {
+        return;
+    }
+
+    stream_flush();
 }
 
 /** End the current streamed bubble (reply finished, failed, or a new question). */
 static void stream_finish(void)
 {
+    /* 先把最后攒着的一块刷出去：漏掉这一刷，末尾就少几个字。 */
+    stream_flush();
+    if (s_stream_timer != NULL) {
+        lv_timer_pause(s_stream_timer);
+    }
+
     /*
      * Freeze the text into the label before the buffer is cleared.
      *
@@ -829,6 +925,14 @@ static esp_err_t ai_chat_create(lv_obj_t *parent)
         lv_obj_add_event_cb(btn, buttons[i].cb, LV_EVENT_CLICKED, NULL);
     }
 
+    /* 流式刷新的节流定时器：只建一次，空闲时暂停，有脏数据才 resume。 */
+    if (s_stream_timer == NULL) {
+        s_stream_timer = lv_timer_create(stream_timer_cb, 40, NULL);
+        if (s_stream_timer != NULL) {
+            lv_timer_pause(s_stream_timer);
+        }
+    }
+
     render_state();
 
     (void)ui_event_bind(AI_EVENT, AI_EVENT_STATE_CHANGED, UI_PAGE_AI_CHAT, sizeof(ai_state_t));
@@ -868,6 +972,11 @@ static esp_err_t ai_chat_on_show(void)
         lv_obj_scroll_to_y(s_scroll, s_scroll_y, LV_ANIM_OFF);
     }
 
+    /* 隐藏期间攒下的流式文本：回页时补一次，别等下一块数据才出字。 */
+    if (s_stream_dirty && s_stream_active) {
+        stream_flush();
+    }
+
     render_state();
     return ESP_OK;
 }
@@ -888,6 +997,11 @@ static esp_err_t ai_chat_on_hide(void)
     }
 
     bubbles_clear();
+
+    /* 隐藏期间没有任何控件可刷，节流定时器没有意义：暂停，免得每秒 25 次空转。 */
+    if (s_stream_timer != NULL) {
+        lv_timer_pause(s_stream_timer);
+    }
 
     /* 输入浮层挂在 lv_layer_top() 上，不属于本页：页面切走时必须收掉，
      * 否则它会盖在下一个页面上（而且永远不释放）。 */
@@ -933,7 +1047,10 @@ static esp_err_t ai_chat_on_event(int32_t event_id, void *data)
     default:
         break;
     }
-    render_state();
+    /* 隐藏时状态行不在屏幕上，重建它只是白花 CPU。 */
+    if (s_visible) {
+        render_state();
+    }
     return ESP_OK;
 }
 

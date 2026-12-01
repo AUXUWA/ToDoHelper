@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -418,7 +419,87 @@ typedef struct {
     size_t line_len;
     char *full;
     size_t full_len;
+    /** Coalesced UI delta. The UI thread re-lays-out the growing label per
+     *  event, so per-delta posts are batched by size / time / terminator.
+     *  pending is private to the streaming path (callbacks are serialized on
+     *  th_ai), so no extra lock is needed. */
+    char pending[256];
+    size_t pending_len;
+    int64_t last_post_ms;
 } ai_stream_ctx_t;
+
+#define AI_STREAM_COALESCE_CHARS 32
+#define AI_STREAM_COALESCE_MS    40
+
+/** UTF-8 sentence terminator: 。！？；\n or ". " - a natural cue to flush. */
+static bool stream_is_terminator(const char *text)
+{
+    const size_t n = strlen(text);
+    if (n == 0) {
+        return false;
+    }
+    if (text[n - 1] == '\n') {
+        return true;
+    }
+    if (n >= 2 && text[n - 2] == '.' && text[n - 1] == ' ') {
+        return true;
+    }
+    if (n >= 3) {
+        const unsigned char *p = (const unsigned char *)text + n - 3;
+        /* 。U+3002 = E3 80 82；！U+FF01 / ？U+FF1F / ；U+FF1B = EF BC 81/9F/9B */
+        if (p[0] == 0xE3 && p[1] == 0x80 && p[2] == 0x82) {
+            return true;
+        }
+        if (p[0] == 0xEF && p[1] == 0xBC &&
+            (p[2] == 0x81 || p[2] == 0x9F || p[2] == 0x9B)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Hand the coalesced tail to the UI (if any). */
+static void stream_flush(ai_stream_ctx_t *ctx)
+{
+    if (ctx->pending_len == 0) {
+        return;
+    }
+    ctx->pending[ctx->pending_len] = '\0';
+    if (ctx->on_chunk != NULL) {
+        (void)ctx->on_chunk(ctx->pending, ctx->chunk_arg);
+    }
+    ctx->pending_len = 0;
+    ctx->last_post_ms = esp_timer_get_time() / 1000;
+}
+
+/** Queue one delta for the UI and post it once the window closes. */
+static void stream_post(ai_stream_ctx_t *ctx, const char *text)
+{
+    const size_t add = strlen(text);
+
+    if (ctx->pending_len + add + 1 > sizeof(ctx->pending)) {
+        stream_flush(ctx);
+    }
+    if (add + 1 > sizeof(ctx->pending)) {
+        /* Single oversized delta: pass it straight through. */
+        if (ctx->on_chunk != NULL) {
+            (void)ctx->on_chunk(text, ctx->chunk_arg);
+        }
+        ctx->last_post_ms = esp_timer_get_time() / 1000;
+        return;
+    }
+
+    memcpy(ctx->pending + ctx->pending_len, text, add);
+    ctx->pending_len += add;
+
+    const int64_t now = esp_timer_get_time() / 1000;
+    const bool first = (ctx->last_post_ms == 0); /* keep first-token latency */
+    if (first || ctx->pending_len >= AI_STREAM_COALESCE_CHARS ||
+        now - ctx->last_post_ms >= AI_STREAM_COALESCE_MS ||
+        stream_is_terminator(text)) {
+        stream_flush(ctx);
+    }
+}
 
 static void stream_append(ai_stream_ctx_t *ctx, const char *text)
 {
@@ -451,6 +532,7 @@ static void handle_sse_line(ai_stream_ctx_t *ctx, const char *line)
         return;
     }
     if (strcmp(payload, "[DONE]") == 0) {
+        stream_flush(ctx);
         return;
     }
 
@@ -469,7 +551,7 @@ static void handle_sse_line(ai_stream_ctx_t *ctx, const char *line)
     if (cJSON_IsString(content) && content->valuestring[0] != '\0') {
         stream_append(ctx, content->valuestring);
         if (ctx->on_chunk != NULL) {
-            (void)ctx->on_chunk(content->valuestring, ctx->chunk_arg);
+            stream_post(ctx, content->valuestring);
         }
     }
     cJSON_Delete(root);
@@ -571,6 +653,13 @@ static esp_err_t ai_perform(const char *body_json, bool stream, ai_chunk_cb_t on
     const esp_err_t err = esp_http_client_perform(client);
     const int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+
+    /* Stream end (normal, [DONE], error or abort): flush the coalesced tail so
+     * the UI ends up with exactly the bytes stream_append() has been fed.
+     * ctx.full / history are untouched by coalescing. */
+    if (stream) {
+        stream_flush(&ctx);
+    }
 
     if (s_abort) {
         free(ctx.body.buf);

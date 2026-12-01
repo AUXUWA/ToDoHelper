@@ -921,9 +921,11 @@ static void apply_params(uint32_t now)
             }
             line_style_apply(line, cache, k, cross_mode ? LV_OPA_COVER : LV_OPA_TRANSP, border);
             /* 两条线共用偏移，但位置缓存必须分别记：第一趟写过 k=0 之后，
-             * 第二趟若共用一份缓存就会把 k=1 的 align 一起跳过。 */
-            if (!cache->valid || cache->line_ax[k] != eye_x + face_x ||
-                cache->line_ay[k] != face_y) {
+             * 第二趟若共用一份缓存就会把 k=1 的 align 一起跳过。
+             * 不可见时（只在 ERROR 表情才显示）不必跟随眼睛移动重新对齐：
+             * 每帧 4 次 align 会白白把 4 个对象标记为脏，而画面上看不到。 */
+            if (cross_mode && (!cache->valid || cache->line_ax[k] != eye_x + face_x ||
+                               cache->line_ay[k] != face_y)) {
                 cache->line_ax[k] = eye_x + face_x;
                 cache->line_ay[k] = face_y;
                 lv_obj_align(line, LV_ALIGN_CENTER, cache->line_ax[k], cache->line_ay[k]);

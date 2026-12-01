@@ -399,8 +399,31 @@ static void ready_handler(void *arg, esp_event_base_t base, int32_t id, void *da
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     const size_t len = (size_t)(index_html_end - index_html_start);
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
+
+    /*
+     * ETag = a prefix of the running app's ELF SHA-256
+     * (CONFIG_APP_RETRIEVE_LEN_ELF_SHA controls how many hex chars are kept).
+     *
+     * The page is 168 KB and is embedded in the app image, so it changes exactly
+     * when the firmware changes; that hash is therefore a perfect validator with
+     * no bookkeeping. Keep "no-cache": it means "revalidate before reuse", which
+     * lets a browser answer its next load with a 304 (a few hundred bytes)
+     * instead of the whole body. Switching to max-age would instead strand the
+     * WebView on the old page after an OTA.
+     */
+    char etag[72];
+    snprintf(etag, sizeof(etag), "\"%s\"", esp_app_get_elf_sha256_str());
+    httpd_resp_set_hdr(req, "ETag", etag);
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+
+    char inm[96];
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        (strstr(inm, etag) != NULL || strcmp(inm, "*") == 0)) {
+        httpd_resp_set_status(req, "304 Not Modified");
+        return httpd_resp_send(req, NULL, 0);
+    }
+
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, (const char *)index_html_start, len);
 }
 
@@ -454,52 +477,49 @@ static esp_err_t device_info_get_handler(httpd_req_t *req)
 
 static esp_err_t device_status_get_handler(httpd_req_t *req)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return http_reply_esp_error(req, ESP_ERR_NO_MEM, "device status");
-    }
-
     sys_status_t st;
     (void)sys_status_get(&st);
 
-    cJSON_AddNumberToObject(root, "uptime_s", (double)(sys_time_ms() / 1000));
-    cJSON_AddNumberToObject(root, "free_heap", (double)heap_caps_get_free_size(MALLOC_CAP_8BIT));
-    cJSON_AddNumberToObject(root, "min_free_heap", (double)esp_get_minimum_free_heap_size());
-    cJSON_AddNumberToObject(root, "free_psram",
-                            (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    cJSON_AddNumberToObject(root, "routes", (double)http_router_count());
-    cJSON_AddNumberToObject(root, "sse_clients", (double)sync_server_sse_clients());
-    cJSON_AddNumberToObject(root, "wifi_rssi", st.wifi_rssi);
-    cJSON_AddBoolToObject(root, "wifi_connected", st.wifi_connected);
-    cJSON_AddBoolToObject(root, "time_synced", sys_time_synced());
-    cJSON_AddNumberToObject(root, "server_ts", (double)sys_time_ts());
-    cJSON_AddStringToObject(root, "url", sync_server_url());
-
     /*
-     * The address to type into a browser.
+     * Fixed-shape response, so it is formatted straight into one stack buffer.
      *
-     * `url` is the friendly mDNS name when mDNS is on - but `*.local` only
-     * resolves where mDNS actually works (Windows needs Bonjour, and some
-     * routers block multicast), so the plain IP is published next to it.
-     * Measured on this bench: the mDNS name does not resolve at all from
-     * Windows, and the IP changes with every DHCP lease - so the console shows
-     * the IP one first.
+     * It used to be a cJSON tree with 15-18 nodes: ~20+ internal-heap operations
+     * per poll (four strings are copied into the tree, then the whole thing is
+     * printed into a growing buffer). The keys below are in the same order the
+     * tree was built in, so the bytes the console sees are unchanged.
      */
-    char ip_url[48] = { 0 };
-    sync_server_ip_url(ip_url, sizeof(ip_url));
-    cJSON_AddStringToObject(root, "url_ip", ip_url);
     char ip[16] = { 0 };
     (void)wifi_manager_get_ip(ip, sizeof(ip));
-    cJSON_AddStringToObject(root, "ip", ip);
-    /* Empty when the address comes from DHCP. */
-    cJSON_AddStringToObject(root, "static_ip", wifi_manager_get_static_ip());
+    char ip_url[48] = { 0 };
+    sync_server_ip_url(ip_url, sizeof(ip_url));
+    const char *url = sync_server_url();
+    const char *static_ip = wifi_manager_get_static_ip();
 
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-
-    const esp_err_t err = http_reply_ok(req, json);
-    cJSON_free(json);
-    return err;
+    char json[416];
+    const int n = snprintf(
+        json, sizeof(json),
+        "{\"uptime_s\":%lld,\"free_heap\":%u,\"min_free_heap\":%u,\"free_psram\":%u,"
+        "\"routes\":%u,\"sse_clients\":%u,\"wifi_rssi\":%d,\"wifi_connected\":%s,"
+        "\"time_synced\":%s,\"server_ts\":%lld,\"url\":\"%s\",\"url_ip\":\"%s\","
+        "\"ip\":\"%s\",\"static_ip\":\"%s\"}",
+        (long long)(sys_time_ms() / 1000),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+        (unsigned)esp_get_minimum_free_heap_size(),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        (unsigned)http_router_count(),
+        (unsigned)sync_server_sse_clients(),
+        (int)st.wifi_rssi,
+        st.wifi_connected ? "true" : "false",
+        sys_time_synced() ? "true" : "false",
+        (long long)sys_time_ts(),
+        (url != NULL) ? url : "",
+        ip_url,
+        ip,
+        (static_ip != NULL) ? static_ip : "");
+    if (n < 0 || n >= (int)sizeof(json)) {
+        return http_reply_esp_error(req, ESP_ERR_INVALID_SIZE, "device status");
+    }
+    return http_reply_ok(req, json);
 }
 
 /** Rebooting from inside the handler would cut the response off. */

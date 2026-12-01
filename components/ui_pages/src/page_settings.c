@@ -65,6 +65,7 @@
 #include "calendar_service.h"
 #include "esp_app_desc.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pages_internal.h"
@@ -172,6 +173,17 @@ typedef struct {
 } slider_pending_t;
 
 static slider_pending_t s_pending;
+
+/*
+ * 亮度滑块的硬件应用去抖。
+ *
+ * apply_brightness_locked() 改的是铺满全屏的黑色叠加层：每写一次 bg_opa，
+ * 整屏 800x480 都要重新混合一遍。拖动滑块时 LVGL 每个像素都可能发一次
+ * VALUE_CHANGED，等于每帧多一次整屏混合 —— 手感就是“越拖越沉”。
+ * 这里只记下最新值，50 ms 后才真正写一次硬件（视觉上仍然是跟手的）。
+ */
+static lv_timer_t *s_bright_timer;
+static int32_t s_bright_pending;
 
 /** 去抖定时器：页面自己拥有（on_hide 暂停），见 slider_save_tick。 */
 static lv_timer_t *s_save_timer;
@@ -317,12 +329,24 @@ static void slider_save_arm(void)
     }
 }
 
+static void brightness_apply_tick(lv_timer_t *timer)
+{
+    lv_timer_pause(timer);
+    (void)th_bsp_set_brightness((uint8_t)s_bright_pending);
+}
+
 static void brightness_changed(int32_t value)
 {
-    /* 立刻生效：屏幕马上变亮（只改叠加层，不碰 flash）。 */
-    (void)th_bsp_set_brightness((uint8_t)value);
+    /* 立刻生效（RAM 值 + UI 标签），但整屏叠加层按 50 ms 合并写一次。 */
+    s_bright_pending = value;
     s_pending.brightness = value;
     s_pending.brightness_dirty = true;
+    if (s_bright_timer != NULL) {
+        lv_timer_reset(s_bright_timer);
+        lv_timer_resume(s_bright_timer);
+    } else {
+        (void)th_bsp_set_brightness((uint8_t)value);
+    }
     slider_save_arm();
 }
 
@@ -515,21 +539,71 @@ static void city_clicked_cb(lv_event_t *e)
     ui_toast("请在天气页设置，或用 HTTP API POST /api/v1/weather/city");
 }
 
+/**
+ * 每日单词数：写 NVS 是 flash 写（写期间 cache 关闭），不能留在 LVGL 回调里。
+ * 一次性任务，3072 B 内部栈，跟 tz_apply_task 同款。
+ *
+ * 读-改-写必须在回调里完成（s_word_daily），不能到任务里再读
+ * word_get_daily_count()：连点两下 "+5" 时两个任务都还没落盘，各自读到同一个
+ * 旧基数，最后只加了一次。页面级的这个值同时用于 toast，避免显示未夹取的值。
+ */
+typedef struct {
+    uint32_t count;
+} word_count_request_t;
+
+static uint32_t s_word_daily = CONFIG_TODOHELPER_WORD_DAILY_COUNT;
+/** 一次性任务还在写 NVS 时不要用服务端旧值覆盖页面基数。 */
+static volatile bool s_word_daily_pending;
+
+static void word_count_apply_task(void *arg)
+{
+    word_count_request_t *req = (word_count_request_t *)arg;
+    const esp_err_t err = word_set_daily_count(req->count);
+    free(req);
+    if (err != ESP_OK) {
+        SYS_LOGW(TAG, "daily word count save failed: %s", esp_err_to_name(err));
+    }
+    s_word_daily_pending = false;
+    vTaskDelete(NULL);
+}
+
+static void word_count_apply(uint32_t count)
+{
+    s_word_daily_pending = true;
+    word_count_request_t *req = calloc(1, sizeof(*req));
+    if (req == NULL) {
+        (void)word_set_daily_count(count);
+        s_word_daily_pending = false;
+        return;
+    }
+    req->count = count;
+    if (xTaskCreate(word_count_apply_task, "th_word_n", 3072, req, 3, NULL) != pdPASS) {
+        free(req);
+        (void)word_set_daily_count(count);
+        s_word_daily_pending = false;
+    }
+}
+
 static void word_count_up_cb(lv_event_t *e)
 {
     (void)e;
-    uint32_t count = word_get_daily_count() + 5;
-    (void)word_set_daily_count(count);
-    ui_toast("每日单词数：%u", (unsigned)word_get_daily_count());
+    uint32_t count = s_word_daily + 5;
+    if (count > 100) {
+        count = 100;
+    }
+    s_word_daily = count;
+    word_count_apply(count);
+    ui_toast("每日单词数：%u", (unsigned)count);
 }
 
 static void word_count_down_cb(lv_event_t *e)
 {
     (void)e;
-    uint32_t count = word_get_daily_count();
+    uint32_t count = s_word_daily;
     count = (count > 5) ? (count - 5) : 1;
-    (void)word_set_daily_count(count);
-    ui_toast("每日单词数：%u", (unsigned)word_get_daily_count());
+    s_word_daily = count;
+    word_count_apply(count);
+    ui_toast("每日单词数：%u", (unsigned)count);
 }
 
 static void word_reset_cb(lv_event_t *e)
@@ -847,6 +921,26 @@ static void add_kv_wide_row(lv_obj_t *parent, const char *key, int index)
 /* Auth / reboot actions                                                     */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * Enabling auth commits the token to NVS - a flash write, so it must not run in
+ * the LVGL callback (AGENT.md 9.0.1, rule 1). One-shot task; on failure the
+ * reason only reaches the log, which is the same place the token is printed.
+ */
+typedef struct {
+    char token[64];
+} auth_request_t;
+
+static void auth_apply_task(void *arg)
+{
+    auth_request_t *req = (auth_request_t *)arg;
+    const esp_err_t err = sync_server_set_auth_token(req->token);
+    if (err != ESP_OK) {
+        SYS_LOGW(TAG, "enabling HTTP auth failed: %s", esp_err_to_name(err));
+    }
+    free(req);
+    vTaskDelete(NULL);
+}
+
 static void auth_enable_cb(lv_event_t *e)
 {
     (void)e;
@@ -859,7 +953,20 @@ static void auth_enable_cb(lv_event_t *e)
     }
     token[32] = '\0';
 
-    esp_err_t err = sync_server_set_auth_token(token);
+    auth_request_t *req = calloc(1, sizeof(*req));
+    bool queued = false;
+    if (req != NULL) {
+        strlcpy(req->token, token, sizeof(req->token));
+        queued = (xTaskCreate(auth_apply_task, "th_auth", 3072, req, 3, NULL) == pdPASS);
+        if (!queued) {
+            free(req);
+        }
+    }
+    esp_err_t err = ESP_OK;
+    if (!queued) {
+        err = sync_server_set_auth_token(token);
+    }
+
     if (err == ESP_OK) {
         /*
          * The token is the whole point of this dialog, so it is rendered as a
@@ -898,14 +1005,27 @@ static void auth_disable_cb(lv_event_t *e)
     refresh_info();
 }
 
+/** 一次性定时器：让 toast 先画出来，再复位；不在回调里 sleep。 */
+static void reboot_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    esp_restart();
+}
+
 static void reboot_cb(lv_event_t *e)
 {
     (void)e;
     ui_toast("重启中…");
-    /* Delayed so the toast can actually be drawn before the reset. */
-    extern void esp_restart(void);
-    vTaskDelay(pdMS_TO_TICKS(600));
-    esp_restart();
+    /* Delayed so the toast can actually be drawn before the reset. The delay
+     * must not be a vTaskDelay() here: this callback runs on the LVGL task with
+     * the adapter lock held, so sleeping would freeze the very repaint the toast
+     * is waiting for (and the touch/event pipeline behind it). */
+    lv_timer_t *timer = lv_timer_create(reboot_tick, 300, NULL);
+    if (timer != NULL) {
+        lv_timer_set_repeat_count(timer, 1);
+    } else {
+        esp_restart();
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1141,6 +1261,18 @@ static void refresh_info(void)
 {
     if (s_info_value[0] == NULL) {
         return;
+    }
+
+    /* 网页端也能改每日单词数：页面开着时跟着服务端值走，但如果本页刚点的
+     * 那次 NVS 写还没落盘，就不能用旧值把页面基数盖回去。 */
+    if (!s_word_daily_pending) {
+        uint32_t daily = word_get_daily_count();
+        if (daily < 1u) {
+            daily = 1u;
+        } else if (daily > 100u) {
+            daily = 100u;
+        }
+        s_word_daily = daily;
     }
 
     char ip[16] = { 0 };
@@ -1620,6 +1752,14 @@ static esp_err_t settings_create(lv_obj_t *parent)
     s_pending.idle_brightness_dirty = false;
     s_pending.idle_timeout_dirty = false;
 
+    /* 每日单词数的页面级基数：见 word_count_apply() 的注释。 */
+    s_word_daily = word_get_daily_count();
+    if (s_word_daily < 1u) {
+        s_word_daily = 1u;
+    } else if (s_word_daily > 100u) {
+        s_word_daily = 100u;
+    }
+
     const esp_err_t err = settings_content_build(parent);
     if (err != ESP_OK) {
         return err;
@@ -1636,6 +1776,13 @@ static esp_err_t settings_create(lv_obj_t *parent)
     s_save_timer = lv_timer_create(slider_save_tick, 600, NULL);
     if (s_save_timer != NULL) {
         lv_timer_pause(s_save_timer);
+    }
+
+    /* 亮度叠加层合并写：拖动时最多 20 Hz 改一次全屏 dim 的 bg_opa。 */
+    s_bright_pending = s_pending.brightness;
+    s_bright_timer = lv_timer_create(brightness_apply_tick, 50, NULL);
+    if (s_bright_timer != NULL) {
+        lv_timer_pause(s_bright_timer);
     }
 
     /* The NTP outcome is delivered on the LVGL task by ui_core, so the toast can
@@ -1700,6 +1847,13 @@ static esp_err_t settings_on_hide(void)
 {
     if (s_slider_timer != NULL) {
         lv_timer_pause(s_slider_timer);
+    }
+    if (s_bright_timer != NULL) {
+        /* 刚拖完就离开：把还没落到硬件的亮度补上（只是写叠加层，不碰 flash）。 */
+        if (lv_timer_get_paused(s_bright_timer) == false) {
+            (void)th_bsp_set_brightness((uint8_t)s_bright_pending);
+        }
+        lv_timer_pause(s_bright_timer);
     }
     if (s_save_timer != NULL) {
         /* 刚拖完就离开页面：先把值落盘，别把用户刚调的值丢掉。 */

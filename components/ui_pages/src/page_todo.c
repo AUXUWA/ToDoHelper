@@ -107,6 +107,21 @@ static lv_obj_t *s_filter_btn[TODO_FILTER_COUNT];
 static int s_filter_index;    /**< 当前选中的筛选档 */
 static bool s_stats_warn = true;  /**< 统计行是否已写成「待同步」色 */
 
+/*
+ * 底部「还有 N 条未显示」提示的渲染缓存。
+ *
+ * 滚动时惯性会让 render_window(false) 每个像素都被调一次，而这句话只由
+ * （提示标签、筛选档、渲染条数、总条数）决定：这四个都没变就没必要再
+ * snprintf + strcmp + 两趟 flag 检查。标签指针也进 key，标签被重建时自动失效。
+ */
+static struct {
+    const lv_obj_t *label;
+    int filter_index;
+    size_t total;
+    size_t item_count;
+} s_more_key;
+static bool s_more_key_valid;
+
 static const struct {
     todo_filter_t filter;
     const char *label;
@@ -149,6 +164,18 @@ typedef struct {
     uint8_t due_state;   /**< 上次写入的到期档（0 = 无到期日） */
     uint8_t sync_state;  /**< 上次写入的同步徽标状态（0 = 无徽标） */
     char due_text[16];   /**< 上次写入的到期文案 */
+
+    /*
+     * 「这一行画的还是同一条、而且显示用的输入一个都没变」缓存。
+     *
+     * 窗口挪动时 window_paint() 会把整窗的行过一遍，但其中大多数行只是换成
+     * 另一条待办、内容其实全变了；反过来，滑回来时大量行的内容又完全没变。
+     * 把上次画过的原文留在行里，就能在 snprintf 之前判断要不要干活。
+     */
+    bool paint_valid;                  /**< 下面的缓存是否有效（false = 还没画过） */
+    uint32_t paint_id;                 /**< 上次画的是哪条待办 */
+    int64_t paint_due;                 /**< 上次画时的到期时间（原始值，不是分档） */
+    char paint_title[TODO_TITLE_MAX];  /**< 上次画时的标题原文（不含「✓ 」前缀） */
 } todo_row_t;
 
 static todo_row_t *s_rows;
@@ -337,6 +364,26 @@ static void row_delete_cb(lv_event_t *e);
 static void row_apply(todo_row_t *r, const todo_item_t *item)
 {
     const bool done = item->done;
+    const uint8_t prio = (item->priority >= 2) ? 2u : ((item->priority == 1) ? 1u : 0u);
+    const uint8_t sync = (item->sync_state == TODO_SYNC_OK)
+                             ? 0u
+                             : ((item->sync_state == TODO_SYNC_FAILED) ? 2u : 1u);
+
+    /*
+     * 这一行画的还是同一条待办，而且标题 / 到期 / 优先级 / 完成态 / 同步态全都
+     * 跟上次画的一模一样：一个字节都不写，连格式化都不做。
+     * 窗口挪动时整窗都会过一遍 row_apply，但真正换了内容的槽位通常只有一两行。
+     *
+     * due 的"档"必须一起比：到期时间没变，但跨过午夜或校时完成之后，
+     * 同一个 due_ts 的档位会变（明天→今天、无→逾期），只看 due_ts 会漏掉这次
+     * 重画，徽标就一直停在旧档上直到别的字段变化或重新进页面。
+     */
+    if (r->paint_valid && r->paint_id == item->id && r->done_state == (done ? 1u : 0u) &&
+        r->prio_state == prio && r->sync_state == sync && r->paint_due == item->due_ts &&
+        r->due_state == (uint8_t)todo_due_bucket(item->due_ts) &&
+        strcmp(r->paint_title, item->title) == 0) {
+        return;
+    }
 
     /* 完成态：勾选框、标题颜色与「✓ 」前缀一起变，值没变就一个字节都不写。 */
     if (r->done_state != (done ? 1u : 0u)) {
@@ -364,7 +411,6 @@ static void row_apply(todo_row_t *r, const todo_item_t *item)
      * 优先级色条：紧急=危险色、重要=警告色、普通=不着色。
      * 「普通」保留一个等宽的透明占位，标题才不会在两档之间左右跳。
      */
-    const uint8_t prio = (item->priority >= 2) ? 2u : ((item->priority == 1) ? 1u : 0u);
     if (r->prio_state != prio) {
         switch (prio) {
         case 2:
@@ -426,6 +472,12 @@ static void row_apply(todo_row_t *r, const todo_item_t *item)
         lv_obj_add_flag(r->badge, LV_OBJ_FLAG_HIDDEN);
         r->sync_state = 0;
     }
+
+    /* 记下这次画进去的输入，下一次同样的内容就不用再走一遍。 */
+    r->paint_id = item->id;
+    r->paint_due = item->due_ts;
+    strlcpy(r->paint_title, item->title, sizeof(r->paint_title));
+    r->paint_valid = true;
 }
 
 /**
@@ -727,27 +779,41 @@ static void render_window(bool measure)
 
     const size_t total = (s_item_count > TODO_RENDER_MAX_ROWS) ? TODO_RENDER_MAX_ROWS : s_item_count;
 
-    /* 底部提示：被截断的条数（是清单本身的截断，与渲染窗口无关）。 */
+    /* 底部提示：被截断的条数（是清单本身的截断，与渲染窗口无关）。
+     *
+     * 滚动路径（measure == false）上这个 key 绝大多数时候不变，于是整块直接
+     * 跳过：不再每帧 snprintf 一次、也不再看标签文本和隐藏标志。 */
     if (s_more != NULL) {
-        if (s_item_count > total) {
-            /* 中文按 UTF-8 每字 3 字节，整句加上数字最多约 70 字节；
-             * 缓冲区给足，否则编译器会报 format-truncation。 */
-            char buf[96];
-            snprintf(buf, sizeof(buf), "还有 %u 条未显示（在电脑网页端查看全部）",
-                     (unsigned)(s_item_count - total));
-            if (strcmp(buf, lv_label_get_text(s_more)) != 0) {
-                lv_label_set_text(s_more, buf);
+        const bool more_same = s_more_key_valid && s_more_key.label == s_more &&
+                               s_more_key.filter_index == s_filter_index &&
+                               s_more_key.total == total &&
+                               s_more_key.item_count == s_item_count;
+        if (!more_same) {
+            if (s_item_count > total) {
+                /* 中文按 UTF-8 每字 3 字节，整句加上数字最多约 70 字节；
+                 * 缓冲区给足，否则编译器会报 format-truncation。 */
+                char buf[96];
+                snprintf(buf, sizeof(buf), "还有 %u 条未显示（在电脑网页端查看全部）",
+                         (unsigned)(s_item_count - total));
+                if (strcmp(buf, lv_label_get_text(s_more)) != 0) {
+                    lv_label_set_text(s_more, buf);
+                }
+                if (lv_obj_has_flag(s_more, LV_OBJ_FLAG_HIDDEN)) {
+                    lv_obj_remove_flag(s_more, LV_OBJ_FLAG_HIDDEN);
+                }
+            } else {
+                if (lv_label_get_text(s_more)[0] != '\0') {
+                    lv_label_set_text(s_more, "");
+                }
+                if (!lv_obj_has_flag(s_more, LV_OBJ_FLAG_HIDDEN)) {
+                    lv_obj_add_flag(s_more, LV_OBJ_FLAG_HIDDEN);
+                }
             }
-            if (lv_obj_has_flag(s_more, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_remove_flag(s_more, LV_OBJ_FLAG_HIDDEN);
-            }
-        } else {
-            if (lv_label_get_text(s_more)[0] != '\0') {
-                lv_label_set_text(s_more, "");
-            }
-            if (!lv_obj_has_flag(s_more, LV_OBJ_FLAG_HIDDEN)) {
-                lv_obj_add_flag(s_more, LV_OBJ_FLAG_HIDDEN);
-            }
+            s_more_key.label = s_more;
+            s_more_key.filter_index = s_filter_index;
+            s_more_key.total = total;
+            s_more_key.item_count = s_item_count;
+            s_more_key_valid = true;
         }
     }
 

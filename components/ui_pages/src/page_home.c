@@ -177,7 +177,53 @@ static bool today_count_done(size_t *out_done)
  *
  * 调用方保证已经做过脏检查（见 s_today_* 的注释）。
  */
-static void today_render(const sys_status_t *st)
+
+/**
+ * @brief 一次 home_refresh() 内**共用**的「今天到期」清单快照。
+ *
+ * 以前今日卡与日历卡各取一份 todo_list_filtered(TODO_FILTER_DUE_TODAY)：清单
+ * 变一次 = 两次整份拷贝 + 两次释放（256 条约 100 KB，PSRAM 优先）。现在由
+ * home_refresh() 把这一份传下去，并且**按需懒加载** —— 两张卡的闸门都没通过
+ * 时一份都不分配，通过时整次刷新只取一份（流畅度审计 P1）。释放权在调用方。
+ */
+typedef struct {
+    bool due_loaded;       /**< 「今天到期」快照是否已经尝试过 */
+    esp_err_t due_err;     /**< 已尝试时的结果；ESP_OK 时下面两项有效 */
+    todo_item_t *due_items;
+    size_t due_item_count;
+    size_t due_count;      /**< 今天到期且未完成（todo_count_due_today） */
+} home_todo_snap_t;
+
+/** 需要「今天到期」快照时才取，取过就复用。 */
+static void home_snap_ensure_due(home_todo_snap_t *snap)
+{
+    if (snap == NULL || snap->due_loaded) {
+        return;
+    }
+    snap->due_loaded = true;
+    snap->due_count = todo_count_due_today();
+    snap->due_err = todo_list_filtered(TODO_FILTER_DUE_TODAY, &snap->due_items,
+                                       &snap->due_item_count);
+    if (snap->due_err != ESP_OK) {
+        snap->due_items = NULL;
+        snap->due_item_count = 0;
+    }
+}
+
+/** 把整次刷新共用的快照还回去（幂等）。 */
+static void home_snap_release(home_todo_snap_t *snap)
+{
+    if (snap == NULL) {
+        return;
+    }
+    if (snap->due_items != NULL) {
+        todo_free_list(snap->due_items);
+    }
+    snap->due_items = NULL;
+    snap->due_item_count = 0;
+}
+
+static void today_render(const sys_status_t *st, home_todo_snap_t *snap)
 {
     if (s_today_card == NULL) {
         return;
@@ -225,27 +271,36 @@ static void today_render(const sys_status_t *st)
         return;
     }
 
-    const size_t count = todo_count_due_today();
+    /* 快照由 home_refresh() 传下来并与日历卡共用（审计 P1）。 */
+    home_snap_ensure_due(snap);
+    const size_t count = snap->due_count;
 
     /* 列表与计数同口径：今天到期且未完成。 */
-    todo_item_t *items = NULL;
-    size_t item_count = 0;
-    if (todo_list_filtered(TODO_FILTER_DUE_TODAY, &items, &item_count) != ESP_OK) {
+    todo_item_t *items = snap->due_items;
+    size_t item_count = snap->due_item_count;
+    if (snap->due_err != ESP_OK) {
         items = NULL;
         item_count = 0;
         SYS_LOGW(TAG, "today list unavailable, today card shows count only");
     }
 
+    /*
+     * 进度条要的是「已完成 / 今日到期总数」，只有今天**确实有未完成项**时才画
+     * （那时 total_today = count + done_today，done 必须从 DONE 快照里数出来）。
+     * count == 0 时，仍要区分「今天没有待办」和「今天的都做完了」——后者是
+     * 一天里最值得看到的一句话，所以只在这种情况下多取一次 DONE 快照。
+     */
     size_t done_today = 0;
-    const bool have_progress = today_count_done(&done_today);
+    const bool have_progress = (count > 0) && today_count_done(&done_today);
     const size_t total_today = count + done_today;
 
     char buf[96];
     if (count == 0) {
-        if (have_progress && done_today > 0) {
+        size_t done_empty = 0;
+        if (today_count_done(&done_empty) && done_empty > 0) {
             /* 今天的条目都在清单里做完了：进度条走满，比「没有待办」更让人安心。 */
             label_set_text_cached(s_today_count_label, "今天的待办都做完了");
-            today_set_bar(true, (int32_t)done_today, (int32_t)done_today);
+            today_set_bar(true, (int32_t)done_empty, (int32_t)done_empty);
             label_set_text_cached(s_today_hint_label, "辛苦啦，剩下的明天再说");
         } else {
             label_set_text_cached(s_today_count_label, "今天没有到期的待办");
@@ -286,9 +341,7 @@ static void today_render(const sys_status_t *st)
         obj_set_visible_cached(s_today_more_label, false);
     }
 
-    if (items != NULL) {
-        todo_free_list(items);
-    }
+    /* 快照与日历卡共用，释放权在 home_refresh()，这里不 free。 */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -628,7 +681,7 @@ static bool s_cal_synced;
 static bool s_cal_valid;
 
 /** 日历卡的内容：今天是哪天 + 今天有几项到期。 */
-static void cal_card_render(const sys_status_t *st, bool force)
+static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t *snap)
 {
     bool synced = sys_time_synced() && st->now_ts > 0;
     int day = -1;
@@ -673,12 +726,12 @@ static void cal_card_render(const sys_status_t *st, bool force)
     label_set_color_cached(s_cal_card.main, UI_COLOR_PRIMARY);
 
     /*
-     * 到期条数：todo_list_filtered() 会给一份清单快照（PSRAM），所以只在
-     * 「版本号变了或跨天了」的时候才取，取完立刻释放。
+     * 到期条数：与今日卡**共用** home_refresh() 传下来的那一份快照（审计 P1）。
+     * 这里既不取清单也不 free —— 整次刷新只有一份分配。
      */
-    todo_item_t *items = NULL;
-    size_t count = 0;
-    const esp_err_t err = todo_list_filtered(TODO_FILTER_DUE_TODAY, &items, &count);
+    home_snap_ensure_due(snap);
+    const esp_err_t err = snap->due_err;
+    const size_t count = snap->due_item_count;
 
     char sub1_text[32];
     if (err != ESP_OK) {
@@ -688,9 +741,6 @@ static void cal_card_render(const sys_status_t *st, bool force)
         snprintf(sub1_text, sizeof(sub1_text), "今天没有到期");
     } else {
         snprintf(sub1_text, sizeof(sub1_text), "今天 %u 项到期", (unsigned)count);
-    }
-    if (items != NULL) {
-        todo_free_list(items);
     }
 
     label_set_text_cached(s_cal_card.sub1, sub1_text);
@@ -744,6 +794,16 @@ static int s_last_mday = -1;
 static int s_last_mon = -1;
 static int s_last_year = -1;
 
+/** 早退闸门的上一次观测值：全都没变就说明这一帧没有东西要画。 */
+static bool s_gate_valid;
+static uint32_t s_gate_version;
+static long s_gate_total = -1;
+static long s_gate_pending = -1;
+static int s_gate_storage = -1;
+static bool s_gate_synced;
+static long s_gate_clock = -1;   /**< 年月日时分的分钟序号（不显示秒） */
+static int s_gate_day = -1;      /**< 与卡片同一套「跨天」编码：年*400 + yday */
+
 static void home_refresh(void)
 {
     sys_status_t st;
@@ -751,8 +811,50 @@ static void home_refresh(void)
         return;
     }
 
+    const int storage = st.sd_available ? 2 : (st.storage_available ? 1 : 0);
+    const uint32_t version = todo_version();
+    const bool synced = sys_time_synced() && st.now_ts > 0;
+    long clock_key = -1;
+    int day_key = -1;
+    if (synced) {
+        const time_t now = (time_t)st.now_ts;
+        struct tm tm_local;
+        if (localtime_r(&now, &tm_local) != NULL) {
+            clock_key = (long)(tm_local.tm_year + 1900) * 525960L +
+                        (long)tm_local.tm_yday * 1440L + tm_local.tm_hour * 60 + tm_local.tm_min;
+            day_key = (tm_local.tm_year + 1900) * 400 + tm_local.tm_yday;
+        }
+    }
+
+    /*
+     * 早退闸门（审计 P2）：清单版本号 + 卡片真正显示的便宜状态（摘要两条计数、
+     * 存储介质、校时状态、时钟的显示字段）全都没变、没有卡片被标脏、AI 卡也还
+     * 没到轮询点时，这次刷新（1 Hz tick 或一个与首页无关的事件）没有任何东西
+     * 要画，直接返回。时钟按「分钟」比较，所以秒一滚动也不会早退；跨天由
+     * day_key 覆盖；AI 卡最多晚一个轮询周期，与原来的 5 s 轮询一致。
+     *
+     * 计数器必须**在闸门之前**自增：AI/单词卡的轮询点（ai_due、5 分钟桶）
+     * 都是从它推出来的，放在闸门后面就永远等不到下一次自增（页面静止时
+     * 闸门一直早退，AI 卡再也不会重新读一次 key/模型状态）。
+     */
+    s_refresh_count++;
+    const bool ai_due = (s_refresh_count - s_ai_data_tick) >= HOME_AI_POLL_TICKS;
+    if (s_gate_valid && !s_cards_dirty && !ai_due && version == s_gate_version &&
+        st.todo_total == s_gate_total && st.todo_pending == s_gate_pending &&
+        storage == s_gate_storage && synced == s_gate_synced &&
+        clock_key == s_gate_clock && day_key == s_gate_day) {
+        return;
+    }
+    s_gate_valid = true;
+    s_gate_version = version;
+    s_gate_total = st.todo_total;
+    s_gate_pending = st.todo_pending;
+    s_gate_storage = storage;
+    s_gate_synced = synced;
+    s_gate_clock = clock_key;
+    s_gate_day = day_key;
+
     if (s_summary_label != NULL) {
-        const int storage = st.sd_available ? 2 : (st.storage_available ? 1 : 0);
         if (st.todo_total != s_summary_total || st.todo_pending != s_summary_pending ||
             storage != s_summary_storage) {
             s_summary_total = st.todo_total;
@@ -766,21 +868,24 @@ static void home_refresh(void)
     }
 
     /* 今日待办卡片自己有脏检查（版本号 + 跨天 + 存储状态），与摘要/时钟互不影响。 */
-    today_render(&st);
+    home_todo_snap_t snap = { 0 };
+    today_render(&st, &snap);
 
     /*
      * 三张状态卡（AI 对话 / 单词 / 日历）也各自有脏检查：
      *   - AI 卡：每 5 个 tick（或回到首页时）才去读一次 NVS；
      *   - 单词卡：先比便宜指纹，指纹没变就不跑 word_stats()；
      *   - 日历卡：清单版本号 + 日期没变就不取清单快照。
+     * 今日卡与日历卡共用上面那一份 snap，整次刷新最多一次清单分配。
      * 内容没变时一个字节都不写，整页也就不会每秒重排一次。
      */
-    s_refresh_count++;
     const bool force_cards = s_cards_dirty;
     s_cards_dirty = false;
     ai_card_render(force_cards);
     word_card_render(force_cards);
-    cal_card_render(&st, force_cards);
+    cal_card_render(&st, force_cards, &snap);
+    /* 两张卡都画完了：快照立刻还回去，不活过这一帧。 */
+    home_snap_release(&snap);
 
     if (s_clock_label == NULL) {
         return;

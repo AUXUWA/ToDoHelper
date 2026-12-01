@@ -81,16 +81,49 @@ static int32_t s_content_index;
 static int s_week_rows;
 
 /**
+ * How a day cell is filled.
+ *
+ * Four states rather than three, on purpose: the paint code below sets
+ * outline_width = 2 for today and does *not* clear it in the selected branch, so
+ * a cell that is both today and selected keeps the ring it got while it was only
+ * today. Normalising "selected" to ring 0 would delete that ring, i.e. change
+ * what is on screen, so the combination keeps a state of its own.
+ */
+typedef enum {
+    CAL_FILL_PLAIN = 0,       /**< transparent, body text */
+    CAL_FILL_TODAY,           /**< alt fill + 2 px accent ring */
+    CAL_FILL_SELECTED,        /**< accent fill, ring explicitly cleared */
+    CAL_FILL_TODAY_SELECTED,  /**< accent fill, ring left exactly as it was */
+} cal_fill_t;
+
+/** The due marker a cell shows. */
+typedef enum {
+    CAL_DOT_NONE = 0,   /**< nothing due: hidden */
+    CAL_DOT_OPEN,       /**< work outstanding: orange */
+    CAL_DOT_DONE,       /**< everything due that day is done: green */
+} cal_dot_t;
+
+/** "never painted" marker for the per-cell caches below. */
+#define CAL_PAINT_UNSET 0xFF
+
+/**
  * Day cells.
  *
  * Each is a button so the whole cell is a touch target (a bare label only
  * responds on its glyphs, which on a 16 px font is a few pixels wide - reported
  * from the device as "hard to hit").
+ *
+ * `fill` and `dot_kind` remember what was last painted into the cell: a style
+ * property write invalidates the object and marks the layout dirty even when the
+ * value is identical (lv_obj_set_local_style_prop -> lv_obj_refresh_style), so a
+ * repaint that cannot change a pixel must not write them at all (rule 2).
  */
 typedef struct {
     lv_obj_t *btn;
     lv_obj_t *label;
     lv_obj_t *dot;      /**< small marker: this day has work due */
+    uint8_t fill;       /**< last painted cal_fill_t; CAL_PAINT_UNSET = never */
+    uint8_t dot_kind;   /**< last painted cal_dot_t; CAL_PAINT_UNSET = never */
 } cal_cell_t;
 
 static cal_cell_t s_cells[CAL_MAX_DAYS];
@@ -161,11 +194,127 @@ static const char *const s_week_names[] = { "日", "一", "二", "三", "四", "
  * belongs to the grid and to the (now always visible) detail panel.
  */
 
+/* ------------------------------------------------------------------------ */
+/* One snapshot of the todo list per repaint                                  */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * A snapshot of the todo list, shared by both halves of one repaint.
+ *
+ * The grid needs the list for the due dots and for the "本月 N 项到期" counter,
+ * the detail panel for the selected day's lines. Both used to call todo_list()
+ * on their own, i.e. the whole list (up to TODO_MAX_ITEMS items of ~400 bytes)
+ * was copied out of the manager and sorted under its mutex **twice** for every
+ * tap and every event, in the LVGL task (rule 1/2). One copy now serves both.
+ *
+ * `version` is sampled *before* the copy: a change that lands in between then
+ * looks newer than what was painted and buys one more repaint, which is the
+ * harmless direction.
+ */
+typedef struct {
+    const todo_item_t *items;   /**< owned by the struct, release with snap_release() */
+    size_t count;
+    uint32_t version;           /**< todo_version() at the time of the copy */
+    bool ok;                    /**< the copy was taken; false = out of memory */
+} cal_snap_t;
+
+/**
+ * Take one snapshot.
+ *
+ * A failed copy is empty but still safe to pass around; `ok` is false so no
+ * caller mistakes it for "the list has no items" and caches the empty result.
+ */
+static void snap_take(cal_snap_t *snap)
+{
+    snap->version = todo_version();
+    snap->items = NULL;
+    snap->count = 0;
+    snap->ok = false;
+
+    /* todo_list() hands out an owned, mutable array; the snapshot keeps it
+     * read-only from here on. */
+    todo_item_t *items = NULL;
+    size_t count = 0;
+    if (todo_list(&items, &count) != ESP_OK) {
+        return;
+    }
+    snap->items = items;
+    snap->count = count;
+    snap->ok = true;
+}
+
+/** Release the snapshot's copy of the list. */
+static void snap_release(cal_snap_t *snap)
+{
+    if (snap->items != NULL) {
+        todo_free_list((todo_item_t *)snap->items);
+    }
+    snap->items = NULL;
+    snap->count = 0;
+}
+
+/**
+ * The inputs of the last full repaint, for the event gate.
+ *
+ * See page_paint_stale(): comparing these is how an event that cannot change a
+ * pixel becomes a no-op instead of 31 cells' worth of style writes.
+ */
+static struct {
+    bool valid;
+    uint32_t version;   /**< todo_version() the repaint showed */
+    int year;           /**< month on screen */
+    int month;
+    int selected;       /**< s_selected_day */
+    int today;          /**< day the grid highlighted, -1 = none */
+    bool synced;        /**< the clock was valid (s_have_date) */
+} s_paint;
+
 /* Defined in the sections below; the day-selection callback needs them. */
 static void refresh_clock(void);
-static void render_grid(void);
-static void render_detail(void);
+static void render_grid(const cal_snap_t *snap);
+static void render_detail(const cal_snap_t *snap);
+static void refresh_page(const cal_snap_t *snap);
+static void repaint_page(void);
+static void repaint_grid(void);
 
+
+/* ------------------------------------------------------------------------ */
+/* What the clock says right now                                             */
+/* ------------------------------------------------------------------------ */
+
+/** One reading of the local clock, in the terms this page paints. */
+typedef struct {
+    bool valid;     /**< the clock is synchronised and localtime_r() worked */
+    int year;       /**< real current year */
+    int month;      /**< real current month, 1..12 */
+    int day;        /**< real current day of the month */
+    int today;      /**< day to highlight in the grid, -1 when it is not in view */
+} cal_now_t;
+
+/**
+ * Read the clock once and derive both facts the page needs from it.
+ *
+ * `today` is only set while the year/month on screen are the real ones: a day
+ * number means nothing in another month, and before SNTP there is no today at
+ * all (FR4: never show 1970).
+ */
+static cal_now_t read_now(void)
+{
+    cal_now_t n = { .valid = false, .year = 0, .month = 0, .day = 0, .today = -1 };
+
+    struct tm now = { 0 };
+    if (!s_have_date || calendar_get_now(&now) != ESP_OK) {
+        return n;
+    }
+    n.valid = true;
+    n.year = now.tm_year + 1900;
+    n.month = now.tm_mon + 1;
+    n.day = now.tm_mday;
+    if (n.year == s_year && n.month == s_month) {
+        n.today = n.day;
+    }
+    return n;
+}
 
 /* ------------------------------------------------------------------------ */
 /* Due-date marks                                                            */
@@ -180,12 +329,38 @@ typedef struct {
 static cal_mark_t s_marks[CAL_MAX_MARKS];
 
 /**
- * Is this todo due on the given local date?
+ * The inputs s_marks[] was computed from.
+ *
+ * Filling the marks is the most expensive thing on this page: the list copy plus
+ * its sort in todo_list() (under the manager's mutex) and one localtime_r() per
+ * item. The dots can only change when the list changes, when the month on screen
+ * changes, or when the clock moves to another month - so all of those are
+ * remembered and a repaint that cannot change a dot skips the whole thing.
+ *
+ * A timezone change moves the local date of every due stamp without moving any
+ * of these, so calendar_on_event() clears s_marks_valid explicitly.
+ */
+static bool s_marks_valid;
+static uint32_t s_marks_version;    /**< todo_version() the marks were built from */
+static int s_marks_year;            /**< month on screen the dots belong to */
+static int s_marks_month;
+static bool s_marks_synced;         /**< was the clock valid (header counter) */
+static int s_marks_now_year;        /**< real current month the counter counted */
+static int s_marks_now_month;
+
+/**
+ * Local calendar date of one todo's due stamp.
  *
  * `due_ts` is an epoch stamp, so it has to be converted to local time before it
- * can be compared with a calendar cell - the grid shows local dates.
+ * can be compared with a calendar cell - the grid shows local dates, DST
+ * included. The date comes out in pieces so a caller with several questions
+ * about the same item converts it once; the old code ran localtime_r() once per
+ * item for the dots and twice more per item for the panel, i.e. up to 3 x N
+ * conversions for a single tap.
+ *
+ * @return false when the item has no due date or the conversion failed.
  */
-static bool due_on_day(const todo_item_t *it, int year, int month, int day)
+static bool due_date(const todo_item_t *it, int *year, int *month, int *day)
 {
     if (it->due_ts <= 0) {
         return false;
@@ -195,8 +370,10 @@ static bool due_on_day(const todo_item_t *it, int year, int month, int day)
     if (localtime_r(&due, &tm_due) == NULL) {
         return false;
     }
-    return (tm_due.tm_year + 1900) == year && (tm_due.tm_mon + 1) == month &&
-           tm_due.tm_mday == day;
+    *year = tm_due.tm_year + 1900;
+    *month = tm_due.tm_mon + 1;
+    *day = tm_due.tm_mday;
+    return true;
 }
 
 /**
@@ -210,43 +387,30 @@ static bool due_on_day(const todo_item_t *it, int year, int month, int day)
  * The month is matched in **local** time, because that is what the grid shows.
  * The header counter always refers to the real current month, so it stays
  * meaningful while the user browses through other months.
+ *
+ * @param snap  the list to read; the caller owns it.
+ * @param now   the clock reading render_grid() already made for this repaint.
  */
-static void collect_marks(void)
+static void collect_marks(const cal_snap_t *snap, const cal_now_t *now)
 {
     memset(s_marks, 0, sizeof(s_marks));
     s_month_due = 0;
 
-    todo_item_t *items = NULL;
-    size_t count = 0;
-    if (todo_list(&items, &count) != ESP_OK) {
-        return;
-    }
-
-    /* The real current month, for the header counter. */
-    struct tm now = { 0 };
-    const bool have_now = s_have_date && calendar_get_now(&now) == ESP_OK;
-    const int now_year = have_now ? (now.tm_year + 1900) : 0;
-    const int now_month = have_now ? (now.tm_mon + 1) : 0;
-
-    for (size_t i = 0; i < count; i++) {
-        const todo_item_t *it = &items[i];
-        if (it->due_ts <= 0) {
-            continue;
-        }
+    for (size_t i = 0; i < snap->count; i++) {
+        const todo_item_t *it = &snap->items[i];
 
         /* The day a recurring item lands on is not modelled here; one entry per
          * item, counted once. */
-        const time_t due = (time_t)it->due_ts;
-        struct tm tm_due;
-        if (localtime_r(&due, &tm_due) == NULL) {
+        int year = 0;
+        int month = 0;
+        int day = 0;
+        if (!due_date(it, &year, &month, &day)) {
             continue;
         }
-        const int year = tm_due.tm_year + 1900;
-        const int month = tm_due.tm_mon + 1;
 
         /* The header counter always refers to the real current month, so it
          * stays meaningful while the user browses through other months. */
-        if (have_now && !it->done && year == now_year && month == now_month) {
+        if (now->valid && !it->done && year == now->year && month == now->month) {
             s_month_due++;
         }
 
@@ -254,7 +418,6 @@ static void collect_marks(void)
         if (year != s_year || month != s_month) {
             continue;
         }
-        const int day = tm_due.tm_mday;
         if (day < 1 || day > CAL_MAX_MARKS) {
             continue;
         }
@@ -265,8 +428,6 @@ static void collect_marks(void)
             s_marks[day - 1].open++;
         }
     }
-
-    todo_free_list(items);
 }
 
 /**
@@ -297,6 +458,23 @@ static void paint_month_count(void)
 /* Grid                                                                      */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * Geometry the day cells were last laid out from.
+ *
+ * Day numbers and grid positions are a pure function of (year, month): they only
+ * move when the month on screen changes. The old code rewrote all 31 cells'
+ * text and grid position on every repaint, which on a plain day tap meant 31
+ * lv_label_set_text_fmt() calls (each one frees and reallocates the text buffer)
+ * plus 31 grid placements for numbers that did not change.
+ */
+typedef struct {
+    bool valid;     /**< the cells carry the geometry of year/month */
+    int year;
+    int month;
+} cal_grid_paint_t;
+
+static cal_grid_paint_t s_grid_paint;
+
 static void day_clicked_cb(lv_event_t *e)
 {
     const int day = (int)(intptr_t)lv_event_get_user_data(e);
@@ -305,8 +483,8 @@ static void day_clicked_cb(lv_event_t *e)
     }
     /* Tapping the selected day again clears the selection (and the panel). */
     s_selected_day = (s_selected_day == day) ? 0 : day;
-    render_grid();
-    render_detail();
+    /* One list snapshot for the grid (dots) and the panel (lines). */
+    repaint_page();
 }
 
 /**
@@ -338,7 +516,21 @@ static const int32_t *cal_grid_rows(int week_rows)
     return rows;
 }
 
-static void render_grid(void)
+/**
+ * Paint the month grid.
+ *
+ * Three caches keep a repaint from writing what did not change:
+ *   - the marks (see s_marks_valid): skipped when neither the list, nor the month
+ *     on screen, nor the real current month moved;
+ *   - the geometry and the day numbers (see s_grid_paint): a pure function of
+ *     the month, so a day tap does not touch them at all;
+ *   - the fill and the marker of each cell (see cal_cell_t): a style write
+ *     invalidates even when the value is the same.
+ *
+ * @param snap  the todo list to mark the days from; one snapshot serves both the
+ *              grid and the detail panel (see cal_snap_t).
+ */
+static void render_grid(const cal_snap_t *snap)
 {
     if (s_grid == NULL) {
         return;
@@ -350,21 +542,9 @@ static void render_grid(void)
         return;
     }
 
-    for (int i = 0; i < CAL_MAX_DAYS; i++) {
-        if (s_cells[i].btn != NULL) {
-            lv_obj_add_flag(s_cells[i].btn, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-
-    lv_label_set_text_fmt(s_month_title, "%04d 年 %02d 月", s_year, s_month);
-
-    /* Highlight today only when the year/month match what is on screen. */
-    int today = -1;
-    struct tm now = { 0 };
-    if (s_have_date && calendar_get_now(&now) == ESP_OK &&
-        (now.tm_year + 1900) == s_year && (now.tm_mon + 1) == s_month) {
-        today = now.tm_mday;
-    }
+    /* One clock reading serves today's highlight, the header counter and the
+     * mark cache key. */
+    const cal_now_t now = read_now();
 
     /* A selected day that is no longer in view must not survive a month change. */
     if (s_selected_day > (int)count) {
@@ -372,10 +552,26 @@ static void render_grid(void)
     }
 
     if (s_have_date) {
-        collect_marks();
+        if (!s_marks_valid || snap->version != s_marks_version ||
+            s_year != s_marks_year || s_month != s_marks_month ||
+            now.valid != s_marks_synced || now.year != s_marks_now_year ||
+            now.month != s_marks_now_month) {
+            collect_marks(snap, &now);
+            /* Out of memory: leave the cache cold so the next repaint retries
+             * instead of showing an empty grid until the list changes. */
+            s_marks_valid = snap->ok;
+            s_marks_version = snap->version;
+            s_marks_year = s_year;
+            s_marks_month = s_month;
+            s_marks_synced = now.valid;
+            s_marks_now_year = now.year;
+            s_marks_now_month = now.month;
+        }
         paint_month_count();
     } else {
+        /* FR4: no clock, no dates - and no dots either. */
         memset(s_marks, 0, sizeof(s_marks));
+        s_marks_valid = false;
     }
 
     const int first_wday = (count > 0) ? days[0].tm_wday : 0;
@@ -387,66 +583,127 @@ static void render_grid(void)
     /* Remember it: a rebuild of the grid has to use the same row count, or the
      * day cells would come back at a different height. */
     s_week_rows = week_rows;
-    {
+
+    /* Geometry, day numbers, the row template and the month title only move with
+     * the month: week_rows is a pure function of (year, month), so the same guard
+     * covers it. */
+    const bool geom = !s_grid_paint.valid || s_grid_paint.year != s_year ||
+                      s_grid_paint.month != s_month;
+    if (geom) {
+        if (s_month_title != NULL) {
+            lv_label_set_text_fmt(s_month_title, "%04d 年 %02d 月", s_year, s_month);
+        }
+
         static const int32_t cols[] = { LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1),
                                         LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1),
                                         LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST };
         lv_obj_set_grid_dsc_array(s_grid, cols, cal_grid_rows(week_rows));
+
+        /* Hide the tail once, here. The old code hid all 31 cells before every
+         * repaint and re-showed the visible ones, i.e. one flag write per cell
+         * per tap, for cells that are on screen anyway. */
+        for (int i = (int)count; i < CAL_MAX_DAYS; i++) {
+            if (s_cells[i].btn != NULL) {
+                lv_obj_add_flag(s_cells[i].btn, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        s_grid_paint.valid = true;
+        s_grid_paint.year = s_year;
+        s_grid_paint.month = s_month;
     }
+
     for (size_t i = 0; i < count; i++) {
         cal_cell_t *cell = &s_cells[i];
-        if (cell->btn == NULL) {
+        if (cell->btn == NULL || cell->label == NULL) {
             continue;
         }
 
         const int day = days[i].tm_mday;
-        const int pos = first_wday + (int)i;
-        const int row = pos / CAL_COLS;
-        const int col = pos % CAL_COLS;
 
-        lv_obj_set_grid_cell(cell->btn, LV_GRID_ALIGN_STRETCH, col, 1,
-                             LV_GRID_ALIGN_STRETCH, row + 1, 1);
-        lv_label_set_text_fmt(cell->label, "%d", day);
-        lv_obj_remove_flag(cell->btn, LV_OBJ_FLAG_HIDDEN);
+        if (geom) {
+            const int pos = first_wday + (int)i;
+            lv_obj_set_grid_cell(cell->btn, LV_GRID_ALIGN_STRETCH, pos % CAL_COLS, 1,
+                                 LV_GRID_ALIGN_STRETCH, pos / CAL_COLS + 1, 1);
+            lv_label_set_text_fmt(cell->label, "%d", day);
+            lv_obj_remove_flag(cell->btn, LV_OBJ_FLAG_HIDDEN);
+        }
 
-        const bool is_today = (day == today);
+        const bool is_today = (day == now.today);
         const bool is_selected = (day == s_selected_day);
-        const cal_mark_t *mark = &s_marks[(day >= 1 && day <= CAL_MAX_MARKS) ? day - 1 : 0];
 
         /* Fill priority: selected > today > plain. Text colour follows, so a
-         * filled cell never keeps dark text on the accent colour. */
+         * filled cell never keeps dark text on the accent colour.
+         *
+         * "selected + today" is a state of its own on purpose: the selected
+         * branch writes the accent fill but must *not* touch outline_width, so a
+         * cell that was today keeps its ring when it is selected too. Clearing it
+         * would be a visible change against the previous build. */
+        cal_fill_t fill;
         if (is_selected) {
-            lv_obj_set_style_bg_opa(cell->btn, LV_OPA_COVER, 0);
-            lv_obj_set_style_bg_color(cell->btn, UI_COLOR_PRIMARY, 0);
-            lv_obj_set_style_text_color(cell->label, UI_COLOR_ON_PRIMARY, 0);
+            fill = is_today ? CAL_FILL_TODAY_SELECTED : CAL_FILL_SELECTED;
         } else if (is_today) {
-            lv_obj_set_style_bg_opa(cell->btn, LV_OPA_COVER, 0);
-            lv_obj_set_style_bg_color(cell->btn, UI_COLOR_SURFACE_ALT, 0);
-            lv_obj_set_style_outline_width(cell->btn, 2, 0);
-            lv_obj_set_style_outline_color(cell->btn, UI_COLOR_PRIMARY, 0);
-            lv_obj_set_style_text_color(cell->label, UI_COLOR_TEXT, 0);
+            fill = CAL_FILL_TODAY;
         } else {
-            lv_obj_set_style_bg_opa(cell->btn, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_text_color(cell->label, UI_COLOR_TEXT, 0);
+            fill = CAL_FILL_PLAIN;
         }
-        if (!is_today) {
-            lv_obj_set_style_outline_width(cell->btn, 0, 0);
+        if (cell->fill != (uint8_t)fill) {
+            cell->fill = (uint8_t)fill;
+            switch (fill) {
+            case CAL_FILL_SELECTED:
+                lv_obj_set_style_bg_opa(cell->btn, LV_OPA_COVER, 0);
+                lv_obj_set_style_bg_color(cell->btn, UI_COLOR_PRIMARY, 0);
+                lv_obj_set_style_text_color(cell->label, UI_COLOR_ON_PRIMARY, 0);
+                lv_obj_set_style_outline_width(cell->btn, 0, 0);
+                break;
+            case CAL_FILL_TODAY_SELECTED:
+                lv_obj_set_style_bg_opa(cell->btn, LV_OPA_COVER, 0);
+                lv_obj_set_style_bg_color(cell->btn, UI_COLOR_PRIMARY, 0);
+                lv_obj_set_style_text_color(cell->label, UI_COLOR_ON_PRIMARY, 0);
+                /* outline_width left exactly as it was - see above. */
+                break;
+            case CAL_FILL_TODAY:
+                lv_obj_set_style_bg_opa(cell->btn, LV_OPA_COVER, 0);
+                lv_obj_set_style_bg_color(cell->btn, UI_COLOR_SURFACE_ALT, 0);
+                lv_obj_set_style_outline_width(cell->btn, 2, 0);
+                lv_obj_set_style_outline_color(cell->btn, UI_COLOR_PRIMARY, 0);
+                lv_obj_set_style_text_color(cell->label, UI_COLOR_TEXT, 0);
+                break;
+            case CAL_FILL_PLAIN:
+            default:
+                lv_obj_set_style_bg_opa(cell->btn, LV_OPA_TRANSP, 0);
+                lv_obj_set_style_text_color(cell->label, UI_COLOR_TEXT, 0);
+                lv_obj_set_style_outline_width(cell->btn, 0, 0);
+                break;
+            }
         }
 
         /* The due marker is a small dot: orange while work is outstanding, muted
          * once everything due that day is done. Shape + colour together, so it
          * does not rely on colour alone. */
         if (cell->dot != NULL) {
+            const cal_mark_t *mark =
+                &s_marks[(day >= 1 && day <= CAL_MAX_MARKS) ? day - 1 : 0];
+            cal_dot_t dot = CAL_DOT_NONE;
             if (mark->open > 0) {
-                lv_obj_set_style_bg_color(cell->dot, UI_COLOR_WARNING, 0);
-                lv_obj_set_style_bg_opa(cell->dot, LV_OPA_COVER, 0);
-                lv_obj_remove_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
+                dot = CAL_DOT_OPEN;
             } else if (mark->done > 0) {
-                lv_obj_set_style_bg_color(cell->dot, UI_COLOR_SUCCESS, 0);
-                lv_obj_set_style_bg_opa(cell->dot, LV_OPA_COVER, 0);
-                lv_obj_remove_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
+                dot = CAL_DOT_DONE;
+            }
+
+            if (cell->dot_kind != (uint8_t)dot) {
+                cell->dot_kind = (uint8_t)dot;
+                if (dot == CAL_DOT_OPEN) {
+                    lv_obj_set_style_bg_color(cell->dot, UI_COLOR_WARNING, 0);
+                    lv_obj_set_style_bg_opa(cell->dot, LV_OPA_COVER, 0);
+                    lv_obj_remove_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
+                } else if (dot == CAL_DOT_DONE) {
+                    lv_obj_set_style_bg_color(cell->dot, UI_COLOR_SUCCESS, 0);
+                    lv_obj_set_style_bg_opa(cell->dot, LV_OPA_COVER, 0);
+                    lv_obj_remove_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(cell->dot, LV_OBJ_FLAG_HIDDEN);
+                }
             }
         }
     }
@@ -456,29 +713,46 @@ static void render_grid(void)
 /* Selected-day detail                                                       */
 /* ------------------------------------------------------------------------ */
 
-/** One todo line in the detail panel: "· 标题" or "✓ 标题". */
-static void detail_row_create(lv_obj_t *parent, const todo_item_t *it)
+/**
+ * The panel's text lines, created once by content_create().
+ *
+ * render_detail() used to lv_obj_clean() the list and create up to three labels
+ * on every tap: three allocations, three frees and a relayout of the panel, for
+ * text that is usually identical. The labels live here now and only their text
+ * and visibility are written, and only when they differ.
+ */
+static lv_obj_t *s_detail_rows[CAL_DETAIL_MAX_LINES];
+
+/**
+ * @brief Write one reusable detail line.
+ *
+ * lv_label_set_text() always frees and reallocates the text and invalidates the
+ * label - even when the text is identical - and every write re-lays out the flex
+ * column that gives the panel its height (rule 2). Identical text is therefore
+ * not written at all.
+ *
+ * @param idx    which of the CAL_DETAIL_MAX_LINES lines.
+ * @param muted  done items and the summary lines read in the muted colour.
+ */
+static void detail_row_paint(int idx, const char *text, bool muted)
 {
-    lv_obj_t *row = lv_label_create(parent);
+    if (idx < 0 || idx >= CAL_DETAIL_MAX_LINES) {
+        return;
+    }
+    lv_obj_t *row = s_detail_rows[idx];
     if (row == NULL) {
         return;
     }
-    lv_obj_set_width(row, LV_PCT(100));
-    lv_label_set_long_mode(row, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_style_text_font(row, ui_font(UI_FONT_SMALL), 0);
-    /* Mark completion with a leading check and a muted colour: LVGL has no
-     * text-decoration, same convention as the todo page. */
-    if (it->done) {
-        lv_label_set_text_fmt(row, "✓ %s", it->title);
-        lv_obj_set_style_text_color(row, UI_COLOR_TEXT_MUTED, 0);
-    } else {
-        lv_label_set_text_fmt(row, "· %s", it->title);
-        lv_obj_set_style_text_color(row, UI_COLOR_TEXT, 0);
+    const char *cur = lv_label_get_text(row);
+    if (cur == NULL || strcmp(cur, text) != 0) {
+        lv_label_set_text(row, text);
+        lv_obj_set_style_text_color(row, muted ? UI_COLOR_TEXT_MUTED : UI_COLOR_TEXT, 0);
     }
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
 }
 
-/** Rebuild the panel under the grid for s_selected_day. */
-static void render_detail(void)
+/** Repaint the panel under the grid for s_selected_day. */
+static void render_detail(const cal_snap_t *snap)
 {
     if (s_detail == NULL || s_detail_title == NULL || s_detail_list == NULL ||
         s_detail_hint == NULL) {
@@ -511,61 +785,159 @@ static void render_detail(void)
         wd = s_week_names[sel.tm_wday];
     }
 
-    /* Rebuild the lines: a day holds a handful of items at most, so the churn is
-     * not worth an incremental scheme. */
-    lv_obj_clean(s_detail_list);
-
-    todo_item_t *items = NULL;
-    size_t count = 0;
-    if (todo_list(&items, &count) != ESP_OK) {
-        return;
-    }
-
-    /* First pass: how many todos are due that day (the "共 N 项" in the title). */
+    /*
+     * One pass over the list. It counts the todos due on the selected day (the
+     * "共 N 项" in the title) and remembers the first CAL_DETAIL_MAX_LINES of
+     * them, which is all the panel can show - so the date of each item is
+     * converted exactly once instead of once per pass (the old code walked the
+     * list twice and ran localtime_r() again for every item).
+     */
+    const todo_item_t *first[CAL_DETAIL_MAX_LINES] = { NULL };
     size_t total = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (due_on_day(&items[i], s_year, s_month, s_selected_day)) {
-            total++;
-        }
-    }
-
-    /* Second pass: at most CAL_DETAIL_MAX_LINES lines. When the day holds more
-     * todos than that, the last line becomes the "还有 N 条" summary - a fourth
-     * line would push the panel past its budget and squeeze the grid. */
-    const size_t body = (total > CAL_DETAIL_MAX_LINES) ? (CAL_DETAIL_MAX_LINES - 1) : total;
-    size_t drawn = 0;
-    for (size_t i = 0; i < count && drawn < body; i++) {
-        const todo_item_t *it = &items[i];
-        if (!due_on_day(it, s_year, s_month, s_selected_day)) {
+    for (size_t i = 0; i < snap->count; i++) {
+        const todo_item_t *it = &snap->items[i];
+        int year = 0;
+        int month = 0;
+        int day = 0;
+        if (!due_date(it, &year, &month, &day)) {
             continue;
         }
-        detail_row_create(s_detail_list, it);
-        drawn++;
+        if (year != s_year || month != s_month || day != s_selected_day) {
+            continue;
+        }
+        if (total < CAL_DETAIL_MAX_LINES) {
+            first[total] = it;
+        }
+        total++;
+    }
+
+    /* At most CAL_DETAIL_MAX_LINES lines. When the day holds more todos than
+     * that, the last line becomes the "还有 N 条" summary - a fourth line would
+     * push the panel past its budget and squeeze the grid. */
+    const size_t body = (total > CAL_DETAIL_MAX_LINES) ? (CAL_DETAIL_MAX_LINES - 1) : total;
+    char line[TODO_TITLE_MAX + 8];
+    size_t used = 0;
+    for (size_t i = 0; i < body; i++) {
+        /* Mark completion with a leading check and a muted colour: LVGL has no
+         * text-decoration, same convention as the todo page. */
+        if (first[i]->done) {
+            snprintf(line, sizeof(line), "✓ %s", first[i]->title);
+        } else {
+            snprintf(line, sizeof(line), "· %s", first[i]->title);
+        }
+        detail_row_paint((int)used, line, first[i]->done);
+        used++;
     }
 
     if (total > body) {
-        lv_obj_t *more = lv_label_create(s_detail_list);
-        if (more != NULL) {
-            lv_obj_set_width(more, LV_PCT(100));
-            lv_label_set_long_mode(more, LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_style_text_font(more, ui_font(UI_FONT_SMALL), 0);
-            lv_obj_set_style_text_color(more, UI_COLOR_TEXT_MUTED, 0);
-            lv_label_set_text_fmt(more, "还有 %u 条", (unsigned)(total - body));
-        }
+        snprintf(line, sizeof(line), "还有 %u 条", (unsigned)(total - body));
+        detail_row_paint((int)used, line, true);
+        used++;
     } else if (total == 0) {
-        lv_obj_t *empty = lv_label_create(s_detail_list);
-        if (empty != NULL) {
-            lv_obj_set_width(empty, LV_PCT(100));
-            lv_label_set_text(empty, "这一天没有到期待办");
-            lv_obj_set_style_text_font(empty, ui_font(UI_FONT_SMALL), 0);
-            lv_obj_set_style_text_color(empty, UI_COLOR_TEXT_MUTED, 0);
+        detail_row_paint((int)used, "这一天没有到期待办", true);
+        used++;
+    }
+
+    /* The lines this repaint does not use hide again (they used to be deleted). */
+    for (size_t i = used; i < CAL_DETAIL_MAX_LINES; i++) {
+        if (s_detail_rows[i] != NULL) {
+            lv_obj_add_flag(s_detail_rows[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
 
     lv_label_set_text_fmt(s_detail_title, "%d 月 %d 日 · 星期%s · 共 %u 项",
                            s_month, s_selected_day, wd, (unsigned)total);
+}
 
-    todo_free_list(items);
+/* ------------------------------------------------------------------------ */
+/* One repaint                                                               */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * Repaint both halves of the page from one snapshot of the list.
+ *
+ * The grid (due dots + month counter) and the detail panel used to call
+ * todo_list() independently, i.e. the whole list was copied and sorted twice per
+ * tap and twice per event; they share one copy now (see cal_snap_t).
+ *
+ * The inputs of the repaint are recorded at the end so calendar_on_event() can
+ * tell a relevant event from an irrelevant one (see page_paint_stale()).
+ */
+static void refresh_page(const cal_snap_t *snap)
+{
+    render_grid(snap);
+    render_detail(snap);
+
+    /* A snapshot that could not be taken must not be remembered: the next event
+     * has to retry instead of trusting a repaint that showed nothing. */
+    s_paint.valid = snap->ok;
+    if (snap->ok) {
+        s_paint.version = snap->version;
+        s_paint.year = s_year;
+        s_paint.month = s_month;
+        s_paint.selected = s_selected_day;
+        s_paint.today = read_now().today;
+        s_paint.synced = s_have_date;
+    }
+}
+
+/** Snapshot the list, repaint both halves from it, release it. */
+static void repaint_page(void)
+{
+    cal_snap_t snap;
+    snap_take(&snap);
+    refresh_page(&snap);
+    snap_release(&snap);
+}
+
+/**
+ * Repaint the grid only, with a snapshot of its own.
+ *
+ * The clock paths (midnight, the first synchronisation) refresh the grid without
+ * touching the panel, exactly as before. The snapshot keeps the dot cache keyed
+ * on the list version it was actually built from.
+ */
+static void repaint_grid(void)
+{
+    /* 页面被隐藏时内容块已销毁：render_grid() 会自己返回，但快照要先分配
+     * （整份清单拷贝 + qsort），不必为一个什么都画不了的刷新付这笔钱。 */
+    if (s_grid == NULL) {
+        return;
+    }
+    cal_snap_t snap;
+    snap_take(&snap);
+    render_grid(&snap);
+    snap_release(&snap);
+}
+
+/**
+ * Would a full repaint change anything on screen?
+ *
+ * calendar_on_event() used to run refresh_clock() plus a full repaint for every
+ * event it is bound to - 31 cells with up to five style properties each, plus
+ * the panel - even when the event carried no change this page can show. An event
+ * that moves none of the inputs below must not do that. Everything checked here
+ * is an integer compare plus one atomic load: no snapshot, no clock conversion,
+ * no allocation.
+ */
+static bool page_paint_stale(void)
+{
+    if (!s_paint.valid) {
+        return true;
+    }
+    if (todo_version() != s_paint.version) {
+        return true;
+    }
+    if (s_have_date != s_paint.synced) {
+        return true;
+    }
+    if (s_year != s_paint.year || s_month != s_paint.month) {
+        return true;
+    }
+    if (s_selected_day != s_paint.selected) {
+        return true;
+    }
+    return read_now().today != s_paint.today;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -586,8 +958,7 @@ static void shift_month(int delta)
     /* The selected day belongs to the month that was on screen; drop it rather
      * than silently reinterpreting the number in the new month. */
     s_selected_day = 0;
-    render_grid();
-    render_detail();
+    repaint_page();
 }
 
 static void prev_clicked_cb(lv_event_t *e)
@@ -613,8 +984,7 @@ static void today_clicked_cb(lv_event_t *e)
     s_year = now.tm_year + 1900;
     s_month = now.tm_mon + 1;
     s_selected_day = now.tm_mday;
-    render_grid();
-    render_detail();
+    repaint_page();
 }
 
 static void refresh_clicked_cb(lv_event_t *e)
@@ -669,7 +1039,7 @@ static void refresh_clock(void)
         }
         if (s_have_date) {
             s_have_date = false;
-            render_grid();
+            repaint_grid();
         }
         return;
     }
@@ -720,11 +1090,11 @@ static void refresh_clock(void)
         s_have_date = true;
         s_year = now.tm_year + 1900;
         s_month = now.tm_mon + 1;
-        render_grid();
+        repaint_grid();
     } else if (date_changed) {
         /* Midnight: today's highlight and the month counter have to follow. This
          * happens once a day, not on the 1 Hz path. */
-        render_grid();
+        repaint_grid();
     }
 }
 
@@ -799,6 +1169,9 @@ static void content_destroy(void)
     }
     /* The cell handles are gone with the grid. */
     memset(s_cells, 0, sizeof(s_cells));
+    /* The geometry cache and the repaint inputs describe objects that are gone. */
+    memset(&s_grid_paint, 0, sizeof(s_grid_paint));
+    s_paint.valid = false;
 
     if (s_detail != NULL) {
         /* The title, the line list and the hint are children of the panel. */
@@ -808,6 +1181,7 @@ static void content_destroy(void)
     s_detail_title = NULL;
     s_detail_list = NULL;
     s_detail_hint = NULL;
+    memset(s_detail_rows, 0, sizeof(s_detail_rows));
 }
 
 /**
@@ -884,6 +1258,10 @@ static bool content_create(lv_obj_t *parent)
             return false;
         }
         cell->btn = btn;
+        /* Nothing painted yet: the first repaint writes the whole state even if
+         * it matches the creation defaults (see cal_cell_t). */
+        cell->fill = CAL_PAINT_UNSET;
+        cell->dot_kind = CAL_PAINT_UNSET;
         lv_obj_remove_style_all(btn);
         lv_obj_set_style_radius(btn, 6, 0);
         lv_obj_set_style_pad_all(btn, 2, 0);
@@ -977,6 +1355,26 @@ static bool content_create(lv_obj_t *parent)
     lv_obj_set_style_pad_row(s_detail_list, 1, 0);
     lv_obj_remove_flag(s_detail_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_detail_list, LV_OBJ_FLAG_HIDDEN);
+
+    /*
+     * The up-to-three todo lines, created once and reused: render_detail()
+     * rewrites only the lines whose text actually changed instead of deleting and
+     * recreating the whole list on every tap (rule 2).
+     */
+    for (int i = 0; i < CAL_DETAIL_MAX_LINES; i++) {
+        lv_obj_t *row = lv_label_create(s_detail_list);
+        if (row == NULL) {
+            content_destroy();
+            return false;
+        }
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_label_set_long_mode(row, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_font(row, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(row, UI_COLOR_TEXT, 0);
+        lv_label_set_text(row, "");
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        s_detail_rows[i] = row;
+    }
 
     /* Shown while no day is selected. */
     s_detail_hint = lv_label_create(s_detail);
@@ -1166,8 +1564,7 @@ static esp_err_t calendar_create(lv_obj_t *parent)
         s_month = 1;
     }
     s_selected_day = 0;
-    render_grid();
-    render_detail();
+    repaint_page();
     refresh_clock();
 
     SYS_LOGD(TAG, "calendar page built");
@@ -1203,8 +1600,7 @@ static esp_err_t calendar_on_show(void)
      * only cover changes that happen *while* this page is visible, and they are
      * delivered to the page even when it is hidden - re-rendering once on entry
      * keeps the grid honest either way. */
-    render_grid();
-    render_detail();
+    repaint_page();
     return ESP_OK;
 }
 
@@ -1247,13 +1643,35 @@ static esp_err_t calendar_on_tick(void)
  */
 static esp_err_t calendar_on_event(int32_t event_id, void *data)
 {
-    (void)event_id;
     (void)data;
+
+    /*
+     * A timezone change moves the local date of every due stamp, and the dot
+     * cache is keyed on the list version and the month only: drop it (and the
+     * repaint inputs) so the repaint below recomputes. This page is only bound to
+     * CALENDAR_EVENT_TIME_SYNCED, CALENDAR_EVENT_TIMEZONE_CHANGED and
+     * TODO_EVENT_LIST_CHANGED, so the id is unambiguous here.
+     */
+    if (event_id == CALENDAR_EVENT_TIMEZONE_CHANGED) {
+        s_marks_valid = false;
+        s_paint.valid = false;
+    }
+
     /* refresh_clock() adopts the real month the first time the clock is valid, so
-     * a sync that lands after the page was built also fixes the month on screen. */
+     * a sync that lands after the page was built also fixes the month on screen.
+     * It writes a label only when a field it shows actually changed. */
     refresh_clock();
-    render_grid();
-    render_detail();
+
+    /*
+     * Everything else is gated: a repaint writes 31 cells (up to five style
+     * properties each) plus the panel, and most of the events this page receives
+     * change none of it - a todo edited on another page, a sync result, or a
+     * request that was deferred while the page was hidden and is replayed on
+     * entry, right after on_show() already painted everything.
+     */
+    if (page_paint_stale()) {
+        repaint_page();
+    }
     return ESP_OK;
 }
 

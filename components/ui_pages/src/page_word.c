@@ -12,6 +12,7 @@
  * is the "翻卡：先单词，后释义" behaviour the requirement asks for.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,6 +68,14 @@ static bool s_revealed;
 static EXT_RAM_BSS_ATTR maimemo_enrich_t s_enrich;
 static bool s_enrich_valid;
 static bool s_enrich_pending;
+/**
+ * Spelling the cached enrichment above belongs to, empty when there is none.
+ *
+ * Lets a card that is visited twice in one session (queue wrap-around, or
+ * 重新开始) reuse its 助记/例句 instead of starting another 5 KB worker for a
+ * result already in hand - see enrich_start().
+ */
+static EXT_RAM_BSS_ATTR char s_enrich_spelling[WORD_SPELLING_MAX];
 
 /* ------------------------------------------------------------------------ */
 /* Studied-word uplink (v1.4.0)                                              */
@@ -214,6 +223,53 @@ static void uplink_add(const char *spelling)
 /* Rendering                                                                 */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * Scratch buffer for the card body (spelling + 释义 + 例句).
+ *
+ * In PSRAM rather than on the stack: the LVGL task's stack is internal RAM and
+ * is exactly what this page must not grow (AGENT.md 9.0.8 ⑥). A single shared
+ * buffer is safe because render_card()/render_enrich() only ever run on the
+ * LVGL task - page event callbacks, page hooks and lv_async_call() are all
+ * marshalled there (AGENT.md 9.0.1.1 rule 1). Sized from the field maxima, so
+ * the formats below cannot truncate.
+ */
+static EXT_RAM_BSS_ATTR char s_card_text[WORD_SPELLING_MAX + WORD_MEANING_MAX +
+                                          WORD_EXAMPLE_MAX + 8];
+
+/**
+ * Write a label only when its text really changed (AGENT.md 9.0.1.1 rule 2).
+ *
+ * lv_label_set_text() and lv_label_set_text_fmt() free and re-allocate the
+ * label's text buffer and mark it for a full text re-layout even when the new
+ * string is byte-identical (lv_label.c: set_text_internal() /
+ * lv_label_set_text_vfmt() -> lv_label_mark_need_refr_text()). On this page the
+ * card label is the most expensive one to re-wrap (spelling + meaning + example,
+ * LV_LABEL_LONG_MODE_WRAP, TITLE font), and the same card is rendered up to
+ * three times in a row: on_show, the reveal/grade path, and again from
+ * enrich_ready_async() when a worker finishes - even when it changed nothing.
+ *
+ * Same contract as label_set_cached() in page_settings.c, with one deliberate
+ * difference: the cache *is* the label's own text instead of a static copy.
+ * The card, hint and footnote labels are destroyed and rebuilt on every page
+ * switch (content_destroy()), so a static copy would have to be invalidated
+ * there or the rebuilt label would come back blank; lv_label_get_text() can
+ * never go stale and this page's internal BSS does not grow.
+ */
+static void label_set_cached(lv_obj_t *label, const char *text)
+{
+    if (label == NULL) {
+        return;
+    }
+    if (text == NULL) {
+        text = "";
+    }
+    const char *current = lv_label_get_text(label);
+    if (current != NULL && strcmp(current, text) == 0) {
+        return;
+    }
+    lv_label_set_text(label, text);
+}
+
 static void render_enrich(void)
 {
     if (s_enrich_label == NULL) {
@@ -246,7 +302,7 @@ static void render_enrich(void)
                  s_enrich.example);
     }
 
-    lv_label_set_text(s_enrich_label, text);
+    label_set_cached(s_enrich_label, text);
     lv_obj_remove_flag(s_enrich_label, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -279,6 +335,38 @@ static void enrich_ready_async(void *arg)
 static esp_err_t maimemo_sync_done_event(int32_t event_id, void *data);
 static esp_err_t maimemo_sync_failed_event(int32_t event_id, void *data);
 
+/**
+ * Copy the parts of an enrichment result into the card's missing fields.
+ *
+ * v1.4.0: this is where a cloud-only card gets its body text. The queue is
+ * built without any network content (see cloud_fill_content in
+ * word_service.c), so the meaning the user is about to read arrives here.
+ *
+ * Only the fields the card is missing are filled: a local-book card keeps its
+ * curated text even if the cloud would say something different.
+ *
+ * Called from the enrich worker and, for a card whose result is already cached,
+ * from enrich_start() on the LVGL task - hence the shared helper.
+ *
+ * @return true when the card body actually gained something.
+ */
+static bool enrich_apply_to_card(const maimemo_enrich_t *src)
+{
+    if (src == NULL) {
+        return false;
+    }
+    bool changed = false;
+    if (s_word.meaning[0] == '\0' && src->meaning[0] != '\0') {
+        strlcpy(s_word.meaning, src->meaning, sizeof(s_word.meaning));
+        changed = true;
+    }
+    if (s_word.example[0] == '\0' && src->example[0] != '\0') {
+        strlcpy(s_word.example, src->example, sizeof(s_word.example));
+        changed = true;
+    }
+    return changed;
+}
+
 static void enrich_worker(void *arg)
 {
     char *spelling = (char *)arg;
@@ -297,29 +385,10 @@ static void enrich_worker(void *arg)
         SYS_LOGD(TAG, "no enrichment (%s)", esp_err_to_name(err));
     }
 
-    /*
-     * v1.4.0: this is where a cloud-only card gets its body text. The queue is
-     * built without any network content (see cloud_fill_content in
-     * word_service.c), so the meaning the user is about to read arrives here.
-     *
-     * Only the fields the card is missing are filled: a local-book card keeps
-     * its curated text even if the cloud would say something different.
-     */
-    if (err == ESP_OK) {
-        bool changed = false;
-        if (s_word.meaning[0] == '\0' && enrich.meaning[0] != '\0') {
-            strlcpy(s_word.meaning, enrich.meaning, sizeof(s_word.meaning));
-            changed = true;
-        }
-        if (s_word.example[0] == '\0' && enrich.example[0] != '\0') {
-            strlcpy(s_word.example, enrich.example, sizeof(s_word.example));
-            changed = true;
-        }
-        if (changed) {
-            SYS_LOGI(TAG, "'%s' got its content from MaiMemo (释义 %u B, 例句 %u B)",
-                     spelling, (unsigned)strlen(enrich.meaning),
-                     (unsigned)strlen(enrich.example));
-        }
+    if (err == ESP_OK && enrich_apply_to_card(&enrich)) {
+        SYS_LOGI(TAG, "'%s' got its content from MaiMemo (释义 %u B, 例句 %u B)",
+                 spelling, (unsigned)strlen(enrich.meaning),
+                 (unsigned)strlen(enrich.example));
     }
 
     free(spelling);
@@ -343,17 +412,47 @@ static void enrich_worker(void *arg)
  *
  * The prefetch is still skipped when the card already has everything, which is
  * the common case: most queue words are in the local book.
+ *
+ * A card visited a second time in one session (queue wrap-around, 重新开始)
+ * also skips it: its 助记/例句 are still in s_enrich, keyed by
+ * s_enrich_spelling, so re-fetching would spend another 5 KB worker to obtain a
+ * result already in hand. Only the card body has to be refilled, because
+ * word_next() overwrote s_word with the queue's copy (which never carries
+ * cloud 释义/例句). Nothing has to be repainted: next_word() has just rendered
+ * the front of the card, and the cached footnote is put back by
+ * render_enrich() when the user reveals it.
  */
 static void enrich_start(const char *spelling)
 {
-    memset(&s_enrich, 0, sizeof(s_enrich));
-    s_enrich_valid = false;
+    /*
+     * Is this request for the card whose enrichment is already cached?
+     * Spellings come from the queue (s_word.spelling) and are compared exactly:
+     * a near miss simply starts a worker, which is the old behaviour.
+     */
+    const bool cached = spelling != NULL && spelling[0] != '\0' &&
+                        s_enrich_spelling[0] != '\0' &&
+                        strcmp(spelling, s_enrich_spelling) == 0;
+
+    if (!cached) {
+        memset(&s_enrich, 0, sizeof(s_enrich));
+        s_enrich_valid = false;
+        s_enrich_spelling[0] = '\0';
+    }
+
+    /* The front of the card never shows the footnote; render_enrich() puts it
+     * back when the card is revealed. */
     if (s_enrich_label != NULL) {
         lv_obj_add_flag(s_enrich_label, LV_OBJ_FLAG_HIDDEN);
     }
 
     if (spelling == NULL || spelling[0] == '\0' || !maimemo_has_token() ||
         s_enrich_pending) {
+        return;
+    }
+
+    /* A known-good result for this very card: no worker at all. */
+    if (cached && s_enrich_valid) {
+        (void)enrich_apply_to_card(&s_enrich);
         return;
     }
 
@@ -373,6 +472,7 @@ static void enrich_start(const char *spelling)
     if (copy == NULL) {
         return;
     }
+    strlcpy(s_enrich_spelling, spelling, sizeof(s_enrich_spelling));
     s_enrich_pending = true;
     /* 5 KB: TLS handshake plus JSON parsing, and paging after a 24 KB body.
      * The stack must be internal RAM and one is created per card shown, so this
@@ -382,6 +482,7 @@ static void enrich_start(const char *spelling)
      * flag is cleared and the page carries on. */
     if (xTaskCreate(enrich_worker, "th_mm_enrich", 5120, copy, 3, NULL) != pdPASS) {
         s_enrich_pending = false;
+        s_enrich_spelling[0] = '\0';
         free(copy);
         SYS_LOGD(TAG, "no memory for the enrichment worker; skipping 助记");
     }
@@ -394,8 +495,8 @@ static void render_card(void)
     }
 
     if (!s_have_word) {
-        lv_label_set_text(s_card_label, "词库为空\n请把词库放到 words/ 后重开");
-        lv_label_set_text(s_hint_label, "");
+        label_set_cached(s_card_label, "词库为空\n请把词库放到 words/ 后重开");
+        label_set_cached(s_hint_label, "");
         if (s_grade_bar != NULL) {
             lv_obj_add_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
         }
@@ -405,11 +506,13 @@ static void render_card(void)
     if (!s_revealed) {
         /* Front: spelling and phonetic only. */
         if (s_word.phonetic[0] != '\0') {
-            lv_label_set_text_fmt(s_card_label, "%s\n%s", s_word.spelling, s_word.phonetic);
+            snprintf(s_card_text, sizeof(s_card_text), "%s\n%s", s_word.spelling,
+                     s_word.phonetic);
         } else {
-            lv_label_set_text(s_card_label, s_word.spelling);
+            strlcpy(s_card_text, s_word.spelling, sizeof(s_card_text));
         }
-        lv_label_set_text(s_hint_label, "点击卡片查看释义");
+        label_set_cached(s_card_label, s_card_text);
+        label_set_cached(s_hint_label, "点击卡片查看释义");
         if (s_grade_bar != NULL) {
             lv_obj_add_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
         }
@@ -431,10 +534,11 @@ static void render_card(void)
 
         if (meaning == NULL) {
             const bool cloud_card = (s_word.id == WORD_ID_CLOUD) || word_cloud_mode();
-            lv_label_set_text_fmt(s_card_label, "%s\n\n%s", s_word.spelling,
-                                  cloud_card ? "（墨墨未返回释义：可在网页上位机点「探测令牌能力」查看原因）"
-                                             : "（无释义）");
-            lv_label_set_text(s_hint_label, "选择熟悉度，进入下一张");
+            snprintf(s_card_text, sizeof(s_card_text), "%s\n\n%s", s_word.spelling,
+                     cloud_card ? "（墨墨未返回释义：可在网页上位机点「探测令牌能力」查看原因）"
+                                : "（无释义）");
+            label_set_cached(s_card_label, s_card_text);
+            label_set_cached(s_hint_label, "选择熟悉度，进入下一张");
             if (s_grade_bar != NULL) {
                 lv_obj_remove_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
             }
@@ -443,12 +547,13 @@ static void render_card(void)
         }
 
         if (example != NULL) {
-            lv_label_set_text_fmt(s_card_label, "%s\n\n%s\n\n%s", s_word.spelling, meaning,
-                                  example);
+            snprintf(s_card_text, sizeof(s_card_text), "%s\n\n%s\n\n%s", s_word.spelling,
+                     meaning, example);
         } else {
-            lv_label_set_text_fmt(s_card_label, "%s\n\n%s", s_word.spelling, meaning);
+            snprintf(s_card_text, sizeof(s_card_text), "%s\n\n%s", s_word.spelling, meaning);
         }
-        lv_label_set_text(s_hint_label, "选择熟悉度，进入下一张");
+        label_set_cached(s_card_label, s_card_text);
+        label_set_cached(s_hint_label, "选择熟悉度，进入下一张");
         if (s_grade_bar != NULL) {
             lv_obj_remove_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
         }
@@ -467,7 +572,9 @@ static void render_progress(void)
             word_cloud_mode() && word_cloud_weak(NULL, 0, &weak) == ESP_OK && weak > 0;
         if (have_weak) {
             lv_obj_remove_flag(s_weak_btn, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text_fmt(s_weak_btn_label, "易忘 %u", (unsigned)weak);
+            char text[32];
+            snprintf(text, sizeof(text), "易忘 %u", (unsigned)weak);
+            label_set_cached(s_weak_btn_label, text);
         } else {
             lv_obj_add_flag(s_weak_btn, LV_OBJ_FLAG_HIDDEN);
         }
@@ -484,43 +591,42 @@ static void render_progress(void)
          * driving the cards, 本地 means the offline book is.
          */
         const bool cloud_queue = word_cloud_mode() && word_cloud_count() > 0;
-        lv_label_set_text_fmt(s_progress_label, "%s %u/%u · 等级 %u",
-                              cloud_queue ? "墨墨今日" : "今日队列",
-                              (unsigned)position, (unsigned)total,
-                              s_have_word ? s_word.level : 0);
+        char text[96];
+        snprintf(text, sizeof(text), "%s %u/%u · 等级 %u",
+                 cloud_queue ? "墨墨今日" : "今日队列", (unsigned)position,
+                 (unsigned)total, s_have_word ? s_word.level : 0);
+        label_set_cached(s_progress_label, text);
     }
 
     if (s_stats_label != NULL) {
         /* In cloud mode the account's own progress is the meaningful number, so
          * show that instead of the local book's counters (which would read
          * "0/833" no matter how much the user studied on their phone). */
+        char text[160];
         maimemo_progress_t cloud;
         if (word_cloud_mode() && maimemo_get_cached_progress(&cloud) == ESP_OK) {
             /* Show seconds below a minute: rounding 59 s down to "0 分" reads as
              * "you have not studied", which is both wrong and discouraging. */
             if (cloud.study_time_ms < 60000) {
-                lv_label_set_text_fmt(s_stats_label,
-                                      "墨墨今日 %d/%d · 已用 %d 秒 · 计划 %d 词%s",
-                                      cloud.finished, cloud.total, cloud.study_time_ms / 1000,
-                                      cloud.due_count,
-                                      (word_cloud_count() > 0) ? "" : " · 待同步");
+                snprintf(text, sizeof(text), "墨墨今日 %d/%d · 已用 %d 秒 · 计划 %d 词%s",
+                         cloud.finished, cloud.total, cloud.study_time_ms / 1000,
+                         cloud.due_count, (word_cloud_count() > 0) ? "" : " · 待同步");
             } else {
-                lv_label_set_text_fmt(s_stats_label,
-                                      "墨墨今日 %d/%d · 已用 %d 分 · 计划 %d 词%s",
-                                      cloud.finished, cloud.total, cloud.study_time_ms / 60000,
-                                      cloud.due_count,
-                                      (word_cloud_count() > 0) ? "" : " · 待同步");
+                snprintf(text, sizeof(text), "墨墨今日 %d/%d · 已用 %d 分 · 计划 %d 词%s",
+                         cloud.finished, cloud.total, cloud.study_time_ms / 60000,
+                         cloud.due_count, (word_cloud_count() > 0) ? "" : " · 待同步");
             }
+            label_set_cached(s_stats_label, text);
             return;
         }
 
         word_stats_t stats;
         if (word_stats(&stats) == ESP_OK) {
-            lv_label_set_text_fmt(s_stats_label,
-                                  "词库 %u 词 · 新词 %u · 待复习 %u · 已掌握 %u%s",
-                                  (unsigned)stats.total, (unsigned)stats.new_words,
-                                  (unsigned)stats.due, (unsigned)stats.learned,
-                                  word_cloud_mode() ? " · 云端待同步" : "");
+            snprintf(text, sizeof(text), "词库 %u 词 · 新词 %u · 待复习 %u · 已掌握 %u%s",
+                     (unsigned)stats.total, (unsigned)stats.new_words,
+                     (unsigned)stats.due, (unsigned)stats.learned,
+                     word_cloud_mode() ? " · 云端待同步" : "");
+            label_set_cached(s_stats_label, text);
         }
     }
 }

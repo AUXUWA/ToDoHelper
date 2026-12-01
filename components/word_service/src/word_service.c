@@ -61,6 +61,8 @@ static size_t s_count;
 static uint16_t *s_queue;
 static size_t s_queue_len;
 static size_t s_queue_pos;
+/** Which day (now_stamp / 86400) the queue was built for; 0 = never built. */
+static int64_t s_queue_day;
 
 static char s_book[32] = WORD_DEFAULT_BOOK;
 static uint32_t s_daily_count = CONFIG_TODOHELPER_WORD_DAILY_COUNT;
@@ -1687,10 +1689,23 @@ static esp_err_t build_queue(void)
     }
 
     const int64_t now = now_stamp();
+    const int64_t today = now / 86400;
     const size_t capacity = (size_t)s_daily_count;
     size_t len = 0;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /*
+     * 另一个任务可能已经在这条路径上把今天的队列建好了（httpd 的
+     * /api/word/today 与 LVGL 的 word_next() 都会在判断“过期”之后走到这里）。
+     * 再建一次不只是白算：s_queue_pos 会被清回 0，用户会看到重复的卡片。
+     * 所以在锁内再确认一次。
+     */
+    if (s_queue != NULL && s_queue_len > 0 && s_queue_day == today) {
+        xSemaphoreGive(s_lock);
+        heap_caps_free(queue);
+        return ESP_OK;
+    }
 
     /* Pass 1: due reviews, ordered by deadline then id. */
     for (size_t i = 0; i < s_count && len < capacity; i++) {
@@ -1743,6 +1758,7 @@ static esp_err_t build_queue(void)
     s_queue = queue;
     s_queue_len = len;
     s_queue_pos = 0;
+    s_queue_day = today;
     xSemaphoreGive(s_lock);
 
     return ESP_OK;
@@ -1791,9 +1807,28 @@ esp_err_t word_get_today(word_item_t *out, size_t max, size_t *count)
         return ESP_OK;
     }
 
-    esp_err_t err = build_queue();
-    if (err != ESP_OK) {
-        return err;
+    /*
+     * Rebuild only when the queue is actually stale.
+     *
+     * This endpoint is polled by the page and the web console ("what is today's
+     * list?"), and build_queue() used to run on every call: two full passes over
+     * the book, a ~2.5k-entry scan and a fresh PSRAM allocation - and, worse,
+     * `s_queue_pos = 0`, which silently rewound the user's /next cursor. The
+     * setters that must invalidate the queue already clear s_queue_len (or bump
+     * to a new day), so a same-day, same-config call is a pure copy.
+     */
+    const int64_t today = now_stamp() / 86400;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool queue_stale = (s_queue == NULL) || (s_queue_len == 0) ||
+                             (s_queue_day != today);
+    xSemaphoreGive(s_lock);
+
+    esp_err_t err = ESP_OK;
+    if (queue_stale) {
+        err = build_queue();
+        if (err != ESP_OK) {
+            return err;
+        }
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
