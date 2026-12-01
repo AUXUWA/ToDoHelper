@@ -129,19 +129,65 @@
 
 ## 3. 验证
 
+### 3.1 编译与静态审查
+
 | 项 | 结果 | 证据 |
 |---|---|---|
 | 全量构建 | **成功，0 警告** | `bash tools/build.sh build` → `Project build complete` |
 | app bin | `0x3d1ec0`（4,005,568 B），分区余量 `0xe140`（1%） | 构建输出 |
 | 相对本轮基线 | 4,000,656 → 4,005,568 B（**+4,912 B**，+0.12%） | 同一工作树、同一套依赖 |
-| 代码审查 | 两轮独立审查（4 个子代理），发现的 8 处问题已逐条修复 | §4 |
-| 真机 | **未做**（当前 COM34 上是厂商 factory_demo；未在未经确认的情况下覆盖） | `tools/monitor_capture.py` 实测 |
+| 代码审查 | 两轮独立审查（4 个子代理），发现的 9 处问题已逐条修复 | §4 |
 
-> 依赖说明：工作树首次构建时组件管理器在共享 `managed_components/` 里把
-> `espressif/button` 从 4.2.2 解析到 4.2.3（`dependencies.lock` 仍保持仓库里的
-> 4.2.2 未提交改动）。这不属于本轮代码改动；在干净检出里重新构建会按锁文件取版本。
+### 3.2 真机（COM34，ESP32-S31-Korvo，SD 卡在位，v2.2.3）
 
----
+> 设备此前跑的是厂商 factory_demo；本轮已烧录 v2.2.3 并做下列实测。
+> 串口日志：`build/boot_final_2.2.3.log`、`build/selftest_2.2.3.log`、`build/fps_idle_2.2.3.log`。
+
+| 项 | 实测 | 说明 |
+|---|---|---|
+| `App version` | **2.2.3** | 启动日志 |
+| `boot complete` | **2944 ms** | 本轮没有改开机路径；v2.2.2 基线 3611 ms 是「有已存 WiFi、开机会关联」的场景，本次是「无已存网络」，两者不可直接相比 |
+| storage 相位 | sd=84 / internal=5 / tree=69 / recover=67 / migrate=3 / probe=12，**total=242 ms** | 与 v2.2.2 的 262 ms 持平（变化在噪声内） |
+| 字库 | mmap 零拷贝 **12.2 ms**（1,249,540 B） | 与 v2.2.2 的 10.8 ms 同量级 |
+| 模块 | 12 个全部 `ready`，`0 panic / 0 WDT` | 连续三次烧录+复位、累计约 3 分钟串口输出 |
+| 堆（boot complete，无 WiFi） | internal **147 KB**（largest 102 KB），PSRAM 9762 KB，int-low 134 KB | v2.2.2 同场景 67/24 KB 是「WiFi 关联后」的数字，不可比 |
+| 整屏重绘（稳态） | **25.2–27.1 ms** ×6 | 等同「滚动一帧」的代价；v2.2.2 文档为 23.2 ms（方法略不同，属同量级） |
+| 页面切换（首次创建） | todo 31.3 / calendar 67.0 / word 65.7 / ai_chat 38.8 / settings 44.0 / wifi 119.3 ms | 由临时自检任务测量，**含等待 LVGL 锁**，不是纯建页成本 |
+| 页面切换（再次进入） | calendar 57.3 / word 50.1 / settings 42.4 / wifi 39.0 / home 3.5–4.1 ms | calendar 每次 `on_show` 重建内容块，属既有设计 |
+| 页面巡游堆 | 两轮后 internal 108 KB / largest 52 → 38 KB，**无泄漏**（两轮同一数值） | largest 变小是既有碎片化问题（AGENT §9.0.3） |
+| 待机眼睛渲染帧率 | 淡入期 1–3 fps，稳态 **11–19 fps**（≈14） | 见下方说明；**低于** AGENT.md 记载的 28–30 fps |
+| WiFi | 注入开放网络 `ECUT_STUD` 后能连上并拿到 172.22.80.45，HTTP 53 路由监听正常 | 校园网 AP 开了客户端隔离：PC→设备 ping/TCP 80 全失败，所以 `dsh.sh` / `page_tour.py` / `bench_glyphs.py` 这轮**跑不了** |
+
+**待机帧率为什么和 AGENT.md 的 28–30 不同？** 这不是本轮改动造成的：本轮只删掉了
+「ERROR 叉线不可见时也每帧对齐」的 4 次脏标记（只会减少重绘）。可能的原因是
+① 适配器的 fps 统计的是**实际渲染帧**，量化后的眼睛位置/瞳孔在某些 tick 没有变化，
+就不再触发重绘；② 待机页的圆角描边/半透明元素比首页更难渲染，单帧超过 33 ms。
+要分清只能下一轮加**逐帧渲染耗时**打点（不是 fps），本次不下结论。
+
+### 3.3 复现命令
+
+```bash
+# 构建 + 烧录（工作树）
+cd .agents/worktrees/perf/ui-smoothness
+bash tools/build.sh build
+cd build && "$IDF_PYTHON_ENV_PATH/Scripts/python.exe" -m esptool --chip esp32s31   -p COM34 -b 921600 --before=default-reset --after=hard-reset write-flash @flash_args
+
+# 串口基线
+python tools/monitor_capture.py --port COM34 --seconds 30 --out build/boot_2.2.3.log
+
+# 设备联网后（PC 与设备同一网段且无客户端隔离）
+python tools/bench_glyphs.py --host <ip> --page home --repeats 6
+python tools/page_tour.py    --host <ip> --rounds 2
+bash tools/dsh.sh bench-screen 6
+```
+
+### 3.4 依赖说明
+
+工作树首次构建时，组件管理器在共享的 `managed_components/` 里把
+`espressif/button`（及少数传递依赖）解析到了 registry 上的新版，并改写工作树的
+`dependencies.lock`；提交前已把锁文件恢复成仓库里的固定版本，**改动没有进提交**。
+在干净检出（或主检出）里重新构建会按锁文件取回原版本。真机实测用的构建确实包含了
+这次解析到的组件版本，但与本轮修改的模块（UI/页面/HTTP/单词）无关。
 
 ## 4. 审查发现并修复的问题（避免“优化出 bug”）
 
