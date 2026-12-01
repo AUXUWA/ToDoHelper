@@ -28,9 +28,10 @@
 #include "ai_service.h"
 #include "ota_service.h"
 #include "calendar_service.h"
+#include "cloud_relay.h"
 #include "debug_shell.h"
+#include "focus_service.h"
 #include "idle_face.h"
-#include "maimemo_client.h"
 #include "storage_manager.h"
 #include "sync_server.h"
 #include "sys_utils.h"
@@ -83,13 +84,12 @@ typedef struct {
 static const app_module_t s_modules[] = {
     { .name = "wifi_manager",     .init = wifi_manager_init, .optional = true,  .after_ui = true },
     { .name = "todo_manager",     .init = todo_manager_init, .optional = true,  .after_ui = true },
+    { .name = "focus_service",    .init = focus_service_init, .optional = true, .after_ui = true },
     { .name = "weather_service",  .init = weather_service_init, .optional = true,  .after_ui = true },
     { .name = "calendar_service", .init = calendar_service_init, .optional = true, .after_ui = true },
-    /* Before word_service: the cloud queue (plan A) reads the token and the
-     * enrichment cache, so its config and lock must already exist. */
-    { .name = "maimemo_client",   .init = maimemo_client_init, .optional = true,  .after_ui = true },
     { .name = "word_service",     .init = word_service_init, .optional = true,  .after_ui = true },
     { .name = "sync_server",      .init = sync_server_init, .optional = true,  .after_ui = true },
+    { .name = "cloud_relay",      .init = cloud_relay_init, .optional = true,  .after_ui = true },
     { .name = "idle_face",        .init = idle_face_init, .optional = true,  .after_ui = true },
     { .name = "ai_service",       .init = ai_service_init, .optional = true, .after_ui = true },
     { .name = "ota_service",      .init = ota_service_init, .optional = true, .after_ui = true },
@@ -359,15 +359,6 @@ void app_main(void)
     if (ui_page_switch(UI_PAGE_HOME) != ESP_OK) {
         SYS_LOGE(TAG, "home page unavailable");
     }
-
-    /*
-     * Plan A: today's plan and the real progress are pulled from MaiMemo in
-     * the background - but **not** from here. That request is triggered by the
-     * "the station got an address" event (roadmap v1.8.0 D3): at boot there is
-     * no address yet, so a request sent now can only fail (no DNS) and pays
-     * for a full TLS handshake for nothing. The client owns that trigger
-     * (components/maimemo_client), so no token or mode is read here either.
-     */
 
     /* Do not touch the status bar from here: ui_core owns it, and LVGL must only
      * be driven from the LVGL task or under the lock. Ask for a refresh instead. */

@@ -14,11 +14,12 @@ idf_component_register(
         ui_pages
         wifi_manager
         todo_manager
+        focus_service
         calendar_service
         weather_service
         word_service
-        maimemo_client
         sync_server
+        cloud_relay
         idle_face
         ai_service
         ota_service

@@ -23,6 +23,8 @@
 #include "mdns.h"
 
 #include "storage_manager.h"
+#include "th_bsp.h"
+#include "ui_core.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "sync";
@@ -75,6 +77,7 @@ static const struct {
      * and which endpoints are configured - the same kind of "the user's own
      * data" as the conversation log. */
     { "/api/v1/voice/status", HTTP_GET },
+    { "/api/v1/focus", HTTP_GET },
 };
 
 /**
@@ -97,9 +100,9 @@ static const struct {
 #define SYNC_SSE_TASK_STACK 3072
 #define SYNC_SSE_TASK_PRIO 4
 
-/* The build system generates these for EMBED_FILES "web/index.html". */
-extern const uint8_t index_html_start[] asm("_binary_index_html_start");
-extern const uint8_t index_html_end[] asm("_binary_index_html_end");
+/* The build system generates these from web/index.html -> index.html.gz. */
+extern const uint8_t index_html_gz_start[] asm("_binary_index_html_gz_start");
+extern const uint8_t index_html_gz_end[] asm("_binary_index_html_gz_end");
 
 static bool s_initialized;
 static httpd_handle_t s_server;
@@ -398,23 +401,20 @@ static void ready_handler(void *arg, esp_event_base_t base, int32_t id, void *da
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    const size_t len = (size_t)(index_html_end - index_html_start);
+    const size_t len = (size_t)(index_html_gz_end - index_html_gz_start);
 
     /*
      * ETag = a prefix of the running app's ELF SHA-256
      * (CONFIG_APP_RETRIEVE_LEN_ELF_SHA controls how many hex chars are kept).
      *
-     * The page is 168 KB and is embedded in the app image, so it changes exactly
-     * when the firmware changes; that hash is therefore a perfect validator with
-     * no bookkeeping. Keep "no-cache": it means "revalidate before reuse", which
-     * lets a browser answer its next load with a 304 (a few hundred bytes)
-     * instead of the whole body. Switching to max-age would instead strand the
-     * WebView on the old page after an OTA.
+     * The embedded web console is gzip-compressed at build time, saving ~120 KB
+     * of flash and cutting LAN transfer time ~4x while remaining exact per build.
      */
     char etag[72];
     snprintf(etag, sizeof(etag), "\"%s\"", esp_app_get_elf_sha256_str());
     httpd_resp_set_hdr(req, "ETag", etag);
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
 
     char inm[96];
     if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
@@ -424,7 +424,39 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     }
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, (const char *)index_html_start, len);
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, (const char *)index_html_gz_start, len);
+}
+
+static esp_err_t manifest_get_handler(httpd_req_t *req)
+{
+    static const char k_manifest[] =
+        "{\"name\":\"ToDoHelper\","
+        "\"short_name\":\"ToDoHelper\","
+        "\"start_url\":\"/app\","
+        "\"display\":\"standalone\","
+        "\"background_color\":\"#09090b\","
+        "\"theme_color\":\"#09090b\","
+        "\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\"}]}";
+    httpd_resp_set_type(req, "application/manifest+json");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, k_manifest, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t icon_get_handler(httpd_req_t *req)
+{
+    static const char k_icon[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'>"
+        "<rect width='192' height='192' rx='44' fill='#09090b'/>"
+        "<rect x='14' y='14' width='164' height='164' rx='34' fill='#121215' stroke='#26262c' stroke-width='4'/>"
+        "<circle cx='68' cy='96' r='24' fill='none' stroke='#f4f4f5' stroke-width='8'/>"
+        "<circle cx='68' cy='96' r='8' fill='#f4f4f5'/>"
+        "<circle cx='124' cy='96' r='24' fill='none' stroke='#f4f4f5' stroke-width='8'/>"
+        "<circle cx='124' cy='96' r='8' fill='#f4f4f5'/>"
+        "</svg>";
+    httpd_resp_set_type(req, "image/svg+xml");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, k_icon, HTTPD_RESP_USE_STRLEN);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -572,6 +604,253 @@ static esp_err_t device_auth_post_handler(httpd_req_t *req)
         return http_reply_esp_error(req, err, "set token");
     }
     return http_reply_ok(req, NULL);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Routes: remote control (page, brightness, standby, idle expressions)      */
+/* ------------------------------------------------------------------------ */
+
+static const char *page_id_to_name(ui_page_id_t id)
+{
+    switch (id) {
+    case UI_PAGE_SPLASH:      return "splash";
+    case UI_PAGE_HOME:        return "home";
+    case UI_PAGE_WIFI:        return "wifi";
+    case UI_PAGE_TODO:        return "todo";
+    case UI_PAGE_TODO_DETAIL: return "todo_detail";
+    case UI_PAGE_WEATHER:     return "weather";
+    case UI_PAGE_CALENDAR:    return "calendar";
+    case UI_PAGE_WORD:        return "word";
+    case UI_PAGE_AI_CHAT:     return "ai";
+    case UI_PAGE_SETTINGS:    return "settings";
+    case UI_PAGE_IDLE_FACE:   return "idle";
+    case UI_PAGE_FOCUS:       return "focus";
+    default:                  return "unknown";
+    }
+}
+
+static bool page_name_to_id(const char *name, ui_page_id_t *out)
+{
+    if (name == NULL || out == NULL) {
+        return false;
+    }
+    if (strcmp(name, "home") == 0) {
+        *out = UI_PAGE_HOME;
+    } else if (strcmp(name, "wifi") == 0) {
+        *out = UI_PAGE_WIFI;
+    } else if (strcmp(name, "todo") == 0) {
+        *out = UI_PAGE_TODO;
+    } else if (strcmp(name, "weather") == 0) {
+        *out = UI_PAGE_WEATHER;
+    } else if (strcmp(name, "calendar") == 0) {
+        *out = UI_PAGE_CALENDAR;
+    } else if (strcmp(name, "word") == 0) {
+        *out = UI_PAGE_WORD;
+    } else if (strcmp(name, "ai") == 0 || strcmp(name, "ai_chat") == 0) {
+        *out = UI_PAGE_AI_CHAT;
+    } else if (strcmp(name, "settings") == 0) {
+        *out = UI_PAGE_SETTINGS;
+    } else if (strcmp(name, "idle") == 0 || strcmp(name, "idle_face") == 0) {
+        *out = UI_PAGE_IDLE_FACE;
+    } else if (strcmp(name, "focus") == 0 || strcmp(name, "pomodoro") == 0) {
+        *out = UI_PAGE_FOCUS;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static const char *expression_to_notify(const char *expr)
+{
+    if (expr == NULL) {
+        return NULL;
+    }
+    if (strcmp(expr, "normal") == 0)    return "face_normal";
+    if (strcmp(expr, "happy") == 0)     return "face_happy";
+    if (strcmp(expr, "sleepy") == 0)    return "face_sleepy";
+    if (strcmp(expr, "error") == 0)     return "face_error";
+    if (strcmp(expr, "syncing") == 0)   return "face_syncing";
+    if (strcmp(expr, "thinking") == 0)  return "face_thinking";
+    if (strcmp(expr, "listening") == 0) return "face_listening";
+    if (strcmp(expr, "speaking") == 0)  return "face_speaking";
+    return NULL;
+}
+
+static esp_err_t reply_control_state(httpd_req_t *req, ui_page_id_t page, bool idle_override,
+                                     bool has_idle_override)
+{
+    const bool idle = has_idle_override ? idle_override : (page == UI_PAGE_IDLE_FACE);
+    const uint8_t brightness = th_bsp_get_brightness();
+    const int32_t idle_timeout = sys_config_get_i32_or(SYS_KEY_IDLE_TIMEOUT, 30);
+    const int32_t idle_bright = sys_config_get_i32_or(SYS_KEY_IDLE_BRIGHT, 100);
+    const bool night_en = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
+    const int32_t night_start = sys_config_get_i32_or(SYS_KEY_NIGHT_START, 23);
+    const int32_t night_end = sys_config_get_i32_or(SYS_KEY_NIGHT_END, 7);
+    const int32_t night_brt = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+
+    char json[288];
+    snprintf(json, sizeof(json),
+             "{\"page\":\"%s\",\"page_id\":%d,\"brightness\":%u,\"idle\":%s,"
+             "\"idle_timeout\":%ld,\"idle_bright\":%ld,"
+             "\"night_enabled\":%s,\"night_start\":%ld,\"night_end\":%ld,"
+             "\"night_bright\":%ld,\"night_quiet\":%s}",
+             page_id_to_name(page), (int)page, (unsigned)brightness,
+             idle ? "true" : "false", (long)idle_timeout, (long)idle_bright,
+             night_en ? "true" : "false", (long)night_start, (long)night_end,
+             (long)night_brt, ui_night_mode_is_quiet() ? "true" : "false");
+    return http_reply_ok(req, json);
+}
+
+static esp_err_t device_control_get_handler(httpd_req_t *req)
+{
+    return reply_control_state(req, ui_page_current(), false, false);
+}
+
+static esp_err_t device_control_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    if (http_read_body(req, &body, NULL) != ESP_OK) {
+        return http_reply_bad_request(req, "missing body");
+    }
+
+    cJSON *root = sys_json_parse(body, 16);
+    free(body);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return http_reply_bad_request(req, "invalid json");
+    }
+
+    ui_page_id_t reported_page = ui_page_current();
+    bool has_idle_override = false;
+    bool idle_override = false;
+
+    /* 1. Brightness (5..100). Persists to NVS unless "persist": false. */
+    const cJSON *j_bright = cJSON_GetObjectItemCaseSensitive(root, "brightness");
+    if (cJSON_IsNumber(j_bright)) {
+        int val = j_bright->valueint;
+        if (val < 5) {
+            val = 5;
+        } else if (val > 100) {
+            val = 100;
+        }
+        const cJSON *j_persist = cJSON_GetObjectItemCaseSensitive(root, "persist");
+        const bool persist = !cJSON_IsFalse(j_persist);
+        if (persist) {
+            (void)sys_config_set_i32(SYS_KEY_BRIGHTNESS, val);
+        }
+        ui_night_mode_note_manual_brightness();
+        (void)th_bsp_set_brightness((uint8_t)val);
+    }
+
+    /* 1.5 Night mode auto-dim configuration. */
+    bool night_changed = false;
+    const cJSON *j_night_en = cJSON_GetObjectItemCaseSensitive(root, "night_enabled");
+    if (cJSON_IsBool(j_night_en)) {
+        (void)sys_config_set_bool(SYS_KEY_NIGHT_EN, cJSON_IsTrue(j_night_en));
+        night_changed = true;
+    }
+    const cJSON *j_night_s = cJSON_GetObjectItemCaseSensitive(root, "night_start");
+    if (cJSON_IsNumber(j_night_s) && j_night_s->valueint >= 0 && j_night_s->valueint <= 23) {
+        (void)sys_config_set_i32(SYS_KEY_NIGHT_START, j_night_s->valueint);
+        night_changed = true;
+    }
+    const cJSON *j_night_e = cJSON_GetObjectItemCaseSensitive(root, "night_end");
+    if (cJSON_IsNumber(j_night_e) && j_night_e->valueint >= 0 && j_night_e->valueint <= 23) {
+        (void)sys_config_set_i32(SYS_KEY_NIGHT_END, j_night_e->valueint);
+        night_changed = true;
+    }
+    const cJSON *j_night_b = cJSON_GetObjectItemCaseSensitive(root, "night_bright");
+    if (cJSON_IsNumber(j_night_b)) {
+        int val = j_night_b->valueint;
+        if (val < 5) val = 5;
+        if (val > 100) val = 100;
+        (void)sys_config_set_i32(SYS_KEY_NIGHT_BRT, val);
+        night_changed = true;
+    }
+    if (night_changed) {
+        ui_night_mode_refresh();
+    }
+
+    /* 2. Standby timeout & idle brightness preferences. */
+    const cJSON *j_timeout = cJSON_GetObjectItemCaseSensitive(root, "idle_timeout");
+    if (cJSON_IsNumber(j_timeout)) {
+        int val = j_timeout->valueint;
+        if (val < 0) {
+            val = 0;
+        } else if (val > 3600) {
+            val = 3600;
+        }
+        (void)sys_config_set_i32(SYS_KEY_IDLE_TIMEOUT, val);
+        (void)th_bsp_idle_init();
+    }
+
+    const cJSON *j_idle_bright = cJSON_GetObjectItemCaseSensitive(root, "idle_bright");
+    if (cJSON_IsNumber(j_idle_bright)) {
+        int val = j_idle_bright->valueint;
+        if (val < 5) {
+            val = 5;
+        } else if (val > 100) {
+            val = 100;
+        }
+        (void)sys_config_set_i32(SYS_KEY_IDLE_BRIGHT, val);
+    }
+
+    /* 3. Explicit standby toggle. */
+    const cJSON *j_idle = cJSON_GetObjectItemCaseSensitive(root, "idle");
+    if (cJSON_IsBool(j_idle)) {
+        if (cJSON_IsTrue(j_idle)) {
+            (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
+            reported_page = UI_PAGE_IDLE_FACE;
+            has_idle_override = true;
+            idle_override = true;
+        } else {
+            th_bsp_report_activity();
+            if (ui_page_current() == UI_PAGE_IDLE_FACE) {
+                (void)sys_events_post(SYS_EVENT_WAKEUP, NULL, 0);
+            }
+            reported_page = (ui_page_current() == UI_PAGE_IDLE_FACE)
+                                ? UI_PAGE_HOME
+                                : ui_page_current();
+            has_idle_override = true;
+            idle_override = false;
+        }
+    }
+
+    /* 4. Page navigation. */
+    const cJSON *j_page = cJSON_GetObjectItemCaseSensitive(root, "page");
+    if (cJSON_IsString(j_page) && j_page->valuestring != NULL) {
+        ui_page_id_t target = UI_PAGE_HOME;
+        if (!page_name_to_id(j_page->valuestring, &target)) {
+            cJSON_Delete(root);
+            return http_reply_bad_request(req, "unknown page");
+        }
+        if (target == UI_PAGE_IDLE_FACE) {
+            (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
+            reported_page = UI_PAGE_IDLE_FACE;
+            has_idle_override = true;
+            idle_override = true;
+        } else {
+            (void)ui_page_switch(target);
+            th_bsp_report_activity();
+            reported_page = target;
+            has_idle_override = true;
+            idle_override = false;
+        }
+    }
+
+    /* 5. Idle face expression trigger via L0 sys_notify (no L4->L4 coupling). */
+    const cJSON *j_expr = cJSON_GetObjectItemCaseSensitive(root, "expression");
+    if (cJSON_IsString(j_expr) && j_expr->valuestring != NULL) {
+        const char *note = expression_to_notify(j_expr->valuestring);
+        if (note == NULL) {
+            cJSON_Delete(root);
+            return http_reply_bad_request(req, "unknown expression");
+        }
+        (void)sys_notify(note, NULL);
+    }
+
+    cJSON_Delete(root);
+    return reply_control_state(req, reported_page, idle_override, has_idle_override);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -845,8 +1124,13 @@ static const struct {
 } s_own_routes[] = {
     { "/", HTTP_GET, root_get_handler, false },
     { "/index.html", HTTP_GET, root_get_handler, false },
+    { "/app", HTTP_GET, root_get_handler, false },
+    { "/manifest.json", HTTP_GET, manifest_get_handler, false },
+    { "/icon.svg", HTTP_GET, icon_get_handler, false },
     { "/api/v1/device/info", HTTP_GET, device_info_get_handler, false },
     { "/api/v1/device/status", HTTP_GET, device_status_get_handler, false },
+    { "/api/v1/device/control", HTTP_GET, device_control_get_handler, true },
+    { "/api/v1/device/control", HTTP_POST, device_control_post_handler, true },
     { "/api/v1/device/reboot", HTTP_POST, device_reboot_post_handler, true },
     { "/api/v1/device/auth", HTTP_POST, device_auth_post_handler, true },
     /* The stream carries the very data the read routes protect, so it is

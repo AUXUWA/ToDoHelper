@@ -4,71 +4,61 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#09090b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ToDoHelper">
 <meta name="referrer" content="no-referrer">
-<title>ToDoHelper · 待办助手</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>ToDoHelper · 桌面助手控制台</title>
 <!--
-  ToDoHelper 上位机页面（由 sync_server 通过 EMBED_FILES 打进固件，GET / 与 /index.html 提供）。
-
-  完全离线自包含：没有任何外部 CDN / 字体 / 图片 / 脚本，只有对本机的请求。
-  使用到的设备接口（全部来自 docs/API.md §2.1 的已注册路由，响应统一信封 {code,msg,data}）：
-
-    GET    /api/v1/todos              全量列表（data.items / count / server_ts）
-    POST   /api/v1/todos              新增 {title,desc,due_ts,priority} → 201 + 该项
-    PUT    /api/v1/todos/{id}         编辑（整体替换 title/desc/due_ts/done/priority）→ 该项
-    PATCH  /api/v1/todos/{id}/done    勾选/取消 {"done":bool} → 该项
-    DELETE /api/v1/todos/{id}         删除
-    POST   /api/v1/sync               整表标记已同步
-    POST   /api/v1/todos/ack          回执 body {"ids":[1,2]}：设备据此把这些条目标记为已同步
-    GET    /api/v1/todos/export       导出整份清单 JSON（老固件没有这条路由时会明确提示）
-    POST   /api/v1/todos/import       导入整份清单 JSON（整体替换设备上的清单）
-    GET    /api/v1/events             SSE 推送（todo_changed / todo_done / sync_* / net_* / wifi_*）
-    GET    /api/v1/wifi/status        WiFi 状态 {state,connected,ssid,ip,rssi,mac,hostname}
-    POST   /api/v1/wifi/scan          发起异步扫描（立即返回 {"scanning":true}）
-    GET    /api/v1/wifi/scan          上次扫描的缓存结果 {count,items:[{ssid,rssi,channel,authmode,open}]}
-    POST   /api/v1/wifi/connect       {ssid,password} 发起连接（异步，凭据会写入 NVS）
-    POST   /api/v1/wifi/disconnect    断开并停止自动重连
-    POST   /api/v1/wifi/config        {ssid,password[,auto_connect][,ip][,dns]} 只保存凭据，不连接
-                                  （ip = 固定地址，dns = 解析器；固定地址不带 DNS 会导致时间同步不了）
-    POST   /api/v1/wifi/forget        清除 NVS 里保存的 SSID / 密码（不会主动断开）
-    路由定义见 components/wifi_manager/src/wifi_manager_http.c（7 条，均已注册）
-    GET    /api/v1/device/info        芯片、固件、IP、主机名、MAC、WiFi、存储、鉴权开关
-    GET    /api/v1/device/status      运行时长、堆、PSRAM、RSSI、SSE 客户端数、时钟是否已同步
-    Header X-Auth-Token               设备开启鉴权后所有请求（含 GET）都需要它，推送连接也带
-
-  设备端只有 5 个 socket，SSE 长期占用 1 个，所以这里所有普通请求都串行排队（见 api()）；
-  墨墨那种要几十秒的请求走单独的一条链（见 apiSlow），不然整页的其它请求都会被堵住。
-
-  设备屏幕也可以直接勾选 / 删除；本页的价值在于看完整清单、搜索筛选和批量整理。
+  ToDoHelper 上位机与 PWA 移动端控制台（构建期 gzip 压缩后嵌入固件，GET / /index.html /app 提供）。
+  视觉体系与设备端对齐：极简暗色画廊（Zinc Obsidian + 1px Hairline + Bento Grid）。
+  完全离线自包含，无外部 CDN / 字体 / 脚本依赖。
+  设备端仅 5 个 socket（SSE 常占 1 个），所有普通请求通过 api() 串行排队，长耗时请求走 apiSlow()。
 -->
 <style>
   :root{
-    --bg:#0b0f14;--surface:#161c24;--surface-alt:#1f2733;--line:#28323f;
-    --primary:#3da9fc;--success:#2ecc71;--warning:#f1c40f;--danger:#e74c3c;
-    --text:#f2f5f8;--muted:#9aa7b4;--on-primary:#06121c;
-    --radius:14px;--touch:44px;
+    --bg:#09090b;--surface:#111114;--surface-alt:#18181d;--surface-hi:#202027;
+    --line:rgba(255,255,255,.08);--line-strong:rgba(255,255,255,.16);
+    --primary:#f4f4f5;--on-primary:#09090b;
+    --accent:#60a5fa;--success:#34d399;--warning:#fbbf24;--danger:#f87171;
+    --text:#fafafa;--text-sub:#a1a1aa;--muted:#71717a;
+    --radius:16px;--radius-sm:11px;--touch:42px;
+    --ease:cubic-bezier(.2,.8,.2,1);
   }
-  *{box-sizing:border-box}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   [hidden]{display:none!important}
-  html{-webkit-text-size-adjust:100%}
+  html{-webkit-text-size-adjust:100%;background:var(--bg)}
   body{
-    margin:0;background:var(--bg);color:var(--text);
-    font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    font-size:15px;line-height:1.55;
+    margin:0;min-height:100vh;background:var(--bg);color:var(--text);
+    font-family:"Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC","Segoe UI",sans-serif;
+    font-size:14.5px;line-height:1.55;letter-spacing:-.006em;
+    -webkit-font-smoothing:antialiased;
+    background-image:radial-gradient(900px 420px at 50% -140px,rgba(255,255,255,.035),transparent 70%);
   }
-  h1,h2,h3{margin:0}
+  h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.015em}
   p{margin:0 0 8px}
-  code{font-family:ui-monospace,Consolas,"Courier New",monospace;background:var(--surface-alt);padding:1px 5px;border-radius:5px;font-size:12px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{
+    font-family:ui-monospace,SFMono-Regular,"JetBrains Mono",Consolas,monospace;
+    background:var(--surface-alt);border:1px solid var(--line);
+    padding:1px 6px;border-radius:6px;font-size:12px;color:#e4e4e7;
+  }
   .muted{color:var(--muted)}
-  .small{font-size:13px}
-  .wrap{max-width:1480px;margin:0 auto;padding:0 20px}
-  .stack{display:flex;flex-direction:column;gap:12px;padding-top:16px;padding-bottom:28px}
-  /* 三栏布局（v1.16.0）：状态 | 待办（主角）| 配置。
-     ≥1280px 三栏并行；1080–1279px 状态横贯顶部、下方待办/配置双栏；
-     <1080px 单列顺排（状态→待办→配置），与旧版手机视图一致。 */
-  .cols{display:flex;flex-direction:column;gap:12px}
-  .col{display:flex;flex-direction:column;gap:12px;min-width:0}
+  .small{font-size:12.5px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums}
+  .wrap{max-width:1520px;margin:0 auto;padding:0 22px}
+  .stack{display:flex;flex-direction:column;gap:14px;padding-top:18px;padding-bottom:36px}
+
+  /* ---------- Bento 三栏布局 ---------- */
+  .cols{display:flex;flex-direction:column;gap:14px}
+  .col{display:flex;flex-direction:column;gap:14px;min-width:0}
   @media (min-width:1080px){
-    .cols{display:grid;gap:12px;align-items:start;
+    .cols{display:grid;gap:14px;align-items:start;
       grid-template-columns:minmax(0,7fr) minmax(0,5fr);
       grid-template-areas:"status status" "todo conf"}
     .col-status{grid-area:status}
@@ -76,261 +66,407 @@
     .col-conf{grid-area:conf}
   }
   @media (min-width:1280px){
-    .cols{grid-template-columns:minmax(0,3fr) minmax(0,4.6fr) minmax(0,3.4fr);
+    .cols{grid-template-columns:minmax(0,3.2fr) minmax(0,4.5fr) minmax(0,3.3fr);
       grid-template-areas:"status todo conf"}
   }
 
-  /* ---------- 顶栏 ---------- */
-  .topbar{position:sticky;top:0;z-index:6;background:#161c24;border-bottom:1px solid var(--line)}
-  .topbar .wrap{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:10px;padding-bottom:10px}
-  .brand{display:flex;align-items:center;gap:10px;min-width:0}
-  .mark{width:34px;height:34px;flex:0 0 auto;border-radius:10px;background:var(--primary);color:var(--on-primary);
-        display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px}
-  .brand h1{font-size:17px;letter-spacing:.4px}
-  .brand .sub{font-size:12px;color:var(--muted)}
-  .pills{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
-  .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:5px 10px;border-radius:999px;
-        background:var(--surface-alt);color:var(--muted);border:1px solid transparent;white-space:nowrap}
-  .pill .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:0 0 auto}
-  .pill.ok{color:var(--success)}   .pill.ok .dot{background:var(--success)}
-  .pill.warn{color:var(--warning)} .pill.warn .dot{background:var(--warning)}
-  .pill.err{color:var(--danger)}   .pill.err .dot{background:var(--danger)}
+  /* ---------- 顶栏（磨砂暗色画廊） ---------- */
+  .topbar{
+    position:sticky;top:0;z-index:12;
+    background:rgba(9,9,11,.82);
+    backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+    border-bottom:1px solid var(--line);
+    padding-top:env(safe-area-inset-top,0px);
+  }
+  .topbar .wrap{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding-top:11px;padding-bottom:11px}
+  .brand{display:flex;align-items:center;gap:11px;min-width:0}
+  .mark{
+    width:36px;height:36px;flex:0 0 auto;border-radius:11px;
+    background:var(--surface-alt);border:1px solid var(--line-strong);
+    display:flex;align-items:center;justify-content:center;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
+  }
+  .mark svg{width:24px;height:24px;display:block}
+  .brand h1{font-size:16px;font-weight:650;letter-spacing:-.02em;line-height:1.2}
+  .brand .sub{font-size:11.5px;color:var(--muted);letter-spacing:.02em;margin-top:1px}
+  .pills{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;
+    padding:5px 11px;border-radius:999px;
+    background:var(--surface);color:var(--text-sub);
+    border:1px solid var(--line);white-space:nowrap;
+    transition:border-color .18s var(--ease),color .18s var(--ease);
+  }
+  .pill .dot{width:6px;height:6px;border-radius:50%;background:var(--muted);flex:0 0 auto}
+  .pill.ok{color:#d1fae5;border-color:rgba(52,211,153,.28);background:rgba(52,211,153,.08)}
+  .pill.ok .dot{background:var(--success);box-shadow:0 0 8px rgba(52,211,153,.55)}
+  .pill.warn{color:#fef3c7;border-color:rgba(251,191,36,.3);background:rgba(251,191,36,.08)}
+  .pill.warn .dot{background:var(--warning)}
+  .pill.err{color:#fee2e2;border-color:rgba(248,113,113,.32);background:rgba(248,113,113,.09)}
+  .pill.err .dot{background:var(--danger)}
 
-  /* ---------- 横幅 / 卡片 ---------- */
-  .banner{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-radius:var(--radius);
-          background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--muted)}
-  .banner.offline{border-left-color:var(--danger)}
-  .banner.auth{border-left-color:var(--warning)}
-  .banner.error{border-left-color:var(--danger)}
+  /* ---------- 横幅 / Bento 卡片 ---------- */
+  .banner{
+    display:flex;gap:12px;align-items:center;padding:12px 16px;border-radius:var(--radius);
+    background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--muted);
+  }
+  .banner.offline{border-left-color:var(--danger);background:rgba(248,113,113,.06)}
+  .banner.auth{border-left-color:var(--warning);background:rgba(251,191,36,.06)}
+  .banner.error{border-left-color:var(--danger);background:rgba(248,113,113,.06)}
   .banner .txt{flex:1;min-width:0}
-  .banner strong{display:block;font-size:14px}
-  .banner p{margin:2px 0 0;font-size:13px;color:var(--muted);word-break:break-word}
+  .banner strong{display:block;font-size:13.5px;font-weight:600}
+  .banner p{margin:2px 0 0;font-size:12.5px;color:var(--text-sub);word-break:break-word}
   .banner .btn{flex:0 0 auto}
 
-  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:14px}
-  .card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
-  .card-head h2{font-size:15px}
+  .card{
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    padding:16px;transition:border-color .2s var(--ease);
+  }
+  .card:hover{border-color:rgba(255,255,255,.12)}
+  .card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .card-head h2{font-size:14.5px;font-weight:600;color:var(--text)}
   .card-head .spacer{flex:1}
-  .card-head .stamp{font-size:12px;color:var(--muted)}
+  .card-head .stamp{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .card-eyebrow{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
 
-  .kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px}
-  .kv{background:var(--surface-alt);border-radius:10px;padding:8px 10px;min-width:0}
-  .kv .k{display:block;font-size:11px;color:var(--muted);letter-spacing:.3px}
-  .kv .v{font-size:14px;word-break:break-all}
+  .kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:8px}
+  .kv{
+    background:var(--surface-alt);border:1px solid var(--line);
+    border-radius:var(--radius-sm);padding:9px 11px;min-width:0;
+  }
+  .kv .k{display:block;font-size:11px;color:var(--muted);letter-spacing:.02em;margin-bottom:2px}
+  .kv .v{font-size:13.5px;font-weight:500;color:var(--text);word-break:break-all;font-variant-numeric:tabular-nums}
   .kv .v.ok{color:var(--success)}
   .kv .v.warn{color:var(--warning)}
   .kv .v.err{color:var(--danger)}
 
+  /* ---------- 远程遥控 Bento 卡片 ---------- */
+  .rc-bright{
+    display:flex;align-items:center;gap:12px;
+    background:var(--surface-alt);border:1px solid var(--line);
+    border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:12px;
+  }
+  .rc-bright label{font-size:12px;color:var(--text-sub);white-space:nowrap}
+  .rc-bright input[type=range]{
+    flex:1;margin:0;height:5px;border-radius:999px;background:#27272f;
+    -webkit-appearance:none;appearance:none;cursor:pointer;
+  }
+  .rc-bright input[type=range]::-webkit-slider-thumb{
+    -webkit-appearance:none;width:18px;height:18px;border-radius:50%;
+    background:var(--primary);border:2px solid var(--bg);box-shadow:0 0 0 1px rgba(255,255,255,.35);
+    cursor:pointer;transition:transform .14s var(--ease);
+  }
+  .rc-bright input[type=range]::-webkit-slider-thumb:active{transform:scale(1.15)}
+  .rc-bright input[type=range]::-moz-range-thumb{
+    width:18px;height:18px;border-radius:50%;
+    background:var(--primary);border:2px solid var(--bg);cursor:pointer;
+  }
+  .rc-val{min-width:38px;text-align:right;font-size:13px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+  .rc-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-bottom:12px}
+  .rc-grid:last-child{margin-bottom:0}
+  .rc-btn{
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+    min-height:42px;padding:7px 6px;border-radius:var(--radius-sm);
+    background:var(--surface-alt);border:1px solid var(--line);
+    color:var(--text-sub);font:inherit;font-size:12.5px;font-weight:500;
+    cursor:pointer;transition:all .16s var(--ease);white-space:nowrap;
+  }
+  .rc-btn:hover{border-color:var(--line-strong);color:var(--text);background:var(--surface-hi)}
+  .rc-btn:active{transform:scale(.97)}
+  .rc-btn.active{
+    background:var(--primary);color:var(--on-primary);
+    border-color:var(--primary);font-weight:650;
+  }
+  .rc-btn.expr{min-height:36px;font-size:12px}
+  .rc-btn.expr.fired{border-color:rgba(244,244,245,.55);color:var(--text);background:var(--surface-hi)}
+  .rc-state-pill{
+    display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
+    padding:3px 9px;border-radius:999px;background:var(--surface-alt);
+    border:1px solid var(--line);color:var(--text-sub);
+  }
+  .rc-state-pill.idle{color:#fde68a;border-color:rgba(251,191,36,.32);background:rgba(251,191,36,.09)}
+
   /* ---------- 表单控件 ---------- */
   .field{display:block;margin-bottom:10px}
-  .field>span{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
-  input[type=text],input[type=password],input[type=datetime-local],textarea,select{
-    width:100%;min-height:var(--touch);padding:10px 12px;border-radius:10px;
+  .field>span{display:block;font-size:12px;color:var(--text-sub);margin-bottom:5px}
+  input[type=text],input[type=password],input[type=datetime-local],input[type=url],input[type=number],textarea,select{
+    width:100%;min-height:var(--touch);padding:9px 12px;border-radius:var(--radius-sm);
     border:1px solid var(--line);background:var(--surface-alt);color:var(--text);font:inherit;
+    transition:border-color .16s var(--ease),background .16s var(--ease);
   }
-  textarea{min-height:64px;resize:vertical}
-  input::placeholder,textarea::placeholder{color:#6b7885}
+  input[type=file]{color:var(--text-sub);font-size:13px}
+  textarea{min-height:66px;resize:vertical}
+  input::placeholder,textarea::placeholder{color:#52525b}
+  input:hover,textarea:hover,select:hover{border-color:var(--line-strong)}
   input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{
-    outline:2px solid var(--primary);outline-offset:1px
+    outline:none;border-color:rgba(244,244,245,.45);box-shadow:0 0 0 3px rgba(244,244,245,.08);
   }
-  .btn{min-height:var(--touch);padding:0 16px;border:1px solid transparent;border-radius:10px;
-       background:var(--surface-alt);color:var(--text);font:inherit;font-weight:600;cursor:pointer;white-space:nowrap}
-  .btn.primary{background:var(--primary);color:var(--on-primary)}
-  .btn.small{min-height:36px;padding:0 12px;font-size:13px;font-weight:500}
-  .btn.danger{border-color:var(--danger);color:var(--danger);background:transparent}
-  .btn.armed{background:var(--primary);color:var(--on-primary)}
-  .btn.danger.armed{background:var(--danger);color:#fff}
-  .btn:disabled{opacity:.55;cursor:default}
-  .row-actions{display:flex;gap:8px;flex-wrap:wrap}
+  .btn{
+    min-height:var(--touch);padding:0 15px;border:1px solid var(--line-strong);border-radius:var(--radius-sm);
+    background:var(--surface-alt);color:var(--text);font:inherit;font-size:13.5px;font-weight:550;
+    cursor:pointer;white-space:nowrap;transition:all .16s var(--ease);
+  }
+  .btn:hover:not(:disabled){background:var(--surface-hi);border-color:rgba(255,255,255,.24)}
+  .btn:active:not(:disabled){transform:scale(.98)}
+  .btn.primary{background:var(--primary);color:var(--on-primary);border-color:var(--primary);font-weight:650}
+  .btn.primary:hover:not(:disabled){background:#ffffff;border-color:#ffffff}
+  .btn.small{min-height:34px;padding:0 11px;font-size:12.5px;font-weight:500;border-radius:9px}
+  .btn.danger{border-color:rgba(248,113,113,.4);color:var(--danger);background:rgba(248,113,113,.06)}
+  .btn.danger:hover:not(:disabled){background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.65)}
+  .btn.armed{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
+  .btn.danger.armed{background:var(--danger);color:#09090b;border-color:var(--danger);font-weight:650}
+  .btn:disabled{opacity:.45;cursor:default}
+  .row-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-  /* grid/flex 子项默认 min-width:auto，长内容（一行长命令）会把列撑爆、
-     把文字挤成一字一行 —— 全局放开收缩限制（v1.16.0 右栏实拍暴露）。 */
   .grid2>*{min-width:0}
-  /* 令牌向导在右栏的窄容器里：路径说明上下堆叠，长命令允许换行。 */
   #mm-token-guide .grid2{grid-template-columns:1fr}
   #mm-token-guide code{white-space:normal;word-break:break-all;min-width:0}
-  .inline-check{display:flex;align-items:center;gap:10px;min-height:var(--touch)}
-  .inline-check input{width:20px;height:20px;accent-color:var(--success)}
+  .inline-check{display:flex;align-items:center;gap:10px;min-height:var(--touch);color:var(--text-sub);font-size:13.5px}
+  .inline-check input{width:18px;height:18px;accent-color:var(--primary)}
 
   /* ---------- 新增 / 工具条 ---------- */
   .add-row{display:flex;gap:8px;flex-wrap:wrap}
   .add-row input[type=text]{flex:1;min-width:180px}
   details.more{margin-top:10px}
-  details.more>summary{cursor:pointer;color:var(--muted);font-size:13px;padding:6px 0;list-style:none}
+  details.more>summary{cursor:pointer;color:var(--muted);font-size:12.5px;padding:5px 0;list-style:none;transition:color .15s}
+  details.more>summary:hover{color:var(--text-sub)}
   details.more>summary::-webkit-details-marker{display:none}
-  details.more>summary::before{content:"＋ "}
+  details.more>summary::before{content:"＋ ";color:var(--muted)}
   details.more[open]>summary::before{content:"－ "}
-  details.more .fields{padding-top:6px}
-  #settings>summary{list-style:none;cursor:pointer}
-  #settings>summary::-webkit-details-marker{display:none}
-  #settings>summary::marker{content:""}
+  details.more .fields{padding-top:8px}
+  details.card>summary{list-style:none;cursor:pointer}
+  details.card>summary::-webkit-details-marker{display:none}
+  details.card>summary::marker{content:""}
+  details.card>summary::after{
+    content:"▸";margin-left:6px;color:var(--muted);font-size:12px;
+    transition:transform .16s var(--ease);
+  }
+  details.card[open]>summary::after{transform:rotate(90deg);color:var(--text-sub)}
 
-  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-  .seg{display:flex;background:var(--surface-alt);border-radius:10px;padding:3px;gap:2px}
-  .seg button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:13px;
-              padding:6px 12px;border-radius:8px;cursor:pointer;min-height:34px}
-  .seg button.active{background:var(--primary);color:var(--on-primary);font-weight:600}
-  .search{flex:1;min-width:150px}
-  .counts{font-size:12px;color:var(--muted);margin-bottom:8px}
+  .toolbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:10px}
+  .seg{
+    display:inline-flex;background:var(--surface);border:1px solid var(--line);
+    border-radius:10px;padding:3px;gap:2px;
+  }
+  .seg button{
+    border:0;background:transparent;color:var(--muted);font:inherit;font-size:12.5px;font-weight:500;
+    padding:5px 12px;border-radius:7px;cursor:pointer;min-height:30px;transition:all .15s var(--ease);
+  }
+  .seg button:hover{color:var(--text)}
+  .seg button.active{background:var(--primary);color:var(--on-primary);font-weight:650}
+  .search{flex:1;min-width:140px;min-height:36px!important;padding:6px 11px!important;font-size:13px!important}
+  .counts{font-size:12px;color:var(--muted);margin-bottom:9px;font-variant-numeric:tabular-nums}
+  .toolbar select{flex:0 1 auto;width:auto;min-width:108px;min-height:36px;padding:0 10px;font-size:12.5px}
 
-  /* ---------- 排序 / 批量操作 ---------- */
-  /* width:auto 是必须的：通用 select 规则写的是 width:100%，
-     不改掉的话这个下拉会占满一整行，把工具条挤散。 */
-  .toolbar select{flex:0 1 auto;width:auto;min-width:112px;min-height:36px;padding:0 8px;font-size:13px}
-  .bulk{margin-bottom:10px;padding:10px 12px;border-radius:10px;font-size:13px;
-        background:var(--surface-alt);border-left:3px solid var(--primary)}
+  .bulk{
+    margin-bottom:10px;padding:10px 12px;border-radius:var(--radius-sm);font-size:12.5px;
+    background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--primary);
+  }
   .bulk.ok{border-left-color:var(--success)}
   .bulk.err{border-left-color:var(--danger)}
   .bulk .bulk-title{font-weight:600}
-  .bulk .bulk-list{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--danger);
-                    word-break:break-word}
+  .bulk .bulk-list{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--danger);word-break:break-word}
   .bulk .bulk-list li{margin-bottom:2px}
 
   /* ---------- 待办列表 ---------- */
   ul.list{list-style:none;margin:0;padding:0}
-  .row{display:flex;gap:12px;align-items:flex-start;padding:12px;margin-bottom:8px;
-       background:var(--surface);border:1px solid var(--line);border-radius:var(--radius)}
-  .row.done{opacity:.72}
-  .row .check{width:22px;height:22px;flex:0 0 auto;margin:2px 0 0;accent-color:var(--success);cursor:pointer}
+  .row{
+    display:flex;gap:12px;align-items:flex-start;padding:13px 14px;margin-bottom:8px;
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    transition:border-color .16s var(--ease),background .16s var(--ease);
+  }
+  .row:hover{border-color:rgba(255,255,255,.14);background:#141418}
+  .row.done{opacity:.58}
+  .row .check{width:20px;height:20px;flex:0 0 auto;margin:2px 0 0;accent-color:var(--primary);cursor:pointer}
   .row .body{flex:1;min-width:0}
-  .row .title{font-size:15px;word-break:break-word;overflow-wrap:anywhere}
+  .row .title{font-size:14.5px;font-weight:500;color:var(--text);word-break:break-word;overflow-wrap:anywhere}
   .row.done .title{text-decoration:line-through;color:var(--muted)}
-  .row .desc{font-size:13px;color:var(--muted);white-space:pre-wrap;word-break:break-word;margin-top:4px}
+  .row .desc{font-size:12.5px;color:var(--text-sub);white-space:pre-wrap;word-break:break-word;margin-top:4px}
   .row .actions{display:flex;gap:6px;flex:0 0 auto}
-  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-  .chip{font-size:11.5px;padding:2px 8px;border-radius:999px;background:var(--surface-alt);color:var(--muted);white-space:nowrap}
-  .chip.pri-1{background:rgba(241,196,15,.14);color:var(--warning)}
-  .chip.pri-2{background:rgba(231,76,60,.16);color:var(--danger)}
-  .chip.sync-ok{color:var(--success)}
-  .chip.sync-pending{background:rgba(241,196,15,.14);color:var(--warning)}
-  .chip.sync-failed{background:rgba(231,76,60,.16);color:var(--danger)}
-  .chip.due-over{background:rgba(231,76,60,.16);color:var(--danger)}
-  .chip.due-soon{background:rgba(241,196,15,.14);color:var(--warning)}
-  .empty{padding:28px 18px;text-align:center;border:1px dashed var(--line);border-radius:var(--radius);color:var(--muted)}
-  .empty .big{font-size:15px;color:var(--text);margin-bottom:6px}
-  .empty .btn{margin-top:12px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+  .chip{
+    font-size:11px;font-weight:500;padding:2px 8px;border-radius:999px;
+    background:var(--surface-alt);border:1px solid var(--line);color:var(--text-sub);white-space:nowrap;
+  }
+  .chip.pri-1{background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.28);color:var(--warning)}
+  .chip.pri-2{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.32);color:var(--danger)}
+  .chip.sync-ok{color:var(--success);border-color:rgba(52,211,153,.24);background:rgba(52,211,153,.06)}
+  .chip.sync-pending{background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.28);color:var(--warning)}
+  .chip.sync-failed{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.32);color:var(--danger)}
+  .chip.due-over{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.32);color:var(--danger)}
+  .chip.due-soon{background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.28);color:var(--warning)}
+  .empty{
+    padding:34px 18px;text-align:center;background:var(--surface);
+    border:1px dashed var(--line-strong);border-radius:var(--radius);color:var(--muted);
+  }
+  .empty .big{font-size:15px;font-weight:550;color:var(--text);margin-bottom:6px}
+  .empty .btn{margin-top:14px}
 
   /* ---------- 弹层 ---------- */
-  .overlay{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
-           padding:16px;background:rgba(3,6,10,.72)}
-  .sheet{width:100%;max-width:520px;max-height:90vh;overflow:auto;background:var(--surface);
-         border:1px solid var(--line);border-radius:16px;padding:18px}
-  .sheet h2{font-size:16px;margin-bottom:12px}
+  .overlay{
+    position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;
+    padding:16px;background:rgba(0,0,0,.76);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  }
+  .sheet{
+    width:100%;max-width:520px;max-height:90vh;overflow:auto;
+    background:var(--surface);border:1px solid var(--line-strong);
+    border-radius:18px;padding:20px;box-shadow:0 24px 64px rgba(0,0,0,.6);
+  }
+  .sheet h2{font-size:16px;margin-bottom:14px}
   .sheet .id{font-size:12px;color:var(--muted);font-weight:400}
 
-  /* ---------- WiFi 配置 ---------- */
+  /* ---------- WiFi / 地址 / OTA ---------- */
   .pass-wrap{display:flex;gap:8px;align-items:stretch}
   .pass-wrap input{flex:1;min-width:0}
   .pass-wrap .btn{flex:0 0 auto;min-width:64px}
   .ap-list{list-style:none;margin:0;padding:0;max-height:330px;overflow:auto}
-  .ap{display:flex;align-items:center;gap:10px;padding:9px 10px;margin-bottom:6px;
-      background:var(--surface-alt);border:1px solid transparent;border-radius:10px}
-  .ap.on{border-color:var(--primary)}
+  .ap{
+    display:flex;align-items:center;gap:10px;padding:9px 11px;margin-bottom:6px;
+    background:var(--surface-alt);border:1px solid var(--line);border-radius:var(--radius-sm);
+  }
+  .ap.on{border-color:rgba(244,244,245,.45)}
   .ap .ap-body{flex:1;min-width:0}
-  .ap .ap-name{font-size:14px;word-break:break-all}
+  .ap .ap-name{font-size:13.5px;font-weight:500;word-break:break-all}
   .ap .ap-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:3px}
   .cnt{font-size:11.5px;color:var(--muted);white-space:nowrap}
   .bars{display:inline-flex;align-items:flex-end;gap:2px;height:14px;flex:0 0 auto}
-  .bars i{width:4px;background:var(--line);border-radius:1px}
-  .bars i:nth-child(1){height:5px} .bars i:nth-child(2){height:8px}
-  .bars i:nth-child(3){height:11px} .bars i:nth-child(4){height:14px}
+  .bars i{width:3.5px;background:#27272f;border-radius:1px}
+  .bars i:nth-child(1){height:5px}.bars i:nth-child(2){height:8px}
+  .bars i:nth-child(3){height:11px}.bars i:nth-child(4){height:14px}
   .bars i.on{background:var(--success)}
   .bars.warn i.on{background:var(--warning)}
   .bars.err i.on{background:var(--danger)}
-  .sec{font-size:11.5px;padding:2px 8px;border-radius:999px;background:rgba(154,167,180,.14);color:var(--muted);white-space:nowrap}
-  .sec.open{background:rgba(241,196,15,.16);color:var(--warning)}
-  .sec.ent{background:rgba(231,76,60,.16);color:var(--danger)}
+  .sec{font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.06);color:var(--text-sub);white-space:nowrap}
+  .sec.open{background:rgba(251,191,36,.12);color:var(--warning)}
+  .sec.ent{background:rgba(248,113,113,.14);color:var(--danger)}
   .scan-note{font-size:12px;color:var(--muted);margin-bottom:8px}
-  .op-line{font-size:13px;padding:8px 10px;margin-top:10px;border-radius:10px;background:var(--surface-alt);
-           border-left:3px solid var(--muted);word-break:break-word}
+  .op-line{
+    font-size:12.5px;padding:9px 11px;margin-top:10px;border-radius:var(--radius-sm);
+    background:var(--surface-alt);border:1px solid var(--line);border-left:3px solid var(--muted);word-break:break-word;
+  }
   .op-line.busy{border-left-color:var(--primary)}
   .op-line.ok{border-left-color:var(--success)}
   .op-line.warn{border-left-color:var(--warning)}
   .op-line.err{border-left-color:var(--danger)}
-  .wifi-sub{font-size:13px;margin:12px 0 6px}
-  .addr-box{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-alt)}
+  .wifi-sub{font-size:12.5px;margin:12px 0 6px;color:var(--text-sub)}
+  .addr-box{
+    margin-top:12px;padding:11px 12px;border:1px solid var(--line);
+    border-radius:var(--radius-sm);background:var(--surface-alt);
+  }
   .addr-main{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-  .addr-label{font-size:13px;color:var(--muted)}
-  .addr-url{font-size:15px;font-weight:600;color:var(--primary);word-break:break-all;text-decoration:none}
-  .addr-url:hover{text-decoration:underline}
+  .addr-label{font-size:12px;color:var(--muted)}
+  .addr-url{font-size:14px;font-weight:600;color:var(--text);word-break:break-all;font-family:ui-monospace,Consolas,monospace}
+  .addr-url:hover{color:var(--accent)}
   .addr-row{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
-  .addr-row input{flex:1 1 200px;min-width:0}
+  .addr-row input{flex:1 1 180px;min-width:0}
   .ota-bar-wrap{margin-top:10px}
-  .ota-bar{height:10px;border-radius:5px;background:var(--line);overflow:hidden}
+  .ota-bar{height:8px;border-radius:999px;background:#23232b;overflow:hidden}
   .ota-bar-fill{height:100%;width:0;background:var(--primary);transition:width .2s}
-  .wifi-warn{border-left:4px solid var(--warning)}
+  .wifi-warn{border-left:3px solid var(--warning)}
 
   /* ---------- 设备控制台 ---------- */
-  #shell>summary{list-style:none;cursor:pointer}
-  #shell>summary::-webkit-details-marker{display:none}
-  #shell>summary::marker{content:""}
-  /* 预置指令：按用途分组，鼠标悬停有一句话说明 */
   .shell-groups{display:flex;flex-direction:column;gap:8px;margin:10px 0}
-  .shell-group{border:1px solid var(--line);border-radius:10px;padding:8px 10px}
-  .shell-group h3{font-size:12px;color:var(--muted);margin:0 0 6px;font-weight:600}
+  .shell-group{border:1px solid var(--line);border-radius:var(--radius-sm);padding:9px 11px;background:var(--bg)}
+  .shell-group h3{font-size:11.5px;color:var(--muted);margin:0 0 7px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
   .shell-btns{display:flex;flex-wrap:wrap;gap:6px}
-  .shell-btns .btn{font-size:12px;padding:5px 9px}
-  .shell-btns .btn.danger{color:var(--danger);border-color:var(--danger)}
-  /* 「上膛」状态：第一次点之后的样子 */
-  .shell-btns .btn.armed{background:var(--danger);color:#fff;border-color:var(--danger)}
-  /* 终端：等宽字体，固定高度，自动滚到底 */
-  .shell-term{margin-top:10px;height:300px;overflow:auto;background:#11161c;color:#d7e0e8;
-              border:1px solid var(--line);border-radius:10px;padding:10px 12px;
-              font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-              font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
-  .shell-term .cmd{color:#7fd1ff}
-  .shell-term .err{color:#ff8a80}
-  .shell-term .hint{color:#7c8794}
-  .shell-term .row{display:block}
+  .shell-btns .btn{font-size:12px;min-height:30px;padding:0 10px}
+  .shell-btns .btn.danger{color:var(--danger);border-color:rgba(248,113,113,.38)}
+  .shell-btns .btn.armed{background:var(--danger);color:#09090b;border-color:var(--danger)}
+  .shell-term{
+    margin-top:10px;height:280px;overflow:auto;background:#060608;color:#e4e4e7;
+    border:1px solid var(--line);border-radius:var(--radius-sm);padding:11px 13px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;line-height:1.58;white-space:pre-wrap;word-break:break-word;
+  }
+  .shell-term .cmd{color:#93c5fd}
+  .shell-term .err{color:#fca5a5}
+  .shell-term .hint{color:#71717a}
+  .shell-term .row{display:block;border:0;background:transparent;padding:0;margin:0}
 
-  /* ---------- 墨墨背单词 ---------- */
-  #maimemo>summary{list-style:none;cursor:pointer}
-  #maimemo>summary::-webkit-details-marker{display:none}
-#ai>summary::-webkit-details-marker{display:none}
-.ai-out{margin:8px 0 0;padding:10px 12px;background:var(--surface);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;font-size:13px}
-  #maimemo>summary::marker{content:""}
-  .mm-sub{font-size:13px;margin:12px 0 6px;color:var(--muted)}
-  /* 卡片内子分区（v2.2.0 重构）：可点击的分组标题，点开才是那一组的控件 ——
-     面板里不再整屏平铺说明文字，先看到分组、再看到控件。 */
-  .sub{border:1px solid var(--line);border-radius:var(--radius);margin-top:10px;background:var(--bg)}
-  .sub>summary{list-style:none;cursor:pointer;padding:9px 12px;font-weight:600;font-size:14px;
-               display:flex;align-items:center;gap:8px}
+  /* ---------- 墨墨 & AI 子分区 ---------- */
+  .ai-out{
+    margin:8px 0 0;padding:11px 13px;background:#08080a;border:1px solid var(--line);
+    border-radius:var(--radius-sm);white-space:pre-wrap;word-break:break-word;
+    max-height:220px;overflow:auto;font-size:13px;color:#e4e4e7;
+  }
+  .mm-sub{font-size:12.5px;margin:12px 0 6px;color:var(--text-sub)}
+  .sub{border:1px solid var(--line);border-radius:var(--radius-sm);margin-top:10px;background:var(--bg)}
+  .sub>summary{
+    list-style:none;cursor:pointer;padding:10px 12px;font-weight:550;font-size:13.5px;
+    display:flex;align-items:center;gap:8px;color:var(--text);
+  }
   .sub>summary::-webkit-details-marker{display:none}
-  .sub>summary::after{content:"▸";margin-left:auto;color:var(--muted);transition:transform .15s}
+  .sub>summary::after{content:"▸";margin-left:auto;color:var(--muted);font-size:12px;transition:transform .15s}
   .sub[open]>summary::after{transform:rotate(90deg)}
-  .sub>summary .stamp{margin-left:auto}
-  .sub>.fields{padding:2px 12px 12px;border-top:1px solid var(--line)}
-  .sub>.fields>.mm-sub:first-child{margin-top:8px}
-  /* 今日词表：设备最多返回 64 条，这里再截断到 50 行并说明省略了多少。 */
-  .mm-list{list-style:none;margin:0;padding:0;max-height:280px;overflow:auto}
-  .mm-word{display:flex;align-items:center;gap:8px;padding:7px 10px;margin-bottom:5px;
-           background:var(--surface-alt);border-radius:10px}
-  .mm-word .sp{flex:1;min-width:0;font-size:14px;word-break:break-all}
+  .sub>summary .stamp{margin-left:auto;font-size:12px;color:var(--muted)}
+  .sub>.fields{padding:6px 12px 12px;border-top:1px solid var(--line)}
+  .sub>.fields>.mm-sub:first-child{margin-top:6px}
+  .mm-list{list-style:none;margin:0;padding:0;max-height:260px;overflow:auto}
+  .mm-word{
+    display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:5px;
+    background:var(--surface-alt);border:1px solid var(--line);border-radius:10px;
+  }
+  .mm-word .sp{flex:1;min-width:0;font-size:13.5px;word-break:break-all}
   .mm-word .chip{flex:0 0 auto}
-  .chip.mm-new{background:rgba(61,169,252,.16);color:var(--primary)}
-  .chip.mm-done{background:rgba(46,204,113,.16);color:var(--success)}
-  .chip.mm-plain{background:rgba(154,167,180,.14);color:var(--muted)}
-  /* 「不认识」/ 令牌被拒绝：需要用户注意，所以用 danger 色。 */
-  .chip.mm-unknown{background:rgba(231,76,60,.16);color:var(--danger)}
+  .chip.mm-new{background:rgba(96,165,250,.12);border-color:rgba(96,165,250,.3);color:var(--accent)}
+  .chip.mm-done{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.28);color:var(--success)}
+  .chip.mm-plain{background:rgba(255,255,255,.05);color:var(--text-sub)}
+  .chip.mm-unknown{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.3);color:var(--danger)}
 
-  #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:30;max-width:88vw;
-         padding:11px 18px;border-radius:12px;background:var(--surface-alt);border:1px solid var(--line);
-         font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
-  #toast.show{opacity:1}
-  #toast.ok{border-color:var(--success)}
-  #toast.err{border-color:var(--danger)}
-  #toast.warn{border-color:var(--warning)}
+  #toast{
+    position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(6px);z-index:40;max-width:88vw;
+    padding:10px 18px;border-radius:999px;background:#18181d;border:1px solid var(--line-strong);
+    color:var(--text);font-size:13.5px;font-weight:500;opacity:0;
+    box-shadow:0 12px 32px rgba(0,0,0,.55);
+    transition:opacity .2s var(--ease),transform .2s var(--ease);pointer-events:none;
+  }
+  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  #toast.ok{border-color:rgba(52,211,153,.45);color:#d1fae5}
+  #toast.err{border-color:rgba(248,113,113,.5);color:#fee2e2}
+  #toast.warn{border-color:rgba(251,191,36,.45);color:#fef3c7}
 
-  footer{color:var(--muted);font-size:12px;padding:0 20px 28px;max-width:1480px;margin:0 auto}
+  footer{color:var(--muted);font-size:12px;padding:0 22px 34px;max-width:1520px;margin:0 auto;line-height:1.6}
+
+  /* ---------- 移动端 PWA 底部导航栏（≤768px 激活） ---------- */
+  .mnav{display:none}
+  @media (max-width:768px){
+    .wrap{padding:0 14px}
+    .stack{padding-top:12px;padding-bottom:92px}
+    footer{padding:0 14px 96px}
+    #toast{bottom:84px}
+    .mnav{
+      display:grid;grid-template-columns:repeat(4,1fr);gap:4px;
+      position:fixed;left:0;right:0;bottom:0;z-index:20;
+      padding:8px 12px calc(8px + env(safe-area-inset-bottom,0px));
+      background:rgba(9,9,11,.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+      border-top:1px solid var(--line);
+    }
+    .mnav button{
+      display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+      background:transparent;border:0;border-radius:11px;padding:6px 4px;
+      color:var(--muted);font:inherit;font-size:11px;font-weight:500;cursor:pointer;
+      transition:color .16s var(--ease),background .16s var(--ease);
+    }
+    .mnav button svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+    .mnav button.active{color:var(--text);background:rgba(255,255,255,.07);font-weight:600}
+    /* 按当前手机 Tab 展示对应分区，不重复 DOM */
+    body[data-mtab="remote"] .col-todo,
+    body[data-mtab="remote"] .col-conf{display:none}
+    body[data-mtab="todo"] .col-status,
+    body[data-mtab="todo"] .col-conf{display:none}
+    body[data-mtab="ai"] .col-status,
+    body[data-mtab="ai"] .col-todo,
+    body[data-mtab="ai"] .col-conf>*:not(#ai){display:none}
+    body[data-mtab="device"] .col-status,
+    body[data-mtab="device"] .col-todo,
+    body[data-mtab="device"] #ai{display:none}
+  }
 
   @media (max-width:600px){
-    .wrap{padding:0 12px}
     .pills{width:100%;margin-left:0}
     .row{flex-wrap:wrap}
     .row .actions{width:100%;justify-content:flex-end}
     .grid2{grid-template-columns:1fr}
-    /* 窄屏：工具条里的按钮改成按行均分，绝不横向溢出；
-       筛选条改成一屏宽并允许横向滚动，避免最后一个按钮被挤出屏幕。 */
     .toolbar{gap:6px}
     .toolbar .btn{flex:1 1 30%;min-width:0;padding:0 8px}
     .toolbar select{flex:1 1 40%;min-width:0;width:auto}
@@ -339,8 +475,6 @@
     .seg button{flex:0 0 auto}
     .card-head .btn{flex:0 0 auto}
   }
-
-  /* 更窄的机器（手机竖屏）：行内操作按钮换行但仍各自够宽，长标题也不再顶破容器。 */
   @media (max-width:420px){
     .row .actions{justify-content:stretch}
     .row .actions .btn{flex:1 1 0;min-width:0}
@@ -348,15 +482,22 @@
   }
 </style>
 </head>
-<body>
+<body data-mtab="remote">
 
 <header class="topbar">
   <div class="wrap">
     <div class="brand">
-      <span class="mark" aria-hidden="true">✓</span>
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <circle cx="11" cy="16" r="4.5" stroke="#f4f4f5" stroke-width="2"/>
+          <circle cx="11.4" cy="16" r="1.5" fill="#f4f4f5"/>
+          <circle cx="21" cy="16" r="4.5" stroke="#f4f4f5" stroke-width="2"/>
+          <circle cx="21.4" cy="16" r="1.5" fill="#f4f4f5"/>
+        </svg>
+      </span>
       <div>
         <h1>ToDoHelper</h1>
-        <div class="sub">局域网待办助手 · 上位机</div>
+        <div class="sub">ESP32-S31 桌面助手 · 控制台</div>
       </div>
     </div>
     <div class="pills">
@@ -378,11 +519,76 @@
       <button class="btn small" type="button" id="banner-retry">立即重试</button>
     </div>
 
-    <!-- 三栏容器（v1.16.0）：状态 | 待办（主角）| 配置。
-         ≥1280px 三栏并行；1080–1279px 状态横贯顶部、下方双栏；窄屏单列顺排。 -->
+    <!-- Bento 三栏容器：遥控+状态 | 待办（主角）| 配置 -->
     <div class="cols">
 
     <div class="col col-status">
+    <!-- 远程遥控 Bento 卡片（屏幕切页 / 亮度 / 待机唤醒 / 待机眼神表情） -->
+    <section class="card" id="remote-card" aria-labelledby="rc-title">
+      <div class="card-head">
+        <h2 id="rc-title">设备遥控</h2>
+        <span class="rc-state-pill" id="rc-page-pill">读取中…</span>
+        <span class="spacer"></span>
+        <button class="btn small primary" type="button" id="rc-idle-btn">进入待机</button>
+      </div>
+
+      <div class="rc-bright">
+        <label for="rc-bright">屏幕亮度</label>
+        <input type="range" id="rc-bright" min="5" max="100" step="1" value="100" aria-label="屏幕亮度">
+        <span class="rc-val" id="rc-bright-val">100%</span>
+      </div>
+
+      <div class="card-eyebrow">画面切换</div>
+      <div class="rc-grid" id="rc-pages" role="group" aria-label="切换设备页面">
+        <button class="rc-btn" type="button" data-page="home">首页</button>
+        <button class="rc-btn" type="button" data-page="todo">待办</button>
+        <button class="rc-btn" type="button" data-page="focus">专注</button>
+        <button class="rc-btn" type="button" data-page="weather">天气</button>
+        <button class="rc-btn" type="button" data-page="calendar">日历</button>
+        <button class="rc-btn" type="button" data-page="word">单词</button>
+        <button class="rc-btn" type="button" data-page="ai">AI 对话</button>
+        <button class="rc-btn" type="button" data-page="settings">设置</button>
+      </div>
+
+      <div class="card-eyebrow">待机表情</div>
+      <div class="rc-grid" id="rc-exprs" role="group" aria-label="触发待机眼神表情">
+        <button class="rc-btn expr" type="button" data-expr="happy">开心</button>
+        <button class="rc-btn expr" type="button" data-expr="sleepy">犯困</button>
+        <button class="rc-btn expr" type="button" data-expr="listening">聆听</button>
+        <button class="rc-btn expr" type="button" data-expr="thinking">思考</button>
+        <button class="rc-btn expr" type="button" data-expr="speaking">说话</button>
+        <button class="rc-btn expr" type="button" data-expr="syncing">同步</button>
+        <button class="rc-btn expr" type="button" data-expr="error">晕眩</button>
+        <button class="rc-btn expr" type="button" data-expr="normal">正常</button>
+      </div>
+
+      <div class="row-actions" style="margin-top:12px;justify-content:space-between">
+        <span class="small muted">夜间自动护眼（23:00–07:00）</span>
+        <button class="btn small" type="button" id="rc-night-btn">护眼：关</button>
+      </div>
+    </section>
+
+    <!-- 番茄专注 Bento 卡片 -->
+    <section class="card" id="focus-card" aria-labelledby="fc-title">
+      <div class="card-head">
+        <h2 id="fc-title">番茄专注</h2>
+        <span class="rc-state-pill" id="fc-phase">准备专注</span>
+        <span class="spacer"></span>
+        <span class="stamp mono" id="fc-stats">今日 0 次 · 0 分</span>
+      </div>
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:10px">
+        <div class="mono" id="fc-clock" style="font-size:34px;font-weight:650;letter-spacing:-.03em">25:00</div>
+        <div class="small muted" id="fc-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">专注时光</div>
+      </div>
+      <div class="row-actions">
+        <button class="btn small primary" type="button" id="fc-main-btn">开始 25m</button>
+        <button class="btn small" type="button" id="fc-15-btn">15m</button>
+        <button class="btn small" type="button" id="fc-45-btn">45m</button>
+        <button class="btn small" type="button" id="fc-skip-btn">跳过</button>
+        <button class="btn small danger" type="button" id="fc-stop-btn">重置</button>
+      </div>
+    </section>
+
     <!-- 设备状态面板 -->
     <section class="card" aria-labelledby="dev-title">
       <div class="card-head">
@@ -449,6 +655,13 @@
                 <option value="2">紧急</option>
               </select></label>
           </div>
+          <label class="field"><span>重复周期</span>
+            <select id="add-repeat">
+              <option value="none">不重复</option>
+              <option value="daily">每日重复</option>
+              <option value="weekdays">工作日重复（周一至周五）</option>
+              <option value="weekly">每周重复</option>
+            </select></label>
         </div>
       </details>
     </form>
@@ -522,125 +735,66 @@
       </div>
     </details>
 
-    <!-- 墨墨背单词（开放 API）：令牌只写不读，状态 / 同步 / 今日词表都在这里 -->
-    <details class="card" id="maimemo">
+    <!-- 自维护词库与生词本（SD 卡 JSONL + SSP-MMC 记忆引擎） -->
+    <details class="card" id="wordbook">
       <summary class="card-head" style="cursor:pointer;list-style:none;margin:0">
-        <h2>墨墨背单词（开放 API）</h2>
+        <h2>自维护词库与生词本</h2>
         <span class="spacer"></span>
-        <span class="stamp" id="mm-state">状态未知</span>
+        <span class="stamp" id="wb-state">状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <details class="more"><summary>令牌是「只写」的，怎么理解？</summary>
-          <p class="small muted" style="padding-top:6px">填进来之后设备只会回一个打码的提示（如 <code>g_zV****</code>），
-          本页永远不会把完整令牌显示出来，也不写进 localStorage。</p>
-        </details>
+        <div class="kv-grid" id="wb-stats-grid"></div>
 
-        <!-- 获取令牌向导（v1.15.0；v1.16.0 加一键浏览器流程） -->
-        <details class="more" id="mm-token-guide">
-          <summary>怎么获取令牌？（一键 / 手机 App / 电脑命令行）</summary>
-
-          <!-- 路径〇：一键获取。浏览器直接完成 OIDC 授权码 + PKCE，
-               令牌不经第三方，全程在本页与墨墨之间。 -->
-          <div class="field" style="margin-top:8px">
-            <h3 class="mm-sub">一键获取（推荐，全程在本页完成）</h3>
-            <div class="row-actions" style="margin-top:4px">
-              <button class="btn primary" type="button" id="mm-oidc-start">一键获取令牌（浏览器登录）</button>
-            </div>
-            <p class="small muted" id="mm-oidc-hint" style="margin:6px 0 0">
-              点击后弹出墨墨官方登录页，登录并授权即可，本页自动完成其余步骤。<br>
-              若登录后浏览器跳到一个<strong>「打不开的页面」</strong>——那是预期行为
-              （授权结果落在你本机的回环地址上），把<strong>地址栏整条复制</strong>粘贴到下面：
-            </p>
-            <div class="add-row" id="mm-oidc-paste-row" style="margin-top:6px" hidden>
-              <input type="text" id="mm-oidc-paste" placeholder="粘贴登录后跳转页的完整地址（http://127.0.0.1:…/callback?code=…）" aria-label="粘贴回调地址">
-              <button class="btn primary" type="button" id="mm-oidc-finish">解析并保存</button>
-            </div>
-            <p class="small muted" id="mm-oidc-state" style="margin:6px 0 0"></p>
-          </div>
-
-          <div class="grid2" style="margin-top:8px">
-          <div class="grid2" style="margin-top:8px">
-            <div class="field">
-              <h3 class="mm-sub">路径一：手机 App</h3>
-              <ol class="small" style="padding-left:18px;margin:4px 0 0">
-                <li>打开「墨墨背单词」App → <strong>我的 → 设置 → 开放 API</strong></li>
-                <li>生成 <strong>开放 API 令牌</strong>（一串 <code>g_</code> 开头的字符）</li>
-                <li>复制后粘贴到下面的输入框，点「保存并校验」</li>
-              </ol>
-            </div>
-            <div class="field">
-              <h3 class="mm-sub">路径二：电脑命令行（官方 CLI，推荐）</h3>
-              <p class="small" style="margin:4px 0 6px">
-                电脑装了 <a href="https://nodejs.org" target="_blank" rel="noreferrer">Node.js</a>
-                的话，选你系统的那条命令复制到终端运行：浏览器登录墨墨账号后，
-                <strong>令牌直接放进剪贴板</strong>——回到本页粘贴即可，不用去翻配置文件。
-              </p>
-              <div class="add-row">
-                <code id="mm-cli-cmd-win" style="flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:11px">npx @maimemo/memo-api auth login; Get-Content "$env:USERPROFILE\.config\memo-api.json" | ConvertFrom-Json | Select-Object -ExpandProperty apiToken | Set-Clipboard</code>
-                <button class="btn small" type="button" id="mm-cli-copy-win">复制</button>
-              </div>
-              <div class="add-row" style="margin-top:6px">
-                <code id="mm-cli-cmd-unix" style="flex:1;padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:11px">npx @maimemo/memo-api auth login &amp;&amp; node -e "console.log(JSON.parse(require('fs').readFileSync(require('os').homedir()+'/.config/memo-api.json','utf8')).apiToken)" | pbcopy</code>
-                <button class="btn small" type="button" id="mm-cli-copy-unix">复制</button>
-              </div>
-              <p class="small muted" style="margin:6px 0 0">
-                上：Windows PowerShell（Set-Clipboard 系统自带）；
-                下：macOS（pbcopy 内置；Linux 把 pbcopy 换成 xclip -sel clip）。
-                令牌同时仍保存在 <code>~/.config/memo-api.json</code>。CLI 来自
-                <a href="https://github.com/maimemo/memo-api-cli" target="_blank" rel="noreferrer">墨墨官方仓库</a>；
-                登录状态可用 <code>npx @maimemo/memo-api auth whoami</code> 随时核对。
-              </p>
-            </div>
-          </div>
-        </details>
-
-        <div class="kv-grid" id="mm-rows"></div>
-
-        <div class="row-actions" style="margin-top:10px">
-          <button class="btn small" type="button" id="mm-refresh">刷新状态</button>
-          <button class="btn small" type="button" id="mm-sync">立即同步</button>
-          <button class="btn small" type="button" id="mm-today">拉取今日词表</button>
-          <button class="btn small" type="button" id="mm-probe">探测令牌能力</button>
+        <div class="row-actions" style="margin-top:8px">
+          <button class="btn small" type="button" id="wb-refresh">刷新词库</button>
+          <button class="btn small" type="button" id="wb-export-mem">导出记忆曲线</button>
+          <button class="btn small" type="button" id="wb-import-mem-btn">导入/合并记忆</button>
+          <input type="file" id="wb-import-mem-file" accept=".json" hidden>
         </div>
 
-        <!--
-          能力探测：一次调用逐条试每个端点，把"这个令牌到底能做什么"从猜测变成事实。
-          学习作用域令牌读不到助记/例句是常态，但释义（/interpretations）常常可以 ——
-          而释义正是"墨墨词在设备上没有中文"能否解决的关键。
-        -->
-        <div id="mm-probe-box" hidden>
-          <h3 class="mm-sub">令牌能力探测</h3>
-          <ul class="mm-list" id="mm-probe-list"></ul>
-          <p class="small muted" id="mm-probe-note"></p>
-        </div>
+        <h3 class="mm-sub">SD 卡词书列表</h3>
+        <ul class="mm-list" id="wb-book-list"></ul>
 
-        <label class="field" style="margin-top:12px"><span>API 令牌（只写，保存后不再回显）</span>
-          <input type="password" id="mm-token" autocomplete="new-password" placeholder="粘贴墨墨开放 API 令牌"></label>
-        <label class="inline-check"><input type="checkbox" id="mm-push"><span>允许设备把学过的词回传墨墨（推送新词 + advance 回复习计划）</span></label>
+        <div class="grid2" style="margin-top:10px">
+          <label class="field"><span>每日新词上限</span>
+            <input type="number" id="wb-daily-new" min="1" max="200" value="15"></label>
+          <label class="field"><span>每日复习上限</span>
+            <input type="number" id="wb-daily-rev" min="5" max="300" value="60"></label>
+        </div>
         <div class="row-actions">
-          <button class="btn primary" type="button" id="mm-save">保存并校验</button>
-          <button class="btn danger" type="button" id="mm-clear">清除令牌</button>
-        </div>
-        <details class="more"><summary>「保存并校验」与「回传学习情况」说明</summary>
-          <p class="small muted" style="padding-top:6px">
-          「保存并校验」会带着令牌当场访问一次墨墨接口，正常需要 5–15 秒，请耐心等按钮恢复。
-          校验失败不一定代表令牌无效 —— 只有学习权限的令牌读不到助记 / 例句，属于正常现象，
-          用<strong>「探测令牌能力」</strong>可以看到逐条结果。<br>
-          <strong>关于「回传学习情况」</strong>：墨墨开放 API <strong>没有</strong>提交复习评分的接口，
-          所以设备上背完的词<strong>不会</strong>让墨墨 App 的「今日 N/M」增加。开启上面的开关后，
-          设备会把学过的词用 <code>advance_study</code> 排回复习计划，让云端继续安排它们。</p>
-        </details>
-
-        <div id="mm-today-box" hidden>
-          <h3 class="mm-sub" id="mm-today-head">今日词表</h3>
-          <ul class="mm-list" id="mm-today-list"></ul>
-          <p class="small muted" id="mm-today-note"></p>
+          <button class="btn small primary" type="button" id="wb-save-quota">保存学习计划</button>
         </div>
 
-        <!-- 设备端学习记录：progress.json 只存每词最新状态，这里才能看到"今天背了什么"。
-             默认收起：右栏卡片多，让打开页面时的默认长度留给状态与令牌。 -->
-        <details id="mm-history-box" class="more">
-          <summary>设备端学习记录（今天背了什么）</summary>
+        <h3 class="mm-sub">上传新词书（支持 .jsonl / .json / .csv）</h3>
+        <div class="grid2">
+          <label class="field"><span>词书代号（字母/数字/_/-）</span>
+            <input type="text" id="wb-up-name" placeholder="如 ielts / kaoyan / cet4"></label>
+          <label class="field"><span>展示标题（CSV/JSON 转换用）</span>
+            <input type="text" id="wb-up-title" placeholder="如 雅思高频核心词"></label>
+        </div>
+        <div class="row-actions">
+          <input type="file" id="wb-up-file" accept=".jsonl,.json,.csv,.tsv,.txt" style="flex:1 1 200px;min-width:0">
+          <button class="btn primary" type="button" id="wb-up-go">上传到 SD 卡</button>
+        </div>
+        <p class="small muted" id="wb-up-note"></p>
+
+        <h3 class="mm-sub">快速加入个人生词本 / 推送到桌面</h3>
+        <div class="grid2">
+          <input type="text" id="wb-nb-spelling" placeholder="单词拼写（必填）">
+          <input type="text" id="wb-nb-phonetic" placeholder="音标，如 /rɪˈzɪliənt/">
+        </div>
+        <input type="text" id="wb-nb-meaning" placeholder="中文释义（含词性）" style="margin-top:6px">
+        <div class="grid2" style="margin-top:6px">
+          <input type="text" id="wb-nb-example" placeholder="英文例句（可选）">
+          <input type="text" id="wb-nb-example-cn" placeholder="例句中文翻译（可选）">
+        </div>
+        <div class="row-actions" style="margin-top:6px">
+          <button class="btn primary small" type="button" id="wb-nb-add">存入生词本</button>
+          <button class="btn small" type="button" id="wb-nb-push">推送到桌面屏幕</button>
+        </div>
+
+        <details id="mm-history-box" class="more" style="margin-top:10px">
+          <summary>设备端学习记录（最近复习流水）</summary>
           <div style="padding-top:6px">
             <div class="row-actions">
               <button class="btn small" type="button" id="mm-hist-refresh">刷新记录</button>
@@ -792,7 +946,7 @@
             </div>
             <details class="more"><summary>部署 / 自启 / 关闭说明</summary>
               <p class="small muted">电脑侧部署与启动见
-              <code>D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\</code>
+              <code>&lt;voice-gateway-dir&gt;/</code>
               （start_voice.bat）。开机自启是登录文件夹里的快捷方式
               <code>Startup\ToDoHelperVoice.lnk</code>（删掉它即取消自启）。<br>
               「检测」走浏览器直连网关，不经过设备 —— 灯亮只代表电脑侧服务在；
@@ -852,9 +1006,29 @@
 </div>
 
 <footer>
-  本页由设备内嵌提供（<code>GET /</code>），不依赖任何外部网络资源。待办数据保存在设备上；设备屏幕同样可以勾选和删除，本页适合查看完整清单、搜索筛选与批量整理。
+  本页由设备内嵌 gzip 压缩提供（<code>GET /</code> · <code>/app</code>），完全离线运行。手机浏览器可「添加到主屏幕」作为极简暗色控制 App 使用。
   <noscript>当前浏览器禁用了 JavaScript，页面无法工作。</noscript>
 </footer>
+
+<!-- 移动端 PWA 底部导航栏（≤768px 自动启用） -->
+<nav class="mnav" id="mobile-nav" aria-label="主导航">
+  <button type="button" class="active" data-mtab="remote">
+    <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+    <span>遥控</span>
+  </button>
+  <button type="button" data-mtab="todo">
+    <svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+    <span>待办</span>
+  </button>
+  <button type="button" data-mtab="ai">
+    <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg>
+    <span>AI 语音</span>
+  </button>
+  <button type="button" data-mtab="device">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    <span>设备</span>
+  </button>
+</nav>
 
 <!-- 编辑弹层 -->
 <div class="overlay" id="editor" hidden>
@@ -874,6 +1048,13 @@
             <option value="2">紧急</option>
           </select></label>
       </div>
+      <label class="field"><span>重复周期</span>
+        <select id="ed-repeat">
+          <option value="none">不重复</option>
+          <option value="daily">每日重复</option>
+          <option value="weekdays">工作日重复</option>
+          <option value="weekly">每周重复</option>
+        </select></label>
       <label class="inline-check"><input type="checkbox" id="ed-done"><span>已完成</span></label>
       <p class="small muted">保存会用 <code>PUT /api/v1/todos/{id}</code> 整体替换设备上的这一项（标题 / 备注 / 截止 / 完成 / 优先级）。</p>
       <div class="row-actions">
@@ -905,9 +1086,10 @@ var WIFI_TEXT = { connected: "已连接", connecting: "连接中", disconnected:
 /* 设备会通过 SSE 推送的 L0 通知名（见各组件 sys_notify 调用）。 */
 var PUSH_TODO = { todo_changed: 1, todo_done: 1, sync_started: 1, sync_done: 1 };
 var PUSH_NET = { net_online: 1, net_offline: 1, wifi_connected: 1, wifi_failed: 1 };
-var PUSH_ALL = ["todo_changed", "todo_done", "sync_started", "sync_done",
+var PUSH_ALL = ["todo_changed", "todo_done", "todo_due", "sync_started", "sync_done",
                 "net_online", "net_offline", "wifi_connected", "wifi_failed",
-                "weather_changed", "word_reviewed"];
+                "weather_changed", "word_reviewed", "word_updated", "focus_changed", "focus_done"];
+var REPEAT_TEXT = { none: "", daily: "每日", weekdays: "工作日", weekly: "每周" };
 /* 推送看门狗：设备每 15 s 发一次 ": keepalive" 注释（见 sync_server.c），
    所以超过 30 s 一个字节都没收到，就说明连接已经半开或断了 —— 必须重连并恢复轮询兜底，
    否则页面会一直以为「推送中」，列表永远停在旧数据上。 */
@@ -1420,158 +1602,6 @@ $("dev-addr-copy").addEventListener("click", function () {
   }
 });
 
-function mmCliCopy(codeId) {
-  var text = $(codeId).textContent || "";
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(function () {
-      toast("命令已复制，去终端粘贴运行；完成后令牌在剪贴板里", "ok");
-    }).catch(function () {
-      toast("复制失败，请手动选中", "warn");
-    });
-  } else {
-    toast("这个浏览器不让脚本复制，请手动选中", "warn");
-  }
-}
-$("mm-cli-copy-win").addEventListener("click", function () { mmCliCopy("mm-cli-cmd-win"); });
-$("mm-cli-copy-unix").addEventListener("click", function () { mmCliCopy("mm-cli-cmd-unix"); });
-
-/* ---------- 一键获取令牌（v1.16.0）：浏览器内完成 OIDC 授权码 + PKCE ----------
- *
- * 依据（2026-10-24 实测）：墨墨的 token 端点对任意来源回 CORS 头（预检 204），
- * 所以浏览器可以直接换令牌，不需要本地 CLI/回环服务。授权端点只接受
- * loopback 的 redirect_uri（设备 IP 一律 400、无设备码流程），但端口任意放行
- * ——所以用 47096（避开官方 CLI 的 18884）：CLI 没跑时浏览器显示"打不开"，
- * 地址栏却带着 code，粘回来即可。
- *
- * 换到的是 access_token（约 1 小时）+ refresh_token（90 天）。access_token
- * 直接保存到设备；refresh_token 留在本机 localStorage，下次打开本页时静默
- * 续期并同步到设备 —— 仅当设备当前用的就是 OIDC 令牌时才自动同步
- * （localStorage.mm_oidc_on_device 标记），不会覆盖手动配置的长期 g_ 令牌。
- */
-var MM_OIDC_AUTH = "https://accounts.maimemo.com/oidc/auth";
-var MM_OIDC_TOKEN = "https://accounts.maimemo.com/oidc/token";
-var MM_OIDC_CLIENT = "6a2157c1fa31b7c875a8e4ba";   /* 官方 CLI 的公开 client_id */
-var MM_OIDC_REDIRECT = "http://127.0.0.1:47096/callback";
-var MM_OIDC_SCOPE = "openid profile offline_access open.memo.content open.memo.study";
-var MM_OIDC_KEY = "mm_oidc_flow";
-
-function mmB64Url(bytes) {
-  var s = btoa(String.fromCharCode.apply(null, bytes));
-  return s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function mmSetOidcState(text, cls) {
-  var el = $("mm-oidc-state");
-  el.textContent = text;
-  el.style.color = cls === "err" ? "var(--danger,#e5484d)" : "";
-}
-
-$("mm-oidc-start").addEventListener("click", function () {
-  var bytes = new Uint8Array(48);
-  crypto.getRandomValues(bytes);
-  var verifier = mmB64Url(bytes);
-  var state = mmB64Url(crypto.getRandomValues(new Uint8Array(16)));
-  crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)).then(function (hash) {
-    sessionStorage.setItem(MM_OIDC_KEY, JSON.stringify({
-      verifier: verifier, state: state, at: Date.now()
-    }));
-    var url = MM_OIDC_AUTH +
-      "?client_id=" + encodeURIComponent(MM_OIDC_CLIENT) +
-      "&response_type=code" +
-      "&scope=" + encodeURIComponent(MM_OIDC_SCOPE) +
-      "&redirect_uri=" + encodeURIComponent(MM_OIDC_REDIRECT) +
-      "&state=" + encodeURIComponent(state) +
-      "&code_challenge=" + encodeURIComponent(mmB64Url(new Uint8Array(hash))) +
-      "&code_challenge_method=S256" +
-      "&prompt=consent";
-    var win = window.open(url, "_blank");
-    $("mm-oidc-paste-row").hidden = false;
-    $("mm-oidc-paste").value = "";
-    if (!win) {
-      mmSetOidcState("浏览器拦下了弹窗：请允许本站弹窗，或把上面流程改为手动复制授权链接。", "err");
-    } else {
-      mmSetOidcState("已打开墨墨登录页。登录授权后，浏览器会跳到一个打不开的页面 —— 把地址栏整条复制粘贴到下面。");
-    }
-  });
-});
-
-$("mm-oidc-finish").addEventListener("click", function () {
-  var raw = $("mm-oidc-paste").value.trim();
-  var flow = null;
-  try { flow = JSON.parse(sessionStorage.getItem(MM_OIDC_KEY) || "null"); } catch (e) { flow = null; }
-  if (!flow) {
-    mmSetOidcState("没有进行中的登录流程，请先点「一键获取令牌」。", "err");
-    return;
-  }
-  var url = null;
-  try { url = new URL(raw); } catch (e) { url = null; }
-  if (!url || url.searchParams.get("code") === null) {
-    mmSetOidcState("这不是有效的回调地址：应形如 http://127.0.0.1:…/callback?code=…（复制地址栏全部内容）。", "err");
-    return;
-  }
-  if (url.searchParams.get("state") !== flow.state) {
-    mmSetOidcState("state 校验不匹配（可能是别的标签页的流程），请重新点「一键获取令牌」。", "err");
-    return;
-  }
-  if (url.searchParams.get("error")) {
-    mmSetOidcState("墨墨返回了错误：" + (url.searchParams.get("error_description") || url.searchParams.get("error")), "err");
-    return;
-  }
-  mmSetOidcState("正在换取令牌…");
-  var body = "grant_type=authorization_code" +
-    "&code=" + encodeURIComponent(url.searchParams.get("code")) +
-    "&redirect_uri=" + encodeURIComponent(MM_OIDC_REDIRECT) +
-    "&client_id=" + encodeURIComponent(MM_OIDC_CLIENT) +
-    "&code_verifier=" + encodeURIComponent(flow.verifier);
-  fetch(MM_OIDC_TOKEN, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body
-  }).then(function (r) { return r.json(); }).then(function (tok) {
-    if (!tok.access_token) {
-      mmSetOidcState("换令牌失败：" + ((tok.error_description || tok.error) || JSON.stringify(tok).slice(0, 120)), "err");
-      return;
-    }
-    if (tok.refresh_token) {
-      try { localStorage.setItem("mm_rt", tok.refresh_token); } catch (e) { /* 隐私模式等：仅失去自动续期 */ }
-    }
-    /* 填进输入框并触发既有的「保存并校验」（它自带异步校验与状态刷新）。 */
-    $("mm-token").value = tok.access_token;
-    try { localStorage.setItem("mm_oidc_on_device", "1"); } catch (e) { /* 同上 */ }
-    $("mm-save").click();
-    mmSetOidcState("令牌已换出并保存到设备（短期令牌，约 1 小时；本页会自动续期，详见下方说明）。");
-    $("mm-oidc-paste-row").hidden = true;
-    sessionStorage.removeItem(MM_OIDC_KEY);
-  }).catch(function (e) {
-    mmSetOidcState("换令牌请求失败：" + e + "（检查电脑能否访问 accounts.maimemo.com）", "err");
-  });
-});
-
-/* 页面打开时：若之前用一键流程配过设备令牌，用记住的 refresh_token 静默续期
- * 并同步到设备。手动配置 g_ 长期令牌的用户不受影响（没有标记就不做任何事）。 */
-(function mmOidcRenew() {
-  var rt = null;
-  try {
-    rt = localStorage.getItem("mm_rt");
-    if (rt && localStorage.getItem("mm_oidc_on_device") !== "1") { rt = null; }
-  } catch (e) { rt = null; }
-  if (!rt) { return; }
-  fetch(MM_OIDC_TOKEN, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "grant_type=refresh_token&client_id=" + encodeURIComponent(MM_OIDC_CLIENT) +
-          "&refresh_token=" + encodeURIComponent(rt)
-  }).then(function (r) { return r.json(); }).then(function (tok) {
-    if (!tok.access_token) { return; }
-    if (tok.refresh_token) {
-      try { localStorage.setItem("mm_rt", tok.refresh_token); } catch (e) { /* 同上 */ }
-    }
-    $("mm-token").value = tok.access_token;
-    $("mm-save").click();
-    toast("墨墨令牌已自动续期并同步到设备", "ok");
-  }).catch(function () { /* 离线或墨墨不可达：下次打开再试 */ });
-})();
-
 $("dev-static-ip-set").addEventListener("click", function () {
   var value = $("dev-static-ip").value.trim();
   if (!value) {
@@ -1760,6 +1790,9 @@ function renderRow(item) {
   var chips = el("div", "chips");
   if (item.priority) {
     chips.append(el("span", "chip pri-" + item.priority, PRIORITY_TEXT[item.priority] || ("优先级 " + item.priority)));
+  }
+  if (item.repeat && item.repeat !== "none" && REPEAT_TEXT[item.repeat]) {
+    chips.append(el("span", "chip", "循环 " + REPEAT_TEXT[item.repeat]));
   }
   var due = dueChip(item);
   if (due) { chips.append(due); }
@@ -2183,7 +2216,8 @@ $("add-form").addEventListener("submit", function (event) {
       title: title,
       desc: $("add-desc").value.trim(),
       due_ts: inputToTs($("add-due").value),
-      priority: Number($("add-pri").value) || 0
+      priority: Number($("add-pri").value) || 0,
+      repeat: ($("add-repeat") && $("add-repeat").value) || "none"
     })
   }).then(function (created) {
     goOnline();
@@ -2191,6 +2225,7 @@ $("add-form").addEventListener("submit", function (event) {
     $("add-desc").value = "";
     $("add-due").value = "";
     $("add-pri").value = "0";
+    if ($("add-repeat")) { $("add-repeat").value = "none"; }
     $("add-more").open = false;
     upsertItem(created);              /* 201 的 data 就是新建的这一项 */
     toast("已添加 #" + ((created && created.id) || ""), "ok");
@@ -2238,6 +2273,7 @@ function openEditor(item) {
   $("ed-desc").value = item.desc || "";
   $("ed-due").value = tsToInput(item.due_ts);
   $("ed-pri").value = String(item.priority || 0);
+  if ($("ed-repeat")) { $("ed-repeat").value = item.repeat || "none"; }
   $("ed-done").checked = !!item.done;
   $("editor").hidden = false;
   $("ed-text").focus();
@@ -2266,7 +2302,8 @@ $("edit-form").addEventListener("submit", function (event) {
       desc: $("ed-desc").value.trim(),
       due_ts: inputToTs($("ed-due").value),
       done: $("ed-done").checked,
-      priority: Number($("ed-pri").value) || 0
+      priority: Number($("ed-pri").value) || 0,
+      repeat: ($("ed-repeat") && $("ed-repeat").value) || "none"
     })
   }).then(function (updated) {
     if (updated) { upsertItem(updated); }
@@ -2389,24 +2426,9 @@ $("token-off").addEventListener("click", function () {
 });
 
 /* ========================================================================
-   12. 墨墨背单词（开放 API）
+   12. 自维护词库与生词本（SD 卡 JSONL + SSP-MMC）
    ======================================================================== */
 
-/* 展示用常量。令牌本身是只写的：设备只在 /status 里回 token_hint（如 g_zV****），
-   所以这里除了用户刚输入、还没提交的那一次，任何地方都不会出现完整令牌。 */
-var MM_MAX_ROWS = 50;        /* 今日词表最多画这么多行，超出的只在说明里报数 */
-var MM_SYNC_TRIES = 10;      /* 同步后轮询 /status 的次数 */
-var MM_SYNC_GAP = 2000;      /* 轮询间隔（毫秒），10 × 2s ≈ 20s */
-var MM_STATUS = null;        /* 最近一次 /status 或 /config 返回的状态对象 */
-var mmPollTimer = 0;         /* “立即同步”后的轮询定时器 */
-var mmWaitMs = 30000;        /* /config?verify=1 与 /today 都是实时调用，给足超时 */
-
-function mmSetState(text, cls) {
-  var node = $("mm-state");
-  setText(node, text);
-  node.className = "stamp";
-  node.style.color = cls ? "var(--" + cls + ")" : "";
-}
 function mmSetBusy(id, busy, busyText, idleText) {
   var btn = $(id);
   if (!btn) { return; }
@@ -2414,277 +2436,250 @@ function mmSetBusy(id, busy, busyText, idleText) {
   btn.textContent = busy ? busyText : idleText;
 }
 
-/* /status 与 /config 返回同一个状态对象，渲染逻辑共用一份。 */
-function mmRender(state, err) {
-  MM_STATUS = state || null;
-  var grid = $("mm-rows");
-  grid.textContent = "";
+function wbSetState(text, cls) {
+  var node = $("wb-state");
+  if (!node) { return; }
+  setText(node, text);
+  node.className = "stamp";
+  node.style.color = cls ? "var(--" + cls + ")" : "";
+}
 
-  var add = function (label, value, cls) {
+function wbRenderStats(st) {
+  var grid = $("wb-stats-grid");
+  if (!grid) { return; }
+  grid.textContent = "";
+  if (!st) {
+    wbSetState("载入中", "");
+    return;
+  }
+  var add = function (k, v, cls) {
     var cell = el("div", "kv");
-    cell.append(el("span", "k", label), el("span", "v" + (cls ? " " + cls : ""), value));
+    cell.append(el("span", "k", k), el("span", "v" + (cls ? " " + cls : ""), String(v)));
     grid.append(cell);
   };
-
-  if (!state) {
-    grid.append(el("p", "muted small", err ? ("状态不可用：" + err.message)
-                                            : "正在读取墨墨状态…"));
-    mmSetState(err ? "读取失败" : "状态未知", err ? "danger" : "");
-    return;
+  add("当前词书", st.book_title || st.book || "—", "ok");
+  add("今日已学 / 连击", (st.today_reviewed || 0) + " 词 · " + (st.streak_days || 0) + " 天", "ok");
+  add("待复习 / 新词", (st.due || 0) + " / " + (st.new || 0));
+  add("掌握 / 总词数", (st.learned || 0) + " / " + (st.total || 0));
+  add("生词本 / 跨书记忆", (st.notebook_count || 0) + " / " + (st.memory_total || 0));
+  if ($("wb-daily-new") && document.activeElement !== $("wb-daily-new")) {
+    $("wb-daily-new").value = st.daily_new || st.daily_count || 15;
   }
-
-  var configured = !!state.configured;
-  add("令牌", configured ? (state.token_hint || "已配置") : "未配置",
-      configured ? "ok" : "warn");
-  add("推送新词", state.push_enabled ? "已开启" : "已关闭", state.push_enabled ? "ok" : "");
-
-  var progress = state.progress;
-  if (state.synced && progress) {
-    var finished = Number(progress.finished) || 0;
-    var total = Number(progress.total) || 0;
-    add("已学 / 计划", finished + " / " + total);
-    add("剩余", String(Number(progress.remaining) || 0),
-        (Number(progress.remaining) || 0) === 0 ? "ok" : "");
-    /* study_time_min 由设备换算好，直接用；个别固件只给 ms 时兜个底。 */
-    var minutes = (typeof progress.study_time_min === "number")
-      ? progress.study_time_min
-      : Math.floor((Number(progress.study_time_ms) || 0) / 60000);
-    add("学习时长", minutes + " 分钟");
-    add("计划词数", String(Number(progress.plan_count) || 0));
-  } else {
-    add("今日进度", "点「立即同步」从墨墨拉取", "warn");
+  if ($("wb-daily-rev") && document.activeElement !== $("wb-daily-rev")) {
+    $("wb-daily-rev").value = st.daily_review_max || 60;
   }
-
-  if (!configured) {
-    mmSetState("未配置令牌", "warning");
-  } else if (!state.synced) {
-    mmSetState("已配置 · 待同步", "warning");
-  } else {
-    mmSetState((state.token_hint || "已配置") + " · 已同步", "success");
-  }
-
-  /* 复选框跟设备状态走，但用户正在拨动时不要抢（避免覆盖还没提交的选择）。 */
-  var box = $("mm-push");
-  if (document.activeElement !== box) { box.checked = !!state.push_enabled; }
+  wbSetState((st.book_title || st.book || "就绪") + " · " + (st.total || 0) + "词", "success");
 }
 
-/* 令牌是只写的：任何刷新 / 重渲染都不许把它写回输入框，这里统一清空。 */
-function mmForgetInput() {
-  var input = $("mm-token");
-  if (input) { input.value = ""; }
-}
-
-function loadMaimemo() {
-  return api("/api/v1/maimemo/status", { timeoutMs: 8000 }).then(function (state) {
-    mmRender(state, null);
-    return state;
-  }).catch(function (err) {
-    mmRender(null, err);
-    /* 鉴权 / 离线交给统一的错误处理，避免这里再弹一遍横幅。 */
-    if (err.kind === "auth") { reachableWithProblem(err); }
-    return null;
-  });
-}
-
-$("mm-refresh").addEventListener("click", function () {
-  mmSetBusy("mm-refresh", true, "读取中…", "刷新状态");
-  loadMaimemo().then(function (state) {
-    if (state) { toast("墨墨状态已刷新", "ok"); }
-  }).then(function () {
-    mmSetBusy("mm-refresh", false, "", "刷新状态");
-  });
-});
-
-/* 保存令牌 / 切换推送开关：两者都走 /config，只是参数不同。 */
-$("mm-save").addEventListener("click", function () {
-  var input = $("mm-token");
-  var value = input.value.trim();
-  if (!value) {
-    /* 不带新令牌的“保存并校验”等于拿现有令牌校验一次，这是允许的。 */
-    if (MM_STATUS && !MM_STATUS.configured) {
-      toast("请先粘贴墨墨开放 API 令牌", "warn");
-      input.focus();
-      return;
-    }
-  }
-
-  var body = { verify: true };
-  if (value) { body.token = value; }
-  /* 手动粘贴的是长期令牌（手机 App 的 g_…）：清掉一键流程的标记，防止
-   * 页面打开时的 OIDC 自动续期把长效令牌覆盖成 1 小时的短期令牌。 */
-  if (value) {
-    try {
-      localStorage.removeItem("mm_oidc_on_device");
-      localStorage.removeItem("mm_rt");
-    } catch (e) { /* 隐私模式：没有可清的 */ }
-  }
-
-  mmSetBusy("mm-save", true, "校验中…（5–15 秒）", "保存并校验");
-  apiSlow("/api/v1/maimemo/config", {
-    method: "POST",
-    body: JSON.stringify(body),
-    timeoutMs: mmWaitMs          /* 校验会真的访问墨墨，10s 默认超时不够 */
-  }).then(function (state) {
-    mmForgetInput();             /* 提交成功就抹掉输入框里的明文 */
-    mmRender(state, null);
-    var note = state && state.verify;
-    if (note === "ok") {
-      toast("令牌已保存，校验通过", "ok");
-    } else if (note) {
-      /* 校验失败 ≠ 令牌无效：可能只是网络 / 权限问题，照实报出来。 */
-      toast("令牌已保存，但校验未通过：" + note, "warn");
-    } else {
-      toast("已保存", "ok");
-    }
-  }).catch(function (err) {
-    reportError(err, "保存墨墨令牌");
-  }).then(function () {
-    mmSetBusy("mm-save", false, "", "保存并校验");
-  });
-});
-
-$("mm-clear").addEventListener("click", function () {
-  mmSetBusy("mm-clear", true, "清除中…", "清除令牌");
-  api("/api/v1/maimemo/config", {
-    method: "POST",
-    body: JSON.stringify({ clear: true })
-  }).then(function (state) {
-    mmForgetInput();
-    mmRender(state, null);
-    $("mm-today-box").hidden = true;   /* 令牌没了，旧词表就别留着了 */
-    mmStopPoll();
-    try {
-      localStorage.removeItem("mm_oidc_on_device");
-      localStorage.removeItem("mm_rt");
-    } catch (e) { /* 同上 */ }
-    toast("已清除设备上的墨墨令牌", "ok");
-  }).catch(function (err) {
-    reportError(err, "清除墨墨令牌");
-  }).then(function () {
-    mmSetBusy("mm-clear", false, "", "清除令牌");
-  });
-});
-
-$("mm-push").addEventListener("change", function (event) {
-  var box = event.currentTarget;
-  var target = box.checked;
-  box.disabled = true;
-  api("/api/v1/maimemo/config", {
-    method: "POST",
-    body: JSON.stringify({ push: target })
-  }).then(function (state) {
-    mmRender(state, null);
-    toast(target ? "已开启新词推送" : "已关闭新词推送", "ok");
-  }).catch(function (err) {
-    box.checked = !target;    /* 回滚，绝不假装成功 */
-    reportError(err, "保存推送开关");
-  }).then(function () {
-    box.disabled = false;
-  });
-});
-
-/* 同步是异步的：/sync 立刻返回 started，进度要靠轮询 /status 慢慢刷出来。 */
-function mmStopPoll() {
-  if (mmPollTimer) { clearTimeout(mmPollTimer); mmPollTimer = 0; }
-}
-
-function mmPollSync(left) {
-  if (left <= 0) {
-    mmSetBusy("mm-sync", false, "", "立即同步");
-    toast("同步仍在进行，可稍后点「刷新状态」查看进度", "warn");
-    return;
-  }
-  mmPollTimer = setTimeout(function () {
-    loadMaimemo().then(function (state) {
-      if (state && state.synced) {
-        mmStopPoll();
-        mmSetBusy("mm-sync", false, "", "立即同步");
-        toast("同步完成：已学 " + ((state.progress && state.progress.finished) || 0) +
-              " / " + ((state.progress && state.progress.total) || 0), "ok");
-        return;
-      }
-      mmPollSync(left - 1);
-    });
-  }, MM_SYNC_GAP);
-}
-
-$("mm-sync").addEventListener("click", function () {
-  mmStopPoll();
-  mmSetBusy("mm-sync", true, "同步中…", "立即同步");
-  api("/api/v1/maimemo/sync", { method: "POST" }).then(function () {
-    toast("已开始同步，正在等待进度…", "ok");
-    mmPollSync(MM_SYNC_TRIES);
-  }).catch(function (err) {
-    /* 设备对“没令牌”“已在同步中”都回 400，msg 已经把原因写清楚了。 */
-    reportError(err, "开始同步");
-    mmSetBusy("mm-sync", false, "", "立即同步");
-  });
-});
-
-/* 今日词表：设备最多回 64 条，这里只画前 50 行，剩下的用文字说明。 */
-function mmRenderToday(data) {
-  var list = $("mm-today-list");
-  var box = $("mm-today-box");
+function wbRenderBooks(data) {
+  var list = $("wb-book-list");
+  if (!list) { return; }
   list.textContent = "";
-
-  var items = (data && Array.isArray(data.items)) ? data.items : [];
-  var count = (data && typeof data.count === "number") ? data.count : items.length;
-  var shown = Math.min(items.length, MM_MAX_ROWS);
-
-  setText($("mm-today-head"), "今日词表（" + count + " 词）");
-
-  for (var i = 0; i < shown; i++) {
-    var item = items[i];
-    var row = el("li", "mm-word");
-    row.append(el("span", "sp", item.spelling || "(空)"));
-
-    var chips = el("div", "chips");
-    chips.append(item.is_new ? el("span", "chip mm-new", "新词")
-                             : el("span", "chip mm-plain", "复习"));
-    chips.append(item.is_finished ? el("span", "chip mm-done", "已完成")
-                                  : el("span", "chip mm-plain", "未完成"));
-    row.append(chips);
-    list.append(row);
-  }
-
-  var omitted = items.length - shown;
-  var note = "";
-  if (omitted > 0) {
-    note = "另有 " + omitted + " 个词未显示（本页最多列 " + MM_MAX_ROWS + " 行）。";
-  }
-  if (count > items.length) {
-    /* 设备一次最多回 64 条，词表更长时这里说清楚不是全部。 */
-    note += (note ? " " : "") + "设备本次只返回了前 " + items.length + " 条。";
-  }
+  var items = (data && data.items) || [];
   if (!items.length) {
-    note = "墨墨没有返回今日词表，可能今天还没有学习计划。";
-  }
-  setText($("mm-today-note"), note);
-  box.hidden = false;
-}
-
-$("mm-today").addEventListener("click", function () {
-  /* 没有令牌时后端直接 400，先在本地说清楚，省一次往返。 */
-  if (MM_STATUS && !MM_STATUS.configured) {
-    toast("尚未配置墨墨令牌，请先在上方保存", "warn");
-    $("mm-token").focus();
+    list.append(el("li", "mm-word", "暂无词书"));
     return;
   }
-  mmSetBusy("mm-today", true, "拉取中…", "拉取今日词表");
-  apiSlow("/api/v1/maimemo/today", { timeoutMs: mmWaitMs }).then(function (data) {
-    mmRenderToday(data || {});
-    toast("已拉取 " + (((data && data.count) || 0)) + " 个词", "ok");
-  }).catch(function (err) {
-    reportError(err, "拉取今日词表");
+  for (var i = 0; i < items.length; i++) {
+    (function (b) {
+      var row = el("li", "mm-word");
+      var kb = Math.max(1, Math.round((b.file_size || 0) / 1024));
+      row.append(el("span", "sp", (b.title || b.name) + " (" + b.name + " · " + (b.word_count || 0) + "词 · " + kb + "KB)"));
+      var chips = el("div", "chips");
+      if (b.is_active) {
+        chips.append(el("span", "chip mm-done", "当前使用"));
+      } else {
+        var useBtn = el("button", "btn small", "切换");
+        useBtn.type = "button";
+        useBtn.addEventListener("click", function () {
+          api("/api/v1/words/books/select", {
+            method: "POST",
+            body: JSON.stringify({ book: b.name })
+          }).then(function () {
+            toast("已切换词书：" + (b.title || b.name), "ok");
+            setTimeout(loadWordbook, 500);
+          }).catch(function (err) { reportError(err, "切换词书"); });
+        });
+        chips.append(useBtn);
+      }
+      if (!b.is_builtin && !b.is_notebook) {
+        var delBtn = el("button", "btn small danger", "删");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", function () {
+          api("/api/v1/words/books/" + encodeURIComponent(b.name), { method: "DELETE" })
+            .then(function () { toast("已删除词书 " + b.name, "ok"); loadWordbook(); })
+            .catch(function (err) { reportError(err, "删除词书"); });
+        });
+        chips.append(delBtn);
+      }
+      row.append(chips);
+      list.append(row);
+    })(items[i]);
+  }
+}
+
+function loadWordbook() {
+  return Promise.all([
+    api("/api/v1/words/stats", { timeoutMs: 8000 }).catch(function () { return null; }),
+    api("/api/v1/words/books", { timeoutMs: 10000 }).catch(function () { return null; })
+  ]).then(function (res) {
+    wbRenderStats(res[0]);
+    wbRenderBooks(res[1]);
+  });
+}
+
+function wbConvertToJsonl(text, filename, title) {
+  var trimmed = text.replace(/^\uFEFF/, "").trim();
+  if (/\.jsonl$/i.test(filename)) { return trimmed + "\n"; }
+  var lines = [];
+  if (title) {
+    lines.push(JSON.stringify({ _meta: true, title: title, lang: "en", version: 2 }));
+  }
+  if (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[") {
+    var parsed = JSON.parse(trimmed);
+    var arr = Array.isArray(parsed) ? parsed : (parsed.words || parsed.items || []);
+    if (!title && parsed.name) {
+      lines.unshift(JSON.stringify({ _meta: true, title: parsed.name, lang: "en", version: 2 }));
+    }
+    for (var i = 0; i < arr.length; i++) {
+      var w = arr[i] || {};
+      var sp = (w.spelling || w.word || w.headWord || "").trim();
+      if (!sp) { continue; }
+      lines.push(JSON.stringify({
+        id: i + 1,
+        spelling: sp,
+        phonetic: (w.phonetic || w.ukphone || w.usphone || "").trim(),
+        meaning: (w.meaning || w.translation || w.trans || "").trim(),
+        example: (w.example || w.sentence || "").trim(),
+        example_cn: (w.example_cn || w.sentence_cn || "").trim(),
+        note: (w.note || "").trim()
+      }));
+    }
+    return lines.join("\n") + "\n";
+  }
+  /* CSV / TSV: spelling,phonetic,meaning,example,example_cn */
+  var rows = trimmed.split(/\r?\n/);
+  var sep = (rows[0] && rows[0].indexOf("\t") >= 0) ? "\t" : ",";
+  var seq = 1;
+  for (var r = 0; r < rows.length; r++) {
+    var cols = rows[r].split(sep);
+    var spc = (cols[0] || "").replace(/^"|"$/g, "").trim();
+    if (!spc || (r === 0 && /^(word|spelling)$/i.test(spc))) { continue; }
+    lines.push(JSON.stringify({
+      id: seq++,
+      spelling: spc,
+      phonetic: (cols[1] || "").replace(/^"|"$/g, "").trim(),
+      meaning: (cols[2] || "").replace(/^"|"$/g, "").trim(),
+      example: (cols[3] || "").replace(/^"|"$/g, "").trim(),
+      example_cn: (cols[4] || "").replace(/^"|"$/g, "").trim()
+    }));
+  }
+  return lines.join("\n") + "\n";
+}
+
+$("wb-refresh").addEventListener("click", function () {
+  loadWordbook().then(function () { toast("词库已刷新", "ok"); });
+});
+
+$("wb-save-quota").addEventListener("click", function () {
+  var dn = parseInt($("wb-daily-new").value, 10) || 15;
+  var dr = parseInt($("wb-daily-rev").value, 10) || 60;
+  api("/api/v1/words/config", {
+    method: "POST",
+    body: JSON.stringify({ daily_new: dn, daily_review_max: dr })
   }).then(function () {
-    mmSetBusy("mm-today", false, "", "拉取今日词表");
+    toast("学习计划已保存", "ok");
+    loadWordbook();
+  }).catch(function (err) { reportError(err, "保存计划"); });
+});
+
+$("wb-up-go").addEventListener("click", function () {
+  var file = $("wb-up-file").files[0];
+  if (!file) { toast("请先选择词书文件", "warn"); return; }
+  var rawName = ($("wb-up-name").value.trim() || file.name.replace(/\.[^.]+$/, "")).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
+  var title = $("wb-up-title").value.trim() || rawName;
+  if (!rawName) { toast("请输入合法的词书代号", "warn"); return; }
+  mmSetBusy("wb-up-go", true, "转换并上传中…", "上传到 SD 卡");
+  file.text().then(function (txt) {
+    var jsonl = wbConvertToJsonl(txt, file.name, title);
+    var headers = { "Content-Type": "application/x-ndjson" };
+    if (token) { headers["X-Auth-Token"] = token; }
+    return fetch("/api/v1/words/books/upload?name=" + encodeURIComponent(rawName) + "&activate=1", {
+      method: "POST", headers: headers, body: jsonl
+    });
+  }).then(function (r) { return r.json(); }).then(function (res) {
+    if (res && res.code === 0) {
+      setText($("wb-up-note"), "上传成功：" + rawName + "（" + ((res.data && res.data.lines) || 0) + " 行，已自动切换）");
+      toast("词书上传成功", "ok");
+      setTimeout(loadWordbook, 600);
+    } else {
+      throw new Error((res && res.msg) || "上传失败");
+    }
+  }).catch(function (err) {
+    setText($("wb-up-note"), "上传失败：" + err.message);
+    toast("上传失败：" + err.message, "err");
+  }).then(function () {
+    mmSetBusy("wb-up-go", false, "", "上传到 SD 卡");
   });
 });
 
-/* 折叠时不去打扰设备：展开时才拉一次状态，顺带把学习记录带出来。 */
-$("maimemo").addEventListener("toggle", function (event) {
+function wbReadNbForm() {
+  return {
+    spelling: $("wb-nb-spelling").value.trim(),
+    phonetic: $("wb-nb-phonetic").value.trim(),
+    meaning: $("wb-nb-meaning").value.trim(),
+    example: $("wb-nb-example").value.trim(),
+    example_cn: $("wb-nb-example-cn").value.trim()
+  };
+}
+
+$("wb-nb-add").addEventListener("click", function () {
+  var item = wbReadNbForm();
+  if (!item.spelling) { toast("请输入单词拼写", "warn"); return; }
+  api("/api/v1/words/notebook", { method: "POST", body: JSON.stringify(item) })
+    .then(function () {
+      toast("已存入生词本：" + item.spelling, "ok");
+      $("wb-nb-spelling").value = ""; $("wb-nb-phonetic").value = "";
+      $("wb-nb-meaning").value = ""; $("wb-nb-example").value = ""; $("wb-nb-example-cn").value = "";
+      loadWordbook();
+    }).catch(function (err) { reportError(err, "存入生词本"); });
+});
+
+$("wb-nb-push").addEventListener("click", function () {
+  var item = wbReadNbForm();
+  if (!item.spelling) { toast("请输入要推送的单词", "warn"); return; }
+  item.speak = true;
+  api("/api/v1/words/push", { method: "POST", body: JSON.stringify(item) })
+    .then(function () { toast("已推送到桌面屏幕：" + item.spelling, "ok"); })
+    .catch(function (err) { reportError(err, "推送单词"); });
+});
+
+$("wb-export-mem").addEventListener("click", function () {
+  api("/api/v1/words/memory", { timeoutMs: 15000 }).then(function (data) {
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "todohelper-word-memory-" + new Date().toISOString().slice(0, 10) + ".json";
+    a.click();
+    toast("已导出记忆档案", "ok");
+  }).catch(function (err) { reportError(err, "导出记忆"); });
+});
+
+$("wb-import-mem-btn").addEventListener("click", function () { $("wb-import-mem-file").click(); });
+$("wb-import-mem-file").addEventListener("change", function (ev) {
+  var f = ev.target.files[0];
+  if (!f) { return; }
+  f.text().then(function (txt) {
+    return apiSlow("/api/v1/words/memory", { method: "POST", body: txt, timeoutMs: 20000 });
+  }).then(function (d) {
+    toast("已合并记忆记录：" + ((d && d.merged) || 0) + " 条", "ok");
+    loadWordbook();
+  }).catch(function (err) { reportError(err, "导入记忆"); });
+});
+
+$("wordbook").addEventListener("toggle", function (event) {
   if (event.currentTarget.open) {
-    loadMaimemo();
+    loadWordbook();
     loadWordHistory();
   }
 });
@@ -2824,7 +2819,7 @@ $("ai-test").addEventListener("click", function () {
 var VOICE_GW_KEY = "voice_gw_host";
 function voiceGwBase() {
   var host = localStorage.getItem(VOICE_GW_KEY);
-  return "http://" + (host || "192.168.137.1:8081");
+  return "http://" + (host || "192.168.1.100:8081");
 }
 
 function voiceGwSetState(text, cls) {
@@ -2835,7 +2830,7 @@ function voiceGwSetState(text, cls) {
 }
 
 $("voice-gw-check").addEventListener("click", function () {
-  var host = prompt("网关地址（电脑IP:端口）", localStorage.getItem(VOICE_GW_KEY) || "192.168.137.1:8081");
+  var host = prompt("网关地址（电脑IP:端口）", localStorage.getItem(VOICE_GW_KEY) || "192.168.1.100:8081");
   if (host === null) { return; }
   host = host.trim();
   if (host) { localStorage.setItem(VOICE_GW_KEY, host); }
@@ -2865,7 +2860,7 @@ $("voice-gw-apply").addEventListener("click", function () {
 });
 
 $("voice-gw-cmd").addEventListener("click", function () {
-  var cmd = 'schtasks /Run /TN ToDoHelperVoice   （或手动：D:\\project\\Voice\\GPT-SoVITS-v2pro-20261006\\gateway\\start_voice.bat）';
+  var cmd = 'schtasks /Run /TN ToDoHelperVoice   （或手动：<voice-gateway-dir>\\start_voice.bat）';
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(cmd).then(function () {
       toast("启动命令已复制", "ok");
@@ -3339,100 +3334,6 @@ function mmEnrichNote(data) {
   return "";
 }
 
-/* ========================================================================
-   12b. 令牌能力探测 + 设备端学习记录（v1.4.0）
-   ======================================================================== */
-
-/* 每个端点用一句人话说清"它能干什么"，因为 esp_err_t 名字对用户没有意义。 */
-var MM_PROBE_LABELS = {
-  "study/get_study_progress": "账号进度（今日已学 / 计划）",
-  "study/get_today_items": "今日词表（设备背什么）",
-  "vocabulary": "拼写→ID 解析（推词 / 查词的前提）",
-  "interpretations": "释义（本地词库没有的词能否显示中文）",
-  "notes": "助记",
-  "phrases": "例句"
-};
-
-/*
- * esp_err_t → 人话。这里最重要的是分清两种"不 ok"：
- * ESP_ERR_NOT_SUPPORTED 是作用域不够（正常，尤其是只有学习权限的令牌），
- * ESP_ERR_INVALID_STATE 才是令牌本身不被接受 —— 混为一谈会让用户以为令牌坏了。
- */
-function mmProbeVerdict(item) {
-  if (item.ok) {
-    var detail = (typeof item.detail === "number" && item.detail >= 0)
-      ? "（" + item.detail + "）" : "";
-    return { text: "可用" + detail, cls: "ok" };
-  }
-  if (item.status === "ESP_ERR_NOT_SUPPORTED") {
-    return { text: "令牌无权（作用域限制，属正常）", cls: "warn" };
-  }
-  if (item.status === "ESP_ERR_INVALID_STATE") {
-    return { text: "令牌被拒绝，请重新生成", cls: "bad" };
-  }
-  if (item.status === "ESP_ERR_NOT_FOUND") {
-    return { text: "没有数据（不是权限问题）", cls: "" };
-  }
-  return { text: item.status || "失败", cls: "bad" };
-}
-
-function mmRenderProbe(data) {
-  var list = $("mm-probe-list");
-  var box = $("mm-probe-box");
-  if (!list || !box) { return; }
-  list.textContent = "";
-
-  var items = (data && data.endpoints) || [];
-  for (var i = 0; i < items.length; i++) {
-    var item = items[i];
-    var verdict = mmProbeVerdict(item);
-    var row = el("li", "mm-word");
-    /* 未知路径也显示出来，否则设备以后加了端点本页会静默漏掉。 */
-    row.append(el("span", "sp", MM_PROBE_LABELS[item.endpoint] || item.endpoint));
-    var chips = el("div", "chips");
-    chips.append(el("span",
-                    "chip " + (verdict.cls === "ok" ? "mm-done"
-                              : verdict.cls === "bad" ? "mm-unknown" : "mm-plain"),
-                    verdict.text));
-    row.append(chips);
-    list.append(row);
-  }
-
-  var usable = (data && data.usable) || 0;
-  var total = (data && data.total) || items.length;
-  var note = "共探测 " + total + " 个端点，可用 " + usable + " 个。";
-  var hasMeaning = false;
-  for (var k = 0; k < items.length; k++) {
-    if (items[k].endpoint === "interpretations" && items[k].ok) { hasMeaning = true; }
-  }
-  if (hasMeaning) {
-    note += " 释义可读 —— 本地词库没有的墨墨词也能显示中文释义。";
-  } else if (items.length) {
-    note += " 释义不可读：本地词库没有的词只能显示拼写，建议换一个权限更宽的令牌。";
-  }
-  setText($("mm-probe-note"), note);
-  box.hidden = false;
-}
-
-$("mm-probe").addEventListener("click", function () {
-  if (MM_STATUS && !MM_STATUS.configured) {
-    toast("尚未配置墨墨令牌，请先在上方保存", "warn");
-    $("mm-token").focus();
-    return;
-  }
-  /* 逐条试六个端点，最坏情况是六次串行 HTTPS，所以给足超时。 */
-  mmSetBusy("mm-probe", true, "探测中…（最多 30 秒）", "探测令牌能力");
-  apiSlow("/api/v1/maimemo/probe", { method: "POST", timeoutMs: 60000 })
-    .then(function (data) {
-      mmRenderProbe(data || {});
-      toast("探测完成：可用 " + (((data && data.usable) || 0)) + " 个端点", "ok");
-    }).catch(function (err) {
-      reportError(err, "探测令牌能力");
-    }).then(function () {
-      mmSetBusy("mm-probe", false, "", "探测令牌能力");
-    });
-});
-
 var MM_HIST_MAX_ROWS = 30;
 
 function mmResultLabel(result) {
@@ -3738,6 +3639,10 @@ function sseFrame(frame) {
 }
 
 function sseHandle(name) {
+  if (name === "todo_due") { toast("有待办已到期提醒！", "warn"); scheduleRefresh(); return; }
+  if (name === "focus_done") { toast("番茄专注阶段已完成！", "ok"); loadFocus(); return; }
+  if (name === "focus_changed") { loadFocus(); return; }
+  if (name === "word_updated" || name === "word_reviewed") { if ($("wordbook") && $("wordbook").open) { loadWordbook(); } return; }
   if (PUSH_TODO[name]) { scheduleRefresh(); return; }
   if (PUSH_NET[name]) { scheduleDeviceRefresh(); return; }
 }
@@ -3770,7 +3675,7 @@ document.addEventListener("visibilitychange", function () {
   if (document.hidden) { return; }
   loadAll();
   loadDevice();
-  if ($("maimemo").open) { loadMaimemo(); }
+  if ($("wordbook") && $("wordbook").open) { loadWordbook(); }
   if (!sse.live) { sseStart(); }
 });
 
@@ -3781,11 +3686,213 @@ window.addEventListener("pageshow", function (event) {
 });
 window.addEventListener("online", function () { loadAll(); loadDevice(); });
 
+/* ========================================================================
+   13.5 远程遥控（屏幕切页 / 亮度 / 待机唤醒 / 待机眼神表情）与移动端 Tab
+   ======================================================================== */
+
+var RC_PAGE_NAME = {
+  splash: "启动中", home: "首页", wifi: "WiFi", todo: "待办",
+  todo_detail: "待办详情", weather: "天气", calendar: "日历",
+  word: "单词", ai: "AI 对话", settings: "设置", idle: "待机中", focus: "番茄专注"
+};
+var rcState = { page: "home", brightness: 100, idle: false, night_enabled: false, night_bright: 20 };
+var fcState = { state: "idle", phase: "work", remaining_sec: 1500, today_sessions: 0, today_minutes: 0, label: "专注时光" };
+var rcBrightTimer = 0;
+
+function renderControl() {
+  var pill = $("rc-page-pill");
+  if (pill) {
+    pill.textContent = RC_PAGE_NAME[rcState.page] || rcState.page || "未知";
+    pill.className = "rc-state-pill" + (rcState.idle ? " idle" : "");
+  }
+  var idleBtn = $("rc-idle-btn");
+  if (idleBtn) {
+    idleBtn.textContent = rcState.idle ? "唤醒屏幕" : "进入待机";
+    idleBtn.className = "btn small" + (rcState.idle ? "" : " primary");
+  }
+  var nightBtn = $("rc-night-btn");
+  if (nightBtn) {
+    nightBtn.textContent = rcState.night_enabled ? ("护眼：开 (" + rcState.night_bright + "%)") : "护眼：关";
+    nightBtn.className = "btn small" + (rcState.night_enabled ? " primary" : "");
+  }
+  var slider = $("rc-bright");
+  var val = $("rc-bright-val");
+  if (slider && document.activeElement !== slider) { slider.value = String(rcState.brightness); }
+  if (val) { val.textContent = rcState.brightness + "%"; }
+  var pagesBox = $("rc-pages");
+  if (pagesBox) {
+    var btns = pagesBox.querySelectorAll("button[data-page]");
+    for (var i = 0; i < btns.length; i++) {
+      var active = !rcState.idle && btns[i].getAttribute("data-page") === rcState.page;
+      btns[i].classList.toggle("active", active);
+    }
+  }
+}
+
+function renderFocus() {
+  var sec = Math.max(0, Number(fcState.remaining_sec) || 0);
+  var mm = pad2(Math.floor(sec / 60)), ss = pad2(sec % 60);
+  if ($("fc-clock")) { $("fc-clock").textContent = mm + ":" + ss; }
+  if ($("fc-label")) { $("fc-label").textContent = fcState.label || "专注时光"; }
+  if ($("fc-stats")) { $("fc-stats").textContent = "今日 " + (fcState.today_sessions || 0) + " 次 · " + (fcState.today_minutes || 0) + " 分"; }
+  if ($("fc-phase")) {
+    var ptxt = fcState.state === "paused" ? "已暂停" : (fcState.state === "running" ? (fcState.phase === "break" ? "短休息" : "专注中") : "准备专注");
+    $("fc-phase").textContent = ptxt;
+    $("fc-phase").className = "rc-state-pill" + (fcState.state === "running" ? " idle" : "");
+  }
+  if ($("fc-main-btn")) {
+    $("fc-main-btn").textContent = fcState.state === "running" ? "暂停" : (fcState.state === "paused" ? "继续" : "开始 25m");
+  }
+}
+
+async function loadFocus() {
+  try {
+    var data = await api("/api/v1/focus");
+    if (data && typeof data === "object") { fcState = data; renderFocus(); }
+  } catch (e) {}
+}
+
+async function postFocus(endpoint, body, okMsg) {
+  try {
+    var data = await api("/api/v1/focus/" + endpoint, { method: "POST", body: JSON.stringify(body || {}) });
+    if (data && typeof data === "object") { fcState = data; renderFocus(); }
+    if (okMsg) { toast(okMsg, "ok"); }
+  } catch (e) { reportError(e, "番茄专注"); }
+}
+
+if ($("rc-night-btn")) {
+  $("rc-night-btn").addEventListener("click", function () {
+    var next = !rcState.night_enabled;
+    postControl({ night_enabled: next }, next ? "已开启夜间护眼 (23:00–07:00)" : "已关闭夜间护眼");
+  });
+}
+if ($("fc-main-btn")) {
+  $("fc-main-btn").addEventListener("click", function () {
+    if (fcState.state === "idle") { postFocus("start", { minutes: 25 }, "已开始 25 分钟专注"); }
+    else { postFocus("pause", {}, fcState.state === "running" ? "已暂停专注" : "已继续专注"); }
+  });
+}
+if ($("fc-15-btn")) { $("fc-15-btn").addEventListener("click", function () { postFocus("start", { minutes: 15 }, "已开始 15 分钟专注"); }); }
+if ($("fc-45-btn")) { $("fc-45-btn").addEventListener("click", function () { postFocus("start", { minutes: 45 }, "已开始 45 分钟专注"); }); }
+if ($("fc-skip-btn")) { $("fc-skip-btn").addEventListener("click", function () { postFocus("skip", {}, "已切换专注阶段"); }); }
+if ($("fc-stop-btn")) { $("fc-stop-btn").addEventListener("click", function () { postFocus("stop", {}, "已重置番茄钟"); }); }
+setInterval(function () {
+  if (fcState.state === "running" && fcState.remaining_sec > 0) {
+    fcState.remaining_sec--;
+    renderFocus();
+  }
+}, 1000);
+
+async function loadControl() {
+  try {
+    var data = await api("/api/v1/device/control");
+    if (data && typeof data === "object") {
+      rcState.page = data.page || rcState.page;
+      if (typeof data.brightness === "number") { rcState.brightness = data.brightness; }
+      rcState.idle = !!data.idle;
+      rcState.night_enabled = !!data.night_enabled;
+      if (typeof data.night_bright === "number") { rcState.night_bright = data.night_bright; }
+      renderControl();
+    }
+  } catch (e) { /* 旧固件或鉴权未填时静默，主状态横幅会提示 */ }
+}
+
+async function postControl(payload, okMsg) {
+  try {
+    var data = await api("/api/v1/device/control", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    if (data && typeof data === "object") {
+      rcState.page = data.page || rcState.page;
+      if (typeof data.brightness === "number") { rcState.brightness = data.brightness; }
+      rcState.idle = !!data.idle;
+      rcState.night_enabled = !!data.night_enabled;
+      if (typeof data.night_bright === "number") { rcState.night_bright = data.night_bright; }
+      renderControl();
+    }
+    if (okMsg) { toast(okMsg, "ok"); }
+  } catch (e) {
+    reportError(e, "远程控制");
+  }
+}
+
+if ($("rc-idle-btn")) {
+  $("rc-idle-btn").addEventListener("click", function () {
+    var nextIdle = !rcState.idle;
+    postControl({ idle: nextIdle }, nextIdle ? "已进入待机眼神" : "已唤醒屏幕");
+  });
+}
+
+if ($("rc-bright")) {
+  $("rc-bright").addEventListener("input", function () {
+    var v = parseInt(this.value, 10) || 100;
+    rcState.brightness = v;
+    if ($("rc-bright-val")) { $("rc-bright-val").textContent = v + "%"; }
+    clearTimeout(rcBrightTimer);
+    rcBrightTimer = setTimeout(function () {
+      postControl({ brightness: v, persist: false });
+    }, 120);
+  });
+  $("rc-bright").addEventListener("change", function () {
+    var v = parseInt(this.value, 10) || 100;
+    clearTimeout(rcBrightTimer);
+    postControl({ brightness: v, persist: true }, "亮度已设为 " + v + "%");
+  });
+}
+
+if ($("rc-pages")) {
+  $("rc-pages").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-page]");
+    if (!btn) { return; }
+    var page = btn.getAttribute("data-page");
+    postControl({ page: page }, "已切换到" + (RC_PAGE_NAME[page] || page));
+  });
+}
+
+if ($("rc-exprs")) {
+  $("rc-exprs").addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-expr]");
+    if (!btn) { return; }
+    var expr = btn.getAttribute("data-expr");
+    var label = btn.textContent;
+    btn.classList.add("fired");
+    setTimeout(function () { btn.classList.remove("fired"); }, 600);
+    postControl({ idle: true, expression: expr }, "待机表情：" + label);
+  });
+}
+
+/* 移动端 PWA 底部 Tab 切换 */
+(function initMobileTabs() {
+  var nav = $("mobile-nav");
+  if (!nav) { return; }
+  function setTab(tab) {
+    document.body.setAttribute("data-mtab", tab);
+    var btns = nav.querySelectorAll("button[data-mtab]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle("active", btns[i].getAttribute("data-mtab") === tab);
+    }
+    if (tab === "ai" && $("ai")) { $("ai").open = true; }
+    if (tab === "remote") { loadControl(); }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+  nav.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-mtab]");
+    if (!btn) { return; }
+    setTab(btn.getAttribute("data-mtab"));
+  });
+  if (location.pathname === "/app" || location.hash === "#remote") { setTab("remote"); }
+})();
+
 /* 首屏：先渲染“正在读取…”，再取数据，最后连推送。
    墨墨面板是折叠的，等用户展开或点刷新时再问设备，避免首屏多占一个 socket。 */
 renderList();
+renderControl();
+renderFocus();
 loadAll();
 loadDevice();
+loadControl();
+loadFocus();
 sseStart();
 </script>
 </body>
