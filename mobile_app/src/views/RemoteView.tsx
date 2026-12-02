@@ -34,6 +34,10 @@ import {
   formatBytes,
   formatUptime,
 } from '../api/device';
+import { PrismSpinner } from '../components/PrismSpinner';
+import { IdleEyes } from '../components/IdleEyes';
+import type { IdleEyesState } from '../components/IdleEyes';
+import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
   control: DeviceControlState;
@@ -86,6 +90,24 @@ const PAGE_NAMES: Record<string, string> = {
 
 const WEEK_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
+// Firmware expressions (fired from the "待机眼神表情" grid) reuse the same
+// renderer; the port has no dedicated "speaking" face yet, so it maps to the
+// nearest neighbour instead of being dropped.
+const EXPR_EYES: Record<FaceExpression, IdleEyesState> = {
+  normal: 'normal',
+  happy: 'happy',
+  sleepy: 'sleepy',
+  listening: 'listening',
+  thinking: 'thinking',
+  speaking: 'happy',
+  syncing: 'syncing',
+  error: 'error',
+};
+
+// Focus ring geometry — viewBox 0 0 120 120, centre 60/60, r = 52.
+const FOCUS_RING_R = 52;
+const FOCUS_RING_C = 2 * Math.PI * FOCUS_RING_R;
+
 function fmtClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const m = Math.floor(s / 60);
@@ -125,6 +147,7 @@ export const RemoteView: React.FC<Props> = ({
   const [busyWeather, setBusyWeather] = useState(false);
   const [nowDate, setNowDate] = useState(() => new Date());
   const debounceRef = useRef<number>(0);
+  const weatherSpot = useSpotlight<HTMLElement>();
 
   useEffect(() => {
     setBright(control.brightness);
@@ -195,12 +218,17 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
-  const eyeClass =
-    firedExpr === 'happy'
-      ? 'eye-ring happy'
-      : firedExpr === 'sleepy'
-        ? 'eye-ring sleepy'
-        : 'eye-ring';
+  // Live linkage: a running pomodoro focuses the face, night mode makes it
+  // drowsy, the idle-face screen stays relaxed, and an awake screen looks alert.
+  const eyeState: IdleEyesState = firedExpr
+    ? EXPR_EYES[firedExpr]
+    : focus.state === 'running'
+      ? 'focus'
+      : control.night_enabled
+        ? 'sleepy'
+        : control.idle
+          ? 'normal'
+          : 'listening';
 
   const forecastList = useMemo(() => {
     if (!weather?.forecast || weather.forecast.length === 0) return [];
@@ -220,19 +248,27 @@ export const RemoteView: React.FC<Props> = ({
   );
   const openTotal = useMemo(() => todos.filter((t) => !t.done).length, [todos]);
 
+  // Remaining fraction of the current pomodoro phase, clamped for safety.
+  const focusProgress =
+    focus.total_sec > 0
+      ? Math.min(1, Math.max(0, focus.remaining_sec / focus.total_sec))
+      : 0;
+  const focusStateClass =
+    focus.state === 'running'
+      ? ' focus-running'
+      : focus.state === 'paused'
+        ? ' focus-paused'
+        : '';
+  const focusBreakClass = focus.phase === 'break' ? ' focus-break' : '';
+
   return (
     <>
       {/* Hero Device Stage Bento */}
-      <section className="bento">
+      <section className="bento stagger-item" style={{ '--i': 0 } as React.CSSProperties}>
         <div className="hero-stage">
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <div className="eyes-preview" aria-hidden="true">
-              <div className={eyeClass}>
-                {firedExpr !== 'happy' && <div className="eye-pupil" />}
-              </div>
-              <div className={eyeClass}>
-                {firedExpr !== 'happy' && <div className="eye-pupil" />}
-              </div>
+            <div className="eyes-preview">
+              <IdleEyes variant="stage" state={eyeState} />
             </div>
             <div>
               <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>当前桌面画面</div>
@@ -278,7 +314,13 @@ export const RemoteView: React.FC<Props> = ({
       </section>
 
       {/* Editorial Weather Bento */}
-      <section className="bento weather-hero">
+      <section
+        className="bento weather-hero spotlight stagger-item"
+        style={{ '--i': 1 } as React.CSSProperties}
+        {...weatherSpot}
+      >
+        <div className="weather-aurora" aria-hidden="true" />
+
         <div className="bento-head">
           <div className="bento-title">
             <CloudSun size={16} color="var(--accent)" />
@@ -293,7 +335,7 @@ export const RemoteView: React.FC<Props> = ({
               title="IP 重新定位"
               aria-label="重新定位"
             >
-              <MapPin size={13} />
+              {busyWeather ? <PrismSpinner size={13} /> : <MapPin size={13} />}
             </button>
             <button
               type="button"
@@ -303,7 +345,7 @@ export const RemoteView: React.FC<Props> = ({
               title="刷新天气"
               aria-label="刷新天气"
             >
-              <RefreshCw size={13} />
+              {busyWeather ? <PrismSpinner size={13} /> : <RefreshCw size={13} />}
             </button>
             <button
               type="button"
@@ -316,16 +358,21 @@ export const RemoteView: React.FC<Props> = ({
         </div>
 
         <div className="weather-main-row">
-          <div className="weather-temp-big">
-            {typeof weather?.temp === 'number' ? `${Math.round(weather.temp)}°` : '—'}
+          <div
+            className={`weather-temp-big ${
+              typeof weather?.temp === 'number' ? '' : 'is-empty'
+            }`}
+          >
+            {typeof weather?.temp === 'number' ? `${Math.round(weather.temp)}°` : '--'}
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
             <span className="weather-cond-pill">
               {weather?.condition || '等待天气同步'}
             </span>
-            {typeof weather?.feels_like === 'number' && (
+            {weather?.forecast?.[0] && (
               <span className="mono" style={{ fontSize: 12, color: 'var(--text-sub)' }}>
-                体感 {Math.round(weather.feels_like)}°C
+                今日 {Math.round(weather.forecast[0].temp_min)}°–
+                {Math.round(weather.forecast[0].temp_max)}°
               </span>
             )}
           </div>
@@ -365,11 +412,15 @@ export const RemoteView: React.FC<Props> = ({
 
         {forecastList.length > 0 && (
           <div className="fc-list">
-            {forecastList.map((d) => {
+            {forecastList.map((d, i) => {
               const leftPct = Math.max(0, ((d.temp_min - fcBounds.min) / fcBounds.span) * 100);
               const widthPct = Math.max(16, ((d.temp_max - d.temp_min) / fcBounds.span) * 100);
               return (
-                <div key={d.date} className="fc-row">
+                <div
+                  key={d.date}
+                  className="fc-row stagger-item"
+                  style={{ '--i': i } as React.CSSProperties}
+                >
                   <span className="mono" style={{ fontSize: 12, color: 'var(--text-sub)' }}>
                     {d.date.slice(5)}
                   </span>
@@ -396,11 +447,14 @@ export const RemoteView: React.FC<Props> = ({
       </section>
 
       {/* Today Calendar & Schedule Glance Bento */}
-      <section className="bento calendar-hero">
+      <section
+        className="bento calendar-hero stagger-item"
+        style={{ '--i': 2 } as React.CSSProperties}
+      >
         <div className="bento-head">
           <div className="bento-title">
             <Calendar size={15} />
-            <span>
+            <span style={{ fontVariantNumeric: 'tabular-nums' }}>
               {nowDate.getMonth() + 1} 月 {nowDate.getDate()} 日 · {WEEK_CN[nowDate.getDay()]}
             </span>
           </div>
@@ -419,7 +473,16 @@ export const RemoteView: React.FC<Props> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div className="mono" style={{ fontSize: 32, fontWeight: 650, letterSpacing: '-0.04em', lineHeight: 1.05 }}>
+          <div
+            className="mono"
+            style={{
+              fontSize: 32,
+              fontWeight: 650,
+              letterSpacing: '-0.04em',
+              lineHeight: 1.05,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
             {String(nowDate.getHours()).padStart(2, '0')}:{String(nowDate.getMinutes()).padStart(2, '0')}
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
@@ -468,8 +531,11 @@ export const RemoteView: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* Pomodoro Focus Bento */}
-      <section className="bento">
+      {/* Pomodoro Focus Bento — SVG ring countdown */}
+      <section
+        className={`bento focus-card stagger-item${focusStateClass}${focusBreakClass}`}
+        style={{ '--i': 3 } as React.CSSProperties}
+      >
         <div className="bento-head">
           <div className="bento-title">
             <Timer size={15} /> 番茄专注
@@ -479,66 +545,81 @@ export const RemoteView: React.FC<Props> = ({
           </span>
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            marginBottom: 12,
-          }}
-        >
-          <div>
-            <div
-              className="mono"
-              style={{ fontSize: 34, fontWeight: 650, letterSpacing: '-0.035em', lineHeight: 1.05 }}
-            >
-              {fmtClock(focus.remaining_sec)}
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-sub)', marginTop: 4 }}>
-              {focus.state === 'running'
-                ? focus.phase === 'break'
-                  ? '短休息进行中'
-                  : `专注中 · ${focus.label || '专注时光'}`
-                : focus.state === 'paused'
-                  ? `已暂停 · ${focus.label || '专注时光'}`
-                  : focus.label || '准备开启专注'}
-            </div>
+        <div className="focus-stage">
+          <div className="focus-ring" aria-hidden="true">
+            <div className="focus-ring-halo" />
+            <svg className="focus-ring-svg" viewBox="0 0 120 120">
+              <defs>
+                <linearGradient id="focusRingGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stopColor="#60a5fa" />
+                  <stop offset="52%" stopColor="#7dd3fc" />
+                  <stop offset="100%" stopColor="#60a5fa" />
+                </linearGradient>
+              </defs>
+              <circle className="focus-ring-track" cx={60} cy={60} r={FOCUS_RING_R} />
+              <circle
+                className="focus-ring-bar"
+                cx={60}
+                cy={60}
+                r={FOCUS_RING_R}
+                strokeDasharray={FOCUS_RING_C}
+                strokeDashoffset={FOCUS_RING_C * (1 - focusProgress)}
+                stroke={focus.phase === 'break' ? '#34d399' : 'url(#focusRingGrad)'}
+              />
+            </svg>
+            <span className="focus-ring-label">{focus.phase === 'break' ? '休息' : '专注'}</span>
           </div>
 
-          <div style={{ display: 'flex', gap: 6 }}>
-            <button
-              type="button"
-              className="btn sm primary"
-              onClick={() =>
-                focus.state === 'idle'
-                  ? void runFocus(() => deviceClient.startFocus({ minutes: 25 }), '已开始 25 分钟专注')
-                  : void runFocus(() => deviceClient.pauseFocus())
-              }
-            >
-              {focus.state === 'running' ? <Pause size={14} /> : <Play size={14} />}
-              {focus.state === 'running'
-                ? '暂停'
-                : focus.state === 'paused'
-                  ? '继续'
-                  : '开始'}
-            </button>
-            <button
-              type="button"
-              className="btn sm icon-only"
-              onClick={() => void runFocus(() => deviceClient.skipFocus(), '已切换阶段')}
-              aria-label="跳过阶段"
-            >
-              <SkipForward size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn sm icon-only danger"
-              onClick={() => void runFocus(() => deviceClient.stopFocus(), '已重置')}
-              aria-label="停止重置"
-            >
-              <RotateCcw size={14} />
-            </button>
+          <div className="focus-info">
+            <div className="mono focus-clock">{fmtClock(focus.remaining_sec)}</div>
+            <div className="focus-phase-text">
+              <span className={`focus-live${focus.state === 'running' ? ' on' : ''}`} />
+              <span>
+                {focus.state === 'running'
+                  ? focus.phase === 'break'
+                    ? '短休息进行中'
+                    : `专注中 · ${focus.label || '专注时光'}`
+                  : focus.state === 'paused'
+                    ? `已暂停 · ${focus.label || '专注时光'}`
+                    : focus.label || '准备开启专注'}
+              </span>
+            </div>
           </div>
+        </div>
+
+        <div className="focus-actions">
+          <button
+            type="button"
+            className="btn sm primary focus-main"
+            onClick={() =>
+              focus.state === 'idle'
+                ? void runFocus(() => deviceClient.startFocus({ minutes: 25 }), '已开始 25 分钟专注')
+                : void runFocus(() => deviceClient.pauseFocus())
+            }
+          >
+            {focus.state === 'running' ? <Pause size={14} /> : <Play size={14} />}
+            {focus.state === 'running'
+              ? '暂停'
+              : focus.state === 'paused'
+                ? '继续'
+                : '开始'}
+          </button>
+          <button
+            type="button"
+            className="btn sm icon-only"
+            onClick={() => void runFocus(() => deviceClient.skipFocus(), '已切换阶段')}
+            aria-label="跳过阶段"
+          >
+            <SkipForward size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn sm icon-only danger"
+            onClick={() => void runFocus(() => deviceClient.stopFocus(), '已重置')}
+            aria-label="停止重置"
+          >
+            <RotateCcw size={14} />
+          </button>
         </div>
 
         <div className="grid-4" style={{ gridTemplateColumns: 'repeat(3,1fr)' }}>
@@ -546,7 +627,9 @@ export const RemoteView: React.FC<Props> = ({
             <button
               key={m}
               type="button"
-              className="pad-btn compact"
+              className={`pad-btn compact${
+                focus.state !== 'idle' && focus.work_min === m ? ' active' : ''
+              }`}
               onClick={() =>
                 void runFocus(
                   () => deviceClient.startFocus({ minutes: m }),
@@ -561,7 +644,7 @@ export const RemoteView: React.FC<Props> = ({
       </section>
 
       {/* Brightness Slider Bento */}
-      <section className="bento">
+      <section className="bento stagger-item" style={{ '--i': 4 } as React.CSSProperties}>
         <div className="bento-head">
           <div className="bento-title">
             <Sun size={15} /> 屏幕亮度
@@ -570,7 +653,7 @@ export const RemoteView: React.FC<Props> = ({
             {bright}%
           </span>
         </div>
-        <div className="slider-row">
+        <div className="slider-row" style={{ '--v': bright } as React.CSSProperties}>
           <input
             type="range"
             min={5}
@@ -585,7 +668,7 @@ export const RemoteView: React.FC<Props> = ({
       </section>
 
       {/* Screen Navigation Bento */}
-      <section className="bento">
+      <section className="bento stagger-item" style={{ '--i': 5 } as React.CSSProperties}>
         <div className="eyebrow">画面遥控</div>
         <div className="grid-4">
           {PAGES.map((p) => {
@@ -606,7 +689,7 @@ export const RemoteView: React.FC<Props> = ({
       </section>
 
       {/* Idle Face Expressions Bento */}
-      <section className="bento">
+      <section className="bento stagger-item" style={{ '--i': 6 } as React.CSSProperties}>
         <div className="bento-head" style={{ marginBottom: 10 }}>
           <div className="eyebrow" style={{ marginBottom: 0 }}>
             待机眼神表情

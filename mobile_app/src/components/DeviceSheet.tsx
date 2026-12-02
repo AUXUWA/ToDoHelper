@@ -59,72 +59,69 @@ export const DeviceSheet: React.FC<Props> = ({
 
   return (
     <div className="sheet-backdrop" onClick={onClose}>
-      <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="sheet-panel"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="连接设备管理"
+      >
+        <div className="sheet-grabber" aria-hidden="true" />
+
         <div className="bento-head">
-          <div className="bento-title">连接设备管理</div>
-          <button type="button" className="btn sm" onClick={onClose}>
+          <div>
+            <div className="bento-title">连接设备管理</div>
+            <div className="hint" style={{ marginTop: 2 }}>
+              局域网直连或公网中转，切换后立即重连
+            </div>
+          </div>
+          <button type="button" className="btn sm icon-only" onClick={onClose} aria-label="关闭">
             <X size={15} />
           </button>
         </div>
 
         <div className="eyebrow">已保存设备</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-          {profiles.map((p) => (
-            <div
-              key={p.id}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '10px 12px',
-                borderRadius: 12,
-                background: 'var(--surface-alt)',
-                border:
-                  p.id === activeId && !creating
-                    ? '1px solid rgba(244,244,245,.5)'
-                    : '1px solid var(--line)',
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => startEdit(p)}
-                style={{
-                  flex: 1,
-                  background: 'transparent',
-                  border: 0,
-                  color: 'inherit',
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  padding: 0,
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 13.5 }}>{p.name}</div>
-                <div className="mono" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                  {p.baseUrl}
-                </div>
-              </button>
-              {p.id === activeId && !creating && <Check size={16} color="var(--success)" />}
-              {profiles.length > 1 && (
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  onClick={() => onDeleteProfile(p.id)}
-                  aria-label="删除设备"
-                >
-                  <Trash2 size={14} />
+          {profiles.map((p) => {
+            const isActive = p.id === activeId && !creating;
+            return (
+              <div key={p.id} className={`dev-row ${isActive ? 'active' : ''}`}>
+                <button type="button" className="dev-main" onClick={() => startEdit(p)}>
+                  <div className="dev-name">{p.name}</div>
+                  <div className="dev-url mono">{p.baseUrl}</div>
                 </button>
-              )}
-            </div>
-          ))}
+                {isActive && (
+                  <span
+                    className="chip"
+                    style={{ color: '#d1fae5', borderColor: 'rgba(52,211,153,.4)' }}
+                  >
+                    <Check size={12} /> 当前
+                  </span>
+                )}
+                {profiles.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn sm icon-only danger"
+                    onClick={() => onDeleteProfile(p.id)}
+                    aria-label="删除设备"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
           <button type="button" className="btn sm" onClick={startNew}>
             <Plus size={14} /> 新增局域网设备
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="eyebrow">{creating ? '添加新设备' : '编辑当前设备'}</div>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-sub)' }}>备注名称</span>
+        <form className="dev-form" onSubmit={handleSubmit}>
+          <div className="eyebrow" style={{ marginBottom: 0 }}>
+            {creating ? '添加新设备' : '编辑当前设备'}
+          </div>
+          <label className="dev-label">
+            <span>备注名称</span>
             <input
               className="input"
               value={name}
@@ -132,10 +129,8 @@ export const DeviceSheet: React.FC<Props> = ({
               placeholder="例如：书桌 ToDoHelper"
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-sub)' }}>
-              访问地址（支持公网中转 HTTPS 或局域网 HTTP）
-            </span>
+          <label className="dev-label">
+            <span>访问地址（支持公网中转 HTTPS 或局域网 HTTP）</span>
             <input
               className="input mono"
               value={baseUrl}
@@ -143,7 +138,7 @@ export const DeviceSheet: React.FC<Props> = ({
               placeholder="https://relay.example.com 或 http://192.168.1.50"
               required
             />
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
               <button
                 type="button"
                 className="btn sm"
@@ -166,10 +161,8 @@ export const DeviceSheet: React.FC<Props> = ({
               </button>
             </div>
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-sub)' }}>
-              身份令牌 X-Auth-Token（公网中转必填，局域网可留空）
-            </span>
+          <label className="dev-label">
+            <span>身份令牌 X-Auth-Token（公网中转必填，局域网可留空）</span>
             <input
               className="input mono"
               type="password"

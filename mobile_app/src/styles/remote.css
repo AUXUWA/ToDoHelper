@@ -1,0 +1,291 @@
+/* remote view — motion & optical refinements land here. */
+
+/* ==========================================================================
+   1. Focus hero — SVG ring countdown + dual-tone breathing halo
+   The ring is pure SVG/CSS: stroke-dashoffset is transitioned in linear time
+   so every 1s device tick becomes a smooth sweep. No JS animation loop.
+   ========================================================================== */
+.focus-stage {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 2px 0 13px;
+  min-width: 0;
+}
+
+.focus-ring {
+  position: relative;
+  flex: 0 0 94px;
+  width: 94px;
+  height: 94px;
+  display: grid;
+  place-items: center;
+}
+
+/* soft optical underglow behind the dial; only transform/opacity animate */
+.focus-ring-halo {
+  position: absolute;
+  inset: -13px;
+  border-radius: 50%;
+  pointer-events: none;
+  background:
+    radial-gradient(closest-side, rgba(96, 165, 250, 0.3), rgba(96, 165, 250, 0) 72%),
+    radial-gradient(closest-side, rgba(52, 211, 153, 0.16), rgba(52, 211, 153, 0) 78%);
+  filter: blur(7px);
+  opacity: 0.26;
+  transform: scale(1);
+  transition: opacity var(--dur-3) var(--ease-io);
+  will-change: transform, opacity;
+}
+
+.focus-running .focus-ring-halo {
+  animation: halo-breathe 3.4s var(--ease-io) infinite;
+}
+
+/* paused: keep a static soft glow instead of the breathing pulse */
+.focus-paused .focus-ring-halo {
+  animation: none;
+  opacity: 0.22;
+}
+
+.focus-break .focus-ring-halo {
+  background:
+    radial-gradient(closest-side, rgba(52, 211, 153, 0.3), rgba(52, 211, 153, 0) 72%),
+    radial-gradient(closest-side, rgba(96, 165, 250, 0.14), rgba(96, 165, 250, 0) 78%);
+}
+
+.focus-ring-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.focus-ring-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.072);
+  stroke-width: 8;
+}
+
+.focus-ring-bar {
+  fill: none;
+  stroke-width: 8;
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: 50% 50%;
+  filter: drop-shadow(0 0 7px rgba(96, 165, 250, 0.42));
+  transition:
+    stroke-dashoffset var(--dur-3) linear,
+    stroke var(--dur-3) var(--ease-io),
+    filter var(--dur-3) var(--ease-io);
+}
+
+.focus-break .focus-ring-bar {
+  filter: drop-shadow(0 0 7px rgba(52, 211, 153, 0.4));
+}
+
+/* the breathing halo already carries the "running" mood — no extra paint churn */
+.focus-card.focus-running {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 10px 30px rgba(0, 0, 0, 0.28),
+    0 14px 44px -34px rgba(96, 165, 250, 0.85);
+}
+
+.focus-ring-label {
+  position: relative;
+  z-index: 1;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-indent: 0.14em;
+  color: var(--text-sub);
+}
+
+.focus-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.focus-clock {
+  font-size: 34px;
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.focus-phase-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-sub);
+}
+
+.focus-live {
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: background-color var(--dur-2) var(--ease);
+}
+
+.focus-live.on {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.7);
+  animation: dot-breathe 2.6s var(--ease-io) infinite;
+}
+
+.focus-break .focus-live.on {
+  background: var(--success);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+}
+
+.focus-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.focus-actions .focus-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.focus-actions .btn.icon-only {
+  flex: 0 0 32px;
+}
+
+/* ==========================================================================
+   2. Weather hero — restrained aurora veil behind the glass
+   ========================================================================== */
+.weather-aurora {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.42;
+  background-image:
+    radial-gradient(48% 62% at 20% 16%, rgba(96, 165, 250, 0.34), rgba(96, 165, 250, 0) 68%),
+    radial-gradient(54% 70% at 84% 80%, rgba(148, 108, 255, 0.22), rgba(148, 108, 255, 0) 72%);
+  background-size: 200% 200%, 180% 180%;
+  background-position: 0% 0%, 100% 100%;
+  background-repeat: no-repeat;
+  animation: aurora-drift 16s var(--ease-io) infinite;
+  will-change: background-position;
+}
+
+/* forecast rows join the bento entrance, one tick apart */
+.fc-row.stagger-item {
+  animation-duration: 0.42s;
+}
+
+/* ==========================================================================
+   3. Remote pad — active key gets a subtle optical lift
+   ========================================================================== */
+.pad-btn svg {
+  transition: transform var(--dur-2) var(--ease-emph);
+}
+
+.pad-btn.active svg {
+  transform: translateY(-1px) scale(1.04);
+}
+
+/* ==========================================================================
+   4. Brightness slider — live track fill, cool bloom on the thumb
+   --v is written inline by RemoteView (0..100), never animated in JS.
+   ========================================================================== */
+.slider-row {
+  position: relative;
+  isolation: isolate;
+}
+
+/* ambient bloom grows with the value; opacity-only transition */
+.slider-row::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(140% 170% at 0% 50%, rgba(96, 165, 250, 0.5), rgba(96, 165, 250, 0) 64%);
+  opacity: calc(var(--v, 50) * 0.0045);
+  transition: opacity var(--dur-2) var(--ease-io);
+}
+
+.slider-row input[type='range'] {
+  background: linear-gradient(
+    90deg,
+    #60a5fa 0%,
+    #60a5fa calc(var(--v, 50) * 1%),
+    #272730 calc(var(--v, 50) * 1%),
+    #272730 100%
+  );
+}
+
+.slider-row input[type='range']::-webkit-slider-thumb {
+  background: var(--primary);
+  box-shadow:
+    0 0 14px rgba(96, 165, 250, 0.55),
+    0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.slider-row input[type='range']:active::-webkit-slider-thumb {
+  box-shadow:
+    0 0 20px rgba(96, 165, 250, 0.82),
+    0 0 0 6px rgba(96, 165, 250, 0.12),
+    0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.slider-row input[type='range']::-moz-range-track {
+  height: 5px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.slider-row input[type='range']::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--primary);
+  box-shadow:
+    0 0 14px rgba(96, 165, 250, 0.55),
+    0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+/* ==========================================================================
+   6. Narrow viewport safety (360px class devices)
+   ========================================================================== */
+@media (max-width: 374px) {
+  .focus-ring {
+    flex-basis: 84px;
+    width: 84px;
+    height: 84px;
+  }
+
+  .focus-clock {
+    font-size: 30px;
+  }
+}
+
+/* ==========================================================================
+   7. Empty-state numerals
+   A 52px em dash read as a solid white slab while waiting for weather, so the
+   empty placeholder drops to a muted, deliberate "--".
+   ========================================================================== */
+.weather-temp-big.is-empty {
+  font-size: 34px;
+  line-height: 1.12;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.22);
+}

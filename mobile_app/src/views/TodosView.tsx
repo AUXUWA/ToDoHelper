@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Plus,
@@ -13,6 +14,7 @@ import {
   Monitor,
 } from 'lucide-react';
 import { TodoItem, TodoRepeat, deviceClient } from '../api/device';
+import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
   todos: TodoItem[];
@@ -75,6 +77,17 @@ export const TodosView: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [armedDelete, setArmedDelete] = useState<number | null>(null);
   const [editing, setEditing] = useState<TodoItem | null>(null);
+
+  // Same modal depth contract as the App-level sheet: the canvas recedes and
+  // background scrolling freezes while the edit sheet is open.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('sheet-lock', Boolean(editing));
+    return () => root.classList.remove('sheet-lock');
+  }, [editing]);
+
+  const calendarSpot = useSpotlight<HTMLElement>();
+  const addSpot = useSpotlight<HTMLElement>();
 
   const dayMarks = useMemo(() => {
     const map = new Map<string, { open: number; done: number }>();
@@ -246,12 +259,28 @@ export const TodosView: React.FC<Props> = ({
     }
   };
 
+  // Presentation-only copy for the empty state (same conditions as before).
+  const emptyTitle = selectedDate
+    ? `${selectedDate} 暂无到期待办`
+    : todos.length === 0
+      ? '暂无待办，添加第一条吧'
+      : '没有匹配的待办';
+  const emptyHint = selectedDate
+    ? '换个日期，或点按「查看全部」回到全量日程'
+    : todos.length === 0
+      ? '在上方输入标题即可同步到桌面屏幕'
+      : '试试调整筛选条件或搜索关键词';
+
   return (
     <>
       {/* Editorial Interactive Calendar Bento */}
-      <section className="bento calendar-hero">
-        <div className="bento-head" style={{ marginBottom: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <section
+        className="bento calendar-hero stagger-item"
+        style={{ '--i': 0 } as React.CSSProperties}
+        {...calendarSpot}
+      >
+        <div className="bento-head cal-toolbar" style={{ marginBottom: 10 }}>
+          <div className="cal-nav">
             <button
               type="button"
               className="btn sm icon-only"
@@ -260,7 +289,7 @@ export const TodosView: React.FC<Props> = ({
             >
               <ChevronLeft size={14} />
             </button>
-            <span className="mono" style={{ fontSize: 15, fontWeight: 650, letterSpacing: '-0.02em', minWidth: 92, textAlign: 'center' }}>
+            <span className="mono cal-month">
               {calYear}年{String(calMonth).padStart(2, '0')}月
             </span>
             <button
@@ -273,7 +302,7 @@ export const TodosView: React.FC<Props> = ({
             </button>
           </div>
 
-          <div style={{ display: 'flex', gap: 5 }}>
+          <div className="cal-actions">
             <button type="button" className="btn sm" onClick={jumpToday}>
               今天
             </button>
@@ -306,7 +335,7 @@ export const TodosView: React.FC<Props> = ({
           ))}
         </div>
 
-        <div className="cal-grid">
+        <div className="cal-grid" key={`${calYear}-${calMonth}`}>
           {calendarCells.map((cell) => {
             const mark = dayMarks.get(cell.key);
             const isToday = cell.key === todayKey;
@@ -330,20 +359,12 @@ export const TodosView: React.FC<Props> = ({
         </div>
 
         {selectedDate && (
-          <div
-            style={{
-              marginTop: 10,
-              paddingTop: 10,
-              borderTop: '1px solid var(--line)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <span style={{ fontSize: 12.5, color: 'var(--text-sub)', display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div className="cal-selected-bar">
+            <span className="cal-selected-label">
               <CalendarIcon size={13} color="var(--accent)" />
-              正在查看 <strong className="mono" style={{ color: 'var(--text)' }}>{selectedDate}</strong> 日程
+              <span>
+                正在查看 <strong className="mono">{selectedDate}</strong> 日程
+              </span>
             </span>
             <button
               type="button"
@@ -357,8 +378,13 @@ export const TodosView: React.FC<Props> = ({
       </section>
 
       {/* Quick Add Bento */}
-      <form className="bento" onSubmit={handleAdd}>
-        <div style={{ display: 'flex', gap: 8 }}>
+      <form
+        className="bento quick-add stagger-item"
+        onSubmit={handleAdd}
+        style={{ '--i': 1 } as React.CSSProperties}
+        {...addSpot}
+      >
+        <div className="quick-add-row">
           <input
             className="input"
             value={title}
@@ -377,22 +403,15 @@ export const TodosView: React.FC<Props> = ({
 
         <button
           type="button"
+          className="quick-add-toggle"
+          aria-expanded={showMore}
           onClick={() => setShowMore((v) => !v)}
-          style={{
-            marginTop: 9,
-            background: 'transparent',
-            border: 0,
-            padding: 0,
-            color: 'var(--muted)',
-            fontSize: 12,
-            cursor: 'pointer',
-          }}
         >
           {showMore ? '－ 收起日期、备注与优先级' : '＋ 设置日期、备注与优先级'}
         </button>
 
         {showMore && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginTop: 10 }}>
+          <div className="expand-block">
             <input
               type="date"
               className="input"
@@ -406,7 +425,10 @@ export const TodosView: React.FC<Props> = ({
               maxLength={255}
               placeholder="备注说明（可选）"
             />
-            <div className="seg">
+            <div
+              className="seg"
+              style={{ '--seg-count': 3, '--seg-idx': priority } as React.CSSProperties}
+            >
               {PRI_LABELS.map((lbl, idx) => (
                 <button
                   key={lbl}
@@ -435,8 +457,19 @@ export const TodosView: React.FC<Props> = ({
       </form>
 
       {/* Filter & Search */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div className="seg">
+      <div
+        className="filter-bar stagger-item"
+        style={{ '--i': 2 } as React.CSSProperties}
+      >
+        <div
+          className="seg seg-filters"
+          style={
+            {
+              '--seg-count': 3,
+              '--seg-idx': filter === 'all' ? 0 : filter === 'open' ? 1 : 2,
+            } as React.CSSProperties
+          }
+        >
           <button
             type="button"
             className={filter === 'all' ? 'active' : ''}
@@ -479,21 +512,25 @@ export const TodosView: React.FC<Props> = ({
       {/* Todo List */}
       {visible.length === 0 ? (
         <div
-          className="bento"
-          style={{ textAlign: 'center', color: 'var(--muted)', padding: '32px 16px' }}
+          className="bento empty-state stagger-item"
+          style={{ '--i': 3 } as React.CSSProperties}
         >
-          {selectedDate
-            ? `${selectedDate} 暂无到期待办`
-            : todos.length === 0
-              ? '暂无待办，添加第一条吧'
-              : '没有匹配的待办'}
+          <div className="empty-glyph" aria-hidden="true">
+            <CalendarIcon size={20} strokeWidth={1.6} />
+          </div>
+          <div className="empty-title">{emptyTitle}</div>
+          <div className="hint empty-hint">{emptyHint}</div>
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {visible.map((t) => {
+        <div className="todo-list">
+          {visible.map((t, idx) => {
             const dk = dateKeyFromTs(t.due_ts);
             return (
-              <div key={t.id} className={`todo-item ${t.done ? 'done' : ''}`}>
+              <div
+                key={t.id}
+                className={`todo-item stagger-item ${t.done ? 'done' : ''}`}
+                style={{ '--i': Math.min(idx, 6) } as React.CSSProperties}
+              >
                 <button
                   type="button"
                   className={`check-circle ${t.done ? 'checked' : ''}`}
@@ -503,31 +540,11 @@ export const TodosView: React.FC<Props> = ({
                   {t.done && <Check size={13} strokeWidth={3} />}
                 </button>
 
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      fontSize: 14.5,
-                      fontWeight: 500,
-                      textDecoration: t.done ? 'line-through' : 'none',
-                      wordBreak: 'break-word',
-                    }}
-                  >
-                    {t.title}
-                  </div>
-                  {t.desc && (
-                    <div
-                      style={{
-                        fontSize: 12.5,
-                        color: 'var(--text-sub)',
-                        marginTop: 3,
-                        wordBreak: 'break-word',
-                      }}
-                    >
-                      {t.desc}
-                    </div>
-                  )}
+                <div className="todo-main">
+                  <div className={`todo-title ${t.done ? 'done' : ''}`}>{t.title}</div>
+                  {t.desc && <div className="todo-desc">{t.desc}</div>}
                   {(dk || t.priority > 0 || (t.repeat && t.repeat !== 'none')) && (
-                    <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <div className="todo-meta">
                       {dk && <span className="chip mono">{dk.slice(5)}</span>}
                       {t.priority > 0 && (
                         <span className={`chip pri-${t.priority}`}>
@@ -541,7 +558,7 @@ export const TodosView: React.FC<Props> = ({
                   )}
                 </div>
 
-                <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
+                <div className="todo-actions">
                   {!t.done && onStartFocus && (
                     <button
                       type="button"
@@ -575,17 +592,21 @@ export const TodosView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Edit Bottom Sheet */}
-      {editing && (
-        <div className="sheet-backdrop" onClick={() => setEditing(null)}>
-          <form
+      {/* Edit Bottom Sheet — portaled so the depth transform never captures it */}
+      {editing &&
+        createPortal(
+          <div className="sheet-backdrop" onClick={() => setEditing(null)}>
+            <form
             className="sheet-panel"
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveEdit}
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
+            <div className="sheet-grabber" aria-hidden="true" />
             <div className="bento-head">
-              <div className="bento-title">编辑日程 #{editing.id}</div>
+              <div className="bento-title">
+                编辑日程 <span className="mono">#{editing.id}</span>
+              </div>
               <button type="button" className="btn sm icon-only" onClick={() => setEditing(null)}>
                 <X size={15} />
               </button>
@@ -615,7 +636,15 @@ export const TodosView: React.FC<Props> = ({
               maxLength={255}
               placeholder="备注说明"
             />
-            <div className="seg">
+            <div
+              className="seg"
+              style={
+                {
+                  '--seg-count': 3,
+                  '--seg-idx': editing.priority,
+                } as React.CSSProperties
+              }
+            >
               {PRI_LABELS.map((lbl, idx) => (
                 <button
                   key={lbl}
@@ -642,9 +671,10 @@ export const TodosView: React.FC<Props> = ({
             <button type="submit" className="btn primary full" style={{ marginTop: 4 }}>
               保存修改
             </button>
-          </form>
-        </div>
-      )}
+            </form>
+          </div>,
+          document.body,
+        )}
     </>
   );
 };

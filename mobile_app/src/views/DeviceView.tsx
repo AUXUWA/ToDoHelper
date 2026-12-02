@@ -18,6 +18,8 @@ import {
   deviceClient,
   formatBytes,
 } from '../api/device';
+import { PrismSpinner } from '../components/PrismSpinner';
+import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
   info: DeviceInfo | null;
@@ -27,6 +29,9 @@ interface Props {
   onRefresh: () => Promise<void>;
   notify: (msg: string, kind?: 'ok' | 'err') => void;
 }
+
+/** Presentational only: map RSSI to a 1–3 bar signal glyph. */
+const rssiLevel = (rssi: number): number => (rssi >= -60 ? 3 : rssi >= -75 ? 2 : 1);
 
 export const DeviceView: React.FC<Props> = ({
   info,
@@ -42,6 +47,10 @@ export const DeviceView: React.FC<Props> = ({
   const [selectedSsid, setSelectedSsid] = useState('');
   const [wifiPass, setWifiPass] = useState('');
   const [armedReboot, setArmedReboot] = useState(false);
+
+  const telemetrySpot = useSpotlight<HTMLElement>();
+  const opsSpot = useSpotlight<HTMLElement>();
+  const wifiSpot = useSpotlight<HTMLElement>();
 
   const syncNtp = async () => {
     try {
@@ -107,68 +116,76 @@ export const DeviceView: React.FC<Props> = ({
   return (
     <>
       {/* Hardware Telemetry Bento */}
-      <section className="bento">
+      <section
+        className="bento spotlight stagger-item"
+        style={{ '--i': 0 } as React.CSSProperties}
+        {...telemetrySpot}
+      >
         <div className="bento-head">
           <div className="bento-title">
             <Cpu size={15} /> 设备遥测
           </div>
-          <button type="button" className="btn sm" onClick={() => void onRefresh()}>
+          <button type="button" className="btn sm tactile" onClick={() => void onRefresh()}>
             <RefreshCw size={13} /> 刷新
           </button>
         </div>
         <div className="grid-2">
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 0 } as React.CSSProperties}>
             <span className="k">型号 / 固件</span>
-            <span className="v mono">
-              {info ? `${info.version}` : '—'}
-            </span>
+            <span className="v mono">{info ? `${info.version}` : '—'}</span>
           </div>
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 1 } as React.CSSProperties}>
             <span className="k">局域网 IP</span>
             <span className="v mono">{status?.ip || info?.ip || '—'}</span>
           </div>
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 2 } as React.CSSProperties}>
             <span className="k">可用 PSRAM</span>
             <span className="v mono">
               {status ? formatBytes(status.free_psram) : '—'}
             </span>
           </div>
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 3 } as React.CSSProperties}>
             <span className="k">存储介质</span>
             <span className="v mono">
               {info ? (info.sd_available ? 'SD 卡' : 'LittleFS') : '—'}
             </span>
           </div>
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 4 } as React.CSSProperties}>
             <span className="k">MAC 地址</span>
             <span className="v mono">{info?.mac || '—'}</span>
           </div>
-          <div className="metric-tile">
+          <div className="metric-tile tile-glow stagger-item" style={{ '--i': 5 } as React.CSSProperties}>
             <span className="k">鉴权保护</span>
-            <span className="v">{info?.auth_enabled ? '已开启' : '未开启'}</span>
+            <span className={`v ${info?.auth_enabled ? 'tile-on' : 'tile-off'}`}>
+              {info?.auth_enabled ? '已开启' : '未开启'}
+            </span>
           </div>
         </div>
       </section>
 
       {/* Quick Maintenance Bento */}
-      <section className="bento">
+      <section
+        className="bento spotlight stagger-item"
+        style={{ '--i': 1 } as React.CSSProperties}
+        {...opsSpot}
+      >
         <div className="eyebrow">快捷操作</div>
         <div className="grid-2" style={{ marginBottom: 10 }}>
-          <button type="button" className="btn" onClick={() => void syncNtp()}>
+          <button type="button" className="btn tactile" onClick={() => void syncNtp()}>
             <Clock size={15} /> 校时 (NTP)
           </button>
-          <button type="button" className="btn" onClick={() => void fetchWords()}>
+          <button type="button" className="btn tactile" onClick={() => void fetchWords()}>
             <BookOpen size={15} /> 单词进度
           </button>
         </div>
 
         {wordStats && (
           <div
-            className="metric-tile"
-            style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', gap: 8 }}
+            className="metric-tile tile-glow word-tile stagger-item"
+            style={{ '--i': 0 } as React.CSSProperties}
           >
             <span className="k">今日背词 / 连击</span>
-            <span className="mono" style={{ fontWeight: 600 }}>
+            <span className="mono word-val">
               {wordStats.today_reviewed ?? 0} / {wordStats.daily_count ?? 10} · 连击{' '}
               {wordStats.streak_days ?? 0} 天（总 {wordStats.total ?? 0}）
             </span>
@@ -177,24 +194,24 @@ export const DeviceView: React.FC<Props> = ({
 
         {/* Night Mode Auto-Dim */}
         <div
-          className="metric-tile"
-          style={{
-            marginBottom: 10,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
+          className="metric-tile tile-glow night-row stagger-item"
+          style={{ '--i': 1 } as React.CSSProperties}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <Moon size={14} color="var(--text-sub)" />
-            <span style={{ fontSize: 13 }}>
-              夜间护眼（23:00–07:00 · {control.night_bright ?? 20}%）
-            </span>
+          <div className="night-copy">
+            <div className="night-title">
+              <Moon size={14} color="var(--text-sub)" />
+              <span>夜间护眼</span>
+            </div>
+            <div className="hint mono">
+              23:00–07:00 · {control.night_bright ?? 20}%
+            </div>
           </div>
           <button
             type="button"
-            className={`btn sm ${control.night_enabled ? 'primary' : ''}`}
+            role="switch"
+            aria-checked={Boolean(control.night_enabled)}
+            aria-label="夜间护眼"
+            className={`switch ${control.night_enabled ? 'on' : ''}`}
             onClick={async () => {
               try {
                 const next = await deviceClient.setControl({
@@ -210,7 +227,7 @@ export const DeviceView: React.FC<Props> = ({
               }
             }}
           >
-            {control.night_enabled ? '已开启' : '未开启'}
+            <span className="knob" />
           </button>
         </div>
 
@@ -219,14 +236,14 @@ export const DeviceView: React.FC<Props> = ({
             href={deviceClient.getBaseUrl()}
             target="_blank"
             rel="noreferrer"
-            className="btn"
+            className="btn tactile"
             style={{ textDecoration: 'none' }}
           >
             <ExternalLink size={15} /> 完整网页后台
           </a>
           <button
             type="button"
-            className={`btn danger ${armedReboot ? 'armed' : ''}`}
+            className={`btn danger tactile ${armedReboot ? 'armed' : ''}`}
             onClick={() => void handleReboot()}
           >
             <Power size={15} /> {armedReboot ? '再点一次重启' : '重启设备'}
@@ -235,61 +252,69 @@ export const DeviceView: React.FC<Props> = ({
       </section>
 
       {/* WiFi Scanner Bento */}
-      <section className="bento">
+      <section
+        className="bento spotlight stagger-item"
+        style={{ '--i': 2 } as React.CSSProperties}
+        {...wifiSpot}
+      >
         <div className="bento-head">
           <div className="bento-title">
             <Wifi size={15} /> WiFi 配网
           </div>
           <button
             type="button"
-            className="btn sm"
+            className="btn sm tactile"
             disabled={scanning}
             onClick={() => void scanWifi()}
           >
-            {scanning ? '扫描中…' : '扫描热点'}
+            {scanning ? (
+              <>
+                <PrismSpinner size={12} /> 扫描中…
+              </>
+            ) : (
+              '扫描热点'
+            )}
           </button>
         </div>
 
-        {aps.length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, maxHeight: 200, overflowY: 'auto' }}>
+        {aps.length > 0 ? (
+          <div className="ap-list">
             {aps.map((ap, i) => (
               <button
                 key={`${ap.ssid}-${i}`}
                 type="button"
+                className={`ap-row stagger-item ${selectedSsid === ap.ssid ? 'selected' : ''}`}
+                style={{ '--i': Math.min(i, 6) } as React.CSSProperties}
+                aria-pressed={selectedSsid === ap.ssid}
                 onClick={() => setSelectedSsid(ap.ssid)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '9px 11px',
-                  borderRadius: 10,
-                  background: 'var(--surface-alt)',
-                  border:
-                    selectedSsid === ap.ssid
-                      ? '1px solid rgba(244,244,245,.5)'
-                      : '1px solid var(--line)',
-                  color: 'inherit',
-                  cursor: 'pointer',
-                  font: 'inherit',
-                }}
               >
-                <span style={{ fontWeight: 500, fontSize: 13 }}>{ap.ssid || '(隐藏网络)'}</span>
-                <span className="mono" style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                  {ap.rssi} dBm
+                <span className="ap-name">{ap.ssid || '(隐藏网络)'}</span>
+                <span className="ap-meta">
+                  {ap.open && <span className="chip">开放</span>}
+                  <span className="ap-bars" data-level={rssiLevel(ap.rssi)} aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span className="mono ap-rssi">{ap.rssi} dBm</span>
                 </span>
               </button>
             ))}
           </div>
+        ) : (
+          <p className="hint wifi-empty">
+            尚未扫描热点，点右上角「扫描热点」列出附近 WiFi。
+          </p>
         )}
 
-        <form onSubmit={connectWifi} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <form className="wifi-form" onSubmit={connectWifi}>
           <input
             className="input"
             value={selectedSsid}
             onChange={(e) => setSelectedSsid(e.target.value)}
             placeholder="输入或点选上方 WiFi 名称 (SSID)"
           />
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="wifi-pass-row">
             <input
               className="input"
               type="password"
@@ -297,7 +322,7 @@ export const DeviceView: React.FC<Props> = ({
               onChange={(e) => setWifiPass(e.target.value)}
               placeholder="WiFi 密码（开放网络留空）"
             />
-            <button type="submit" className="btn primary" disabled={!selectedSsid.trim()}>
+            <button type="submit" className="btn primary tactile" disabled={!selectedSsid.trim()}>
               连接
             </button>
           </div>

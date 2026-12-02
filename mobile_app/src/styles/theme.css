@@ -21,6 +21,34 @@
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --safe-top: max(var(--sat, 0px), env(safe-area-inset-top, 0px));
   --safe-bottom: max(var(--sab, 0px), env(safe-area-inset-bottom, 0px));
+
+  /* ---- Motion & optical tokens (recent.design craft, dark-gallery translation) ---- */
+  --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-emph: cubic-bezier(0.2, 0, 0, 1);
+  --ease-io: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-1: 160ms;
+  --dur-2: 260ms;
+  --dur-3: 420ms;
+
+  /* 1px prism top edge: ice-blue -> pure white -> faint violet -> transparent */
+  --prism-edge: linear-gradient(
+    90deg,
+    rgba(98, 222, 255, 0) 0%,
+    rgba(130, 226, 255, 0.52) 16%,
+    rgba(255, 255, 255, 0.86) 44%,
+    rgba(218, 190, 255, 0.48) 64%,
+    rgba(93, 214, 255, 0.28) 84%,
+    rgba(93, 214, 255, 0) 100%
+  );
+
+  /* Restrained dual-tone optical underglow: cold cyan + soft violet */
+  --glow-ambient: 0 18px 42px -28px rgba(0, 170, 255, 0.5),
+    0 18px 38px -30px rgba(150, 76, 255, 0.42);
+  --glow-cool: 0 10px 30px -22px rgba(96, 165, 250, 0.55);
+
+  /* pointer-tracked spotlight origin (kept at 50% 0 by default) */
+  --mx: 50%;
+  --my: 0%;
 }
 
 * {
@@ -60,6 +88,40 @@ body {
   display: flex;
   flex-direction: column;
   position: relative;
+  overflow-x: clip;
+}
+
+/* Main canvas that recedes into depth while a sheet is open */
+.app-shell-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  transform-origin: 50% 18%;
+  transition:
+    transform var(--dur-3) var(--ease-emph),
+    filter var(--dur-3) var(--ease-emph),
+    border-radius var(--dur-3) var(--ease-emph),
+    box-shadow var(--dur-3) var(--ease-emph);
+}
+
+/* Any modal sheet anywhere in the app locks scrolling and pushes the canvas back */
+html.sheet-lock .app-shell-content {
+  transform: scale(0.965) translateY(-4px);
+  border-radius: 30px;
+  filter: brightness(0.82) saturate(0.95);
+  box-shadow: 0 40px 90px rgba(0, 0, 0, 0.6);
+}
+
+html.sheet-lock .tabbar {
+  opacity: 0.22;
+  transform: translateX(-50%) scale(0.97);
+}
+
+.app-shell.sheet-open .app-header {
+  border-bottom-left-radius: 30px;
+  border-bottom-right-radius: 30px;
 }
 
 @media (min-width: 600px) {
@@ -80,12 +142,28 @@ body {
   padding: calc(var(--safe-top) + 10px) 16px 12px;
   background: linear-gradient(
     to bottom,
-    rgba(7, 7, 9, 0.92) 0%,
-    rgba(7, 7, 9, 0.78) 72%,
+    rgba(7, 7, 9, 0.94) 0%,
+    rgba(7, 7, 9, 0.8) 66%,
     rgba(7, 7, 9, 0) 100%
   );
   backdrop-filter: blur(22px) saturate(1.35);
   -webkit-backdrop-filter: blur(22px) saturate(1.35);
+  /* progressive edge defocus: content dissolves into the glass instead of hard-clipping */
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 86%,
+    rgba(0, 0, 0, 0.9) 94%,
+    rgba(0, 0, 0, 0.55) 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 86%,
+    rgba(0, 0, 0, 0.9) 94%,
+    rgba(0, 0, 0, 0.55) 100%
+  );
+  transition: border-radius var(--dur-3) var(--ease-emph);
 }
 
 .header-device {
@@ -100,7 +178,10 @@ body {
   color: inherit;
   cursor: pointer;
   text-align: left;
-  transition: background 0.18s var(--ease), border-color 0.18s var(--ease);
+  transition:
+    background var(--dur-1) var(--ease),
+    border-color var(--dur-1) var(--ease),
+    transform var(--dur-1) var(--ease);
 }
 
 .header-device:active {
@@ -119,6 +200,26 @@ body {
   justify-content: center;
   flex-shrink: 0;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  position: relative;
+  overflow: hidden;
+}
+
+.brand-mark::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  height: 1px;
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* the procedural idle-eyes badge breathes on its own — no CSS animation here */
+.brand-mark .idle-eyes {
+  width: 26px;
+  height: 26px;
+  color: #f4f4f5;
 }
 
 .header-meta {
@@ -160,7 +261,7 @@ body {
   color: var(--text-sub);
   white-space: nowrap;
   cursor: pointer;
-  transition: transform 0.15s var(--ease);
+  transition: transform var(--dur-1) var(--ease-expo), border-color var(--dur-2) var(--ease);
 }
 
 .status-pill:active {
@@ -168,10 +269,22 @@ body {
 }
 
 .status-pill .dot {
+  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--muted);
+  flex-shrink: 0;
+}
+
+.status-pill .dot::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .status-pill.ok {
@@ -182,6 +295,11 @@ body {
 .status-pill.ok .dot {
   background: var(--success);
   box-shadow: 0 0 10px rgba(52, 211, 153, 0.85);
+}
+/* restrained radar pulse ring on the online state */
+.status-pill.ok .dot::after {
+  border-color: rgba(52, 211, 153, 0.55);
+  animation: status-pulse 2.6s var(--ease-io) infinite;
 }
 
 .status-pill.warn {
@@ -213,6 +331,8 @@ body {
 
 /* ---------- Editorial Bento Cards ---------- */
 .bento {
+  position: relative;
+  isolation: isolate;
   background: linear-gradient(180deg, rgba(20, 20, 27, 0.92), rgba(13, 13, 18, 0.96));
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -220,6 +340,41 @@ body {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.045),
     0 10px 30px rgba(0, 0, 0, 0.28);
+}
+
+/* 1px prism highlight along the top edge — the signature optical seam */
+.bento::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.62;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  z-index: 2;
+}
+
+/* Pointer-tracked spotlight; --mx/--my are written by useSpotlight without re-render */
+.bento.spotlight::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    260px circle at var(--mx) var(--my),
+    rgba(255, 255, 255, 0.075),
+    rgba(255, 255, 255, 0.022) 38%,
+    transparent 68%
+  );
+  opacity: var(--spot, 0);
+  transition: opacity var(--dur-2) var(--ease-io);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .bento.weather-hero {
@@ -344,6 +499,9 @@ body {
   bottom: 0;
   border-radius: 999px;
   background: linear-gradient(90deg, #60a5fa, #fbbf24);
+  transform-origin: left center;
+  animation: bar-grow 0.72s var(--ease-expo) both;
+  box-shadow: 0 0 12px -2px rgba(96, 165, 250, 0.45);
 }
 
 /* ---------- Editorial Interactive Calendar Grid ---------- */
@@ -389,7 +547,12 @@ body {
   justify-content: center;
   gap: 2px;
   cursor: pointer;
-  transition: all 0.16s var(--ease);
+  transition:
+    transform var(--dur-2) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
 }
 
 .cal-cell:active {
@@ -412,7 +575,10 @@ body {
   color: var(--on-primary);
   border-color: var(--primary);
   font-weight: 700;
-  box-shadow: 0 4px 14px rgba(244, 244, 245, 0.22);
+  box-shadow:
+    0 4px 14px rgba(244, 244, 245, 0.22),
+    0 0 0 3px rgba(244, 244, 245, 0.08);
+  transform: scale(1.04);
 }
 
 .cal-dot {
@@ -423,10 +589,16 @@ body {
 
 .cal-dot.open {
   background: var(--warning);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.7);
 }
 
 .cal-dot.done {
   background: var(--success);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+}
+
+.cal-cell.today:not(.selected) .cal-dot {
+  animation: dot-breathe 2.8s var(--ease-io) infinite;
 }
 
 .cal-cell.selected .cal-dot.open {
@@ -451,43 +623,32 @@ body {
   box-shadow: inset 0 1px 12px rgba(0, 0, 0, 0.65);
 }
 
+/* Procedural idle-eyes face (see components/IdleEyes.tsx) */
 .eyes-preview {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 4px 6px;
+  display: block;
+  width: 84px;
+  height: 39px;
+  flex-shrink: 0;
+  color: #f4f4f5;
 }
 
-.eye-ring {
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  border: 2.5px solid #f4f4f5;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.25s var(--ease);
+.eyes-preview .idle-eyes {
+  width: 100%;
+  height: 100%;
 }
 
-.eye-ring.sleepy {
-  height: 15px;
-  border-radius: 12px;
+.idle-eyes {
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: var(--primary);
+  overflow: visible;
 }
 
-.eye-ring.happy {
-  border-bottom-color: transparent;
-  border-left-color: transparent;
-  border-right-color: transparent;
-  border-radius: 50% 50% 0 0;
-  height: 20px;
-}
-
-.eye-pupil {
-  width: 9px;
-  height: 9px;
-  border-radius: 999px;
-  background: #f4f4f5;
-  transition: transform 0.25s var(--ease);
+.idle-eyes--stage {
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .hero-metrics {
@@ -497,10 +658,23 @@ body {
 }
 
 .metric-tile {
-  background: rgba(255, 255, 255, 0.03);
+  position: relative;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.046), rgba(255, 255, 255, 0.018));
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   padding: 10px 11px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 2px 10px -6px rgba(0, 0, 0, 0.5);
+  transition:
+    border-color var(--dur-2) var(--ease),
+    transform var(--dur-2) var(--ease-expo),
+    background-color var(--dur-2) var(--ease);
+}
+
+.metric-tile:active {
+  transform: scale(0.992);
+  border-color: rgba(255, 255, 255, 0.14);
 }
 
 .metric-tile .k {
@@ -521,6 +695,7 @@ body {
 
 /* ---------- Buttons & Inputs ---------- */
 .btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -535,12 +710,20 @@ body {
   font-size: 13px;
   font-weight: 550;
   cursor: pointer;
-  transition: all 0.16s var(--ease);
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
   white-space: nowrap;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.955);
+  transition-duration: 90ms;
 }
 
 .btn:disabled {
@@ -553,6 +736,32 @@ body {
   color: var(--on-primary);
   border-color: var(--primary);
   font-weight: 650;
+}
+
+/* prism seam + faint prismatic bloom on the light pill */
+.btn.primary::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0),
+    rgba(130, 226, 255, 0.9) 22%,
+    rgba(255, 255, 255, 1) 50%,
+    rgba(218, 190, 255, 0.85) 78%,
+    rgba(255, 255, 255, 0)
+  );
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.btn.primary:not(:disabled) {
+  box-shadow:
+    0 6px 18px -8px rgba(244, 244, 245, 0.55),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.12);
 }
 
 .btn.sm {
@@ -675,11 +884,17 @@ body {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.16s var(--ease);
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
 }
 
 .pad-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
+  transition-duration: 90ms;
 }
 
 .pad-btn.active {
@@ -687,6 +902,9 @@ body {
   color: var(--on-primary);
   border-color: var(--primary);
   font-weight: 650;
+  box-shadow:
+    0 6px 18px -10px rgba(244, 244, 245, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 .pad-btn.compact {
@@ -699,20 +917,67 @@ body {
   border-color: rgba(244, 244, 245, 0.55);
   color: var(--text);
   background: var(--surface-hi);
+  box-shadow: 0 0 0 3px rgba(244, 244, 245, 0.06);
 }
 
-/* ---------- Segmented Pills ---------- */
+/* ---------- Segmented Pills (physics-driven sliding capsule) ----------
+   Markup: .seg with --seg-count / --seg-idx set inline, children are buttons
+   (the .active child only supplies colour, the capsule is ::before). */
 .seg {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 3px;
+  grid-template-columns: repeat(var(--seg-count, 3), minmax(0, 1fr));
   padding: 3px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.seg::before {
+  content: '';
+  position: absolute;
+  z-index: 0;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc((100% - 6px) / var(--seg-count, 3));
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow:
+    0 4px 14px -6px rgba(244, 244, 245, 0.7),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transform: translateX(calc(var(--seg-idx, 0) * 100%));
+  transition: transform 0.36s var(--ease-emph);
+  pointer-events: none;
+}
+
+.seg::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  left: 3px;
+  width: calc((100% - 6px) / var(--seg-count, 3));
+  top: 3px;
+  height: 1px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(130, 226, 255, 0),
+    rgba(255, 255, 255, 1) 40%,
+    rgba(218, 190, 255, 0.9) 70%,
+    rgba(130, 226, 255, 0)
+  );
+  transform: translateX(calc(var(--seg-idx, 0) * 100%));
+  transition: transform 0.36s var(--ease-emph);
+  opacity: 0.85;
+  pointer-events: none;
 }
 
 .seg button {
+  position: relative;
+  z-index: 1;
   border: 0;
   border-radius: 999px;
   min-height: 33px;
@@ -722,11 +987,17 @@ body {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.16s var(--ease);
+  transition: color var(--dur-2) var(--ease), transform var(--dur-1) var(--ease-expo);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.seg button:active {
+  transform: scale(0.97);
 }
 
 .seg button.active {
-  background: var(--primary);
   color: var(--on-primary);
   font-weight: 650;
 }
@@ -740,6 +1011,16 @@ body {
   border-radius: 17px;
   background: linear-gradient(180deg, rgba(19, 19, 25, 0.92), rgba(13, 13, 18, 0.96));
   border: 1px solid var(--line);
+  position: relative;
+  transition:
+    transform var(--dur-2) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    opacity var(--dur-2) var(--ease);
+}
+
+.todo-item:active {
+  transform: scale(0.994);
 }
 
 .todo-item.done {
@@ -747,6 +1028,7 @@ body {
 }
 
 .check-circle {
+  position: relative;
   width: 22px;
   height: 22px;
   border-radius: 999px;
@@ -759,12 +1041,26 @@ body {
   margin-top: 1px;
   cursor: pointer;
   color: var(--on-primary);
-  transition: all 0.16s var(--ease);
+  transition:
+    transform var(--dur-2) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
+}
+
+.check-circle:active {
+  transform: scale(0.88);
 }
 
 .check-circle.checked {
   background: var(--primary);
   border-color: var(--primary);
+  box-shadow: 0 0 0 4px rgba(244, 244, 245, 0.08);
+  animation: check-pop 0.34s var(--ease-expo);
+}
+
+.check-circle.checked svg {
+  animation: check-mark-in 0.3s var(--ease-expo) both;
 }
 
 .chip {
@@ -807,13 +1103,15 @@ body {
   font-size: 13.5px;
   white-space: pre-wrap;
   word-break: break-word;
+  animation: bubble-in 0.34s var(--ease-expo) both;
 }
 
 .bubble.user {
   align-self: flex-end;
-  background: var(--primary);
+  background: linear-gradient(160deg, #fafafa, #e4e4e7);
   color: var(--on-primary);
   border-bottom-right-radius: 4px;
+  box-shadow: 0 6px 16px -10px rgba(244, 244, 245, 0.55);
 }
 
 .bubble.assistant {
@@ -822,32 +1120,72 @@ body {
   border: 1px solid var(--line);
   color: var(--text);
   border-bottom-left-radius: 4px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
-/* ---------- Floating Glass Pill Dock (recent.design craft) ---------- */
+/* ---------- Floating Glass Pill Dock (morphing capsule) ---------- */
 .tabbar {
   position: fixed;
   left: 50%;
-  transform: translateX(-50%);
+  bottom: calc(var(--safe-bottom) + 10px);
   width: calc(100% - 24px);
   max-width: 492px;
-  bottom: calc(var(--safe-bottom) + 10px);
   z-index: 25;
   display: grid;
   grid-template-columns: repeat(5, 1fr);
-  gap: 4px;
   padding: 6px;
   border-radius: 26px;
-  background: rgba(16, 16, 22, 0.82);
+  background: rgba(16, 16, 22, 0.8);
   backdrop-filter: blur(28px) saturate(1.55);
   -webkit-backdrop-filter: blur(28px) saturate(1.55);
   border: 1px solid rgba(255, 255, 255, 0.11);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 18px 42px rgba(0, 0, 0, 0.62);
+    0 18px 42px rgba(0, 0, 0, 0.62),
+    var(--glow-ambient);
+  transform: translateX(-50%);
+  transition:
+    transform var(--dur-3) var(--ease-emph),
+    opacity var(--dur-2) var(--ease-io);
+  isolation: isolate;
 }
 
-.tabbar button {
+.tabbar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.7;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* absolutely positioned capsule that slides between tabs */
+.tabbar-glider {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 6px;
+  width: calc((100% - 12px) / 5);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.115);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 6px 16px -12px rgba(255, 255, 255, 0.5);
+  transform: translateX(calc(var(--idx, 0) * 100%));
+  transition: transform 0.42s var(--ease-emph);
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+}
+
+.tabbar .tab-btn {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -862,18 +1200,48 @@ body {
   font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.18s var(--ease);
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    color var(--dur-2) var(--ease);
+  -webkit-tap-highlight-color: transparent;
 }
 
-.tabbar button:active {
-  transform: scale(0.93);
+.tabbar .tab-btn svg {
+  transition: transform 0.42s var(--ease-emph);
 }
 
-.tabbar button.active {
+.tabbar .tab-btn:active {
+  transform: scale(0.92);
+  transition-duration: 90ms;
+}
+
+.tabbar .tab-btn.active {
   color: var(--text);
-  background: rgba(255, 255, 255, 0.12);
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.tabbar .tab-btn.active svg {
+  transform: translateY(-1.5px) scale(1.06);
+}
+
+/* non-interactive progressive scrim so content dissolves behind the dock */
+.dock-fade {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(120px + var(--safe-bottom));
+  z-index: 24;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(7, 7, 9, 0) 0%,
+    rgba(7, 7, 9, 0.55) 44%,
+    rgba(7, 7, 9, 0.92) 82%,
+    rgba(7, 7, 9, 1) 100%
+  );
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28%);
+  mask-image: linear-gradient(to bottom, transparent, #000 28%);
 }
 
 .kv-cell {
@@ -898,44 +1266,81 @@ body {
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(10px);
+  background:
+    radial-gradient(120% 80% at 50% 100%, rgba(0, 0, 0, 0.42), rgba(0, 0, 0, 0.62) 60%),
+    rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  animation: backdrop-fade 0.28s var(--ease-io) both;
 }
 
 .sheet-panel {
+  position: relative;
   width: 100%;
   max-width: 520px;
   max-height: 88dvh;
   overflow-y: auto;
-  background: #101016;
+  overscroll-behavior: contain;
+  background: linear-gradient(180deg, #13131a, #0c0c11 68%);
   border-top: 1px solid var(--line-strong);
-  border-radius: 26px 26px 0 0;
-  padding: 20px 18px calc(22px + var(--safe-bottom));
-  box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.65);
+  border-radius: 28px 28px 0 0;
+  padding: 22px 18px calc(22px + var(--safe-bottom));
+  box-shadow:
+    0 -24px 64px rgba(0, 0, 0, 0.7),
+    0 -1px 0 rgba(255, 255, 255, 0.06),
+    var(--glow-ambient);
+  animation: sheet-rise 0.44s var(--ease-emph) both;
+  will-change: transform, opacity;
+}
+
+.sheet-panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+/* grabber pill */
+.sheet-grabber {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  margin: -8px auto 14px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .toast {
   position: fixed;
   left: 50%;
   bottom: calc(92px + var(--safe-bottom));
-  transform: translateX(-50%);
   z-index: 50;
   padding: 9px 16px;
   border-radius: 999px;
-  background: rgba(22, 22, 30, 0.94);
-  backdrop-filter: blur(16px);
+  background: rgba(22, 22, 30, 0.92);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
   border: 1px solid var(--line-strong);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
   max-width: 90vw;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  animation: toast-pop 0.42s var(--ease-emph) both;
 }
 
 .toast.ok {
@@ -945,4 +1350,485 @@ body {
 .toast.err {
   border-color: rgba(248, 113, 113, 0.5);
   color: #fee2e2;
+}
+
+/* =====================================================================
+   Motion engine & optical utilities  (recent.design craft → dark gallery)
+   ===================================================================== */
+
+/* ---- Keyframes ---- */
+@keyframes view-focus-in {
+  from {
+    opacity: 0;
+    filter: blur(6px);
+    transform: translateY(10px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: none;
+  }
+}
+
+@keyframes bento-stagger-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes aurora-drift {
+  0% {
+    background-position: 0% 0%, 100% 100%;
+  }
+  50% {
+    background-position: 55% 45%, 45% 55%;
+  }
+  100% {
+    background-position: 0% 0%, 100% 100%;
+  }
+}
+
+@keyframes prism-ring-rot {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes prism-ring-dash {
+  0% {
+    stroke-dasharray: 6 50;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 34 22;
+    stroke-dashoffset: -12;
+  }
+  100% {
+    stroke-dasharray: 6 50;
+    stroke-dashoffset: -48;
+  }
+}
+
+@keyframes sheet-rise {
+  from {
+    opacity: 0;
+    transform: translateY(26px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes backdrop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes toast-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 12px) scale(0.94);
+  }
+  62% {
+    opacity: 1;
+    transform: translate(-50%, -2px) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes check-pop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.18);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes check-mark-in {
+  from {
+    opacity: 0;
+    transform: scale(0.4) rotate(-12deg);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes status-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+
+@keyframes eye-blink {
+  0%,
+  93%,
+  100% {
+    transform: scaleY(1);
+  }
+  95% {
+    transform: scaleY(0.12);
+  }
+  97% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes bar-grow {
+  from {
+    transform: scaleX(0);
+    opacity: 0.2;
+  }
+  to {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+@keyframes dot-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.35);
+  }
+}
+
+@keyframes bubble-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: none;
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes halo-breathe {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: scale(0.985);
+  }
+  50% {
+    opacity: 0.82;
+    transform: scale(1.015);
+  }
+}
+
+@keyframes sheen-sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+/* ---- View focus transition ---- */
+.view-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: view-focus-in 0.3s var(--ease-expo) both;
+}
+
+/* Bento / tile entrance stagger: set style={{ '--i': n }} (cap n at 6).
+   `backwards` (not `both`) so the finished entrance never pins transform/opacity
+   and therefore never blocks press-scale or dimmed states. */
+.stagger-item {
+  animation: bento-stagger-in 0.46s var(--ease-expo) backwards;
+  animation-delay: calc(var(--i, 0) * 38ms);
+  will-change: transform, opacity;
+}
+
+/* Generic prism seam for any surface */
+.prism-surface {
+  position: relative;
+  isolation: isolate;
+}
+
+.prism-surface::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.6;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+.glow-ambient {
+  box-shadow: var(--glow-ambient);
+}
+
+.glow-cool {
+  box-shadow: var(--glow-cool);
+}
+
+/* ---- Variable-arc spinner (recent.design) ---- */
+.arc-spinner {
+  display: inline-block;
+  vertical-align: -2px;
+  flex-shrink: 0;
+  animation: prism-ring-rot 1.15s linear infinite;
+  transform-origin: 50% 50%;
+}
+
+.arc-spinner-arc {
+  animation: prism-ring-dash 1.7s var(--ease-io) infinite;
+  transform-origin: 50% 50%;
+}
+
+/* ---- Glass switch ---- */
+.switch {
+  position: relative;
+  width: 46px;
+  height: 27px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.switch .knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: #a1a1aa;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition:
+    transform 0.36s var(--ease-emph),
+    background-color var(--dur-2) var(--ease);
+}
+
+.switch.on {
+  background: rgba(52, 211, 153, 0.26);
+  border-color: rgba(52, 211, 153, 0.48);
+}
+
+.switch.on .knob {
+  transform: translateX(19px);
+  background: var(--success);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.55);
+}
+
+.switch:active .knob {
+  transform: scale(0.92) translateX(2px);
+}
+
+.switch.on:active .knob {
+  transform: scale(0.92) translateX(17px);
+}
+
+/* ---- Small studio helpers ---- */
+.micro-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.seam-top {
+  border-top: 1px solid var(--line);
+}
+
+.hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.sheen::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 36%;
+  background: linear-gradient(
+    100deg,
+    transparent,
+    rgba(255, 255, 255, 0.09),
+    transparent
+  );
+  transform: translateX(-120%);
+  animation: sheen-sweep 2.8s var(--ease-io) infinite;
+  pointer-events: none;
+}
+
+/* Lock background scrolling while a modal sheet is open */
+html.sheet-lock,
+html.sheet-lock body {
+  overflow: hidden;
+}
+
+/* ---- Device switcher rows (DeviceSheet) ---- */
+.dev-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--line);
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
+}
+
+.dev-row.active {
+  border-color: rgba(244, 244, 245, 0.4);
+  background: rgba(255, 255, 255, 0.062);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 0 0 1px rgba(244, 244, 245, 0.05);
+}
+
+.dev-row.active::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 1px;
+  background: var(--prism-edge);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.dev-row:active {
+  transform: scale(0.992);
+}
+
+.dev-main {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dev-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-url {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dev-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+/* ---- Reduced motion: keep layout & final states, drop the choreography ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  html.sheet-lock .app-shell-content {
+    transform: none;
+  }
+
+  .sheen::after {
+    display: none;
+  }
+
+  .tabbar .tab-btn.active svg {
+    transform: none;
+  }
 }

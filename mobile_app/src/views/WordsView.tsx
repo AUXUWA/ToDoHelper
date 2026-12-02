@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   BookOpen,
   CloudOff,
@@ -29,6 +30,8 @@ import {
   loadTodayCache,
   saveTodayCache,
 } from '../lib/wordOffline';
+import { PrismSpinner } from '../components/PrismSpinner';
+import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
   online: boolean;
@@ -38,7 +41,11 @@ interface Props {
 
 type SubTab = 'study' | 'books' | 'notebook' | 'plan';
 
+/** Stagger index for .stagger-item / .grade-btn (baseline caps at 6). */
+const idx = (i: number): CSSProperties => ({ '--i': Math.min(i, 6) } as CSSProperties);
+
 export function WordsView({ online, syncTick, notify }: Props) {
+  const spot = useSpotlight<HTMLElement>();
   const [sub, setSub] = useState<SubTab>('study');
   const [stats, setStats] = useState<WordStats | null>(null);
   const [books, setBooks] = useState<WordBookInfo[]>([]);
@@ -364,32 +371,20 @@ export function WordsView({ online, syncTick, notify }: Props) {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div className="words-view">
       {/* Overview Bento */}
-      <section className="bento">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <div>
-            <div style={{ fontSize: 11, color: 'var(--muted)', letterSpacing: '.06em' }}>
-              自维护 SD 词库 · SSP-MMC
-            </div>
-            <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>
+      <section className="bento spotlight stagger-item" {...spot} style={idx(0)}>
+        <div className="ov-head">
+          <div style={{ minWidth: 0 }}>
+            <div className="ov-kicker">SD Lexicon · SSP-MMC</div>
+            <div className="ov-title">
               {stats?.book_title || loadTodayCache()?.bookTitle || '未加载词书'}
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <div className="ov-actions">
             {usingCache && (
-              <span
-                className="status-pill warn"
-                style={{ fontSize: 11, padding: '4px 8px' }}
-              >
-                <CloudOff size={12} /> 离线缓存
+              <span className="status-pill warn cache-pill">
+                <CloudOff size={11} /> 离线缓存
               </span>
             )}
             <button
@@ -398,40 +393,37 @@ export function WordsView({ online, syncTick, notify }: Props) {
               disabled={!online || loading}
               onClick={() => void loadFromDevice()}
             >
-              <RefreshCw size={13} /> {pendingCount > 0 ? `同步(${pendingCount})` : '刷新'}
+              {loading ? <PrismSpinner size={13} /> : <RefreshCw size={13} />}{' '}
+              {pendingCount > 0 ? `同步(${pendingCount})` : '刷新'}
             </button>
           </div>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(4, 1fr)',
-            gap: 8,
-            marginTop: 12,
-          }}
-        >
-          <div className="kv-cell">
+        <div className="ov-grid">
+          <div className="kv-cell stagger-item" style={idx(0)}>
             <div className="kv-k">今日已学</div>
-            <div className="kv-v">{stats?.today_reviewed ?? 0}</div>
+            <div className="kv-v mono">{stats?.today_reviewed ?? 0}</div>
           </div>
-          <div className="kv-cell">
+          <div className="kv-cell stagger-item" style={idx(1)}>
             <div className="kv-k">连击天数</div>
-            <div className="kv-v">{stats?.streak_days ?? 0}天</div>
+            <div className="kv-v mono is-success">
+              {stats?.streak_days ?? 0}
+              <span style={{ fontSize: 10, fontWeight: 500 }}> 天</span>
+            </div>
           </div>
-          <div className="kv-cell">
+          <div className="kv-cell stagger-item" style={idx(2)}>
             <div className="kv-k">待复习</div>
-            <div className="kv-v">{stats?.due ?? 0}</div>
+            <div className="kv-v mono is-cool">{stats?.due ?? 0}</div>
           </div>
-          <div className="kv-cell">
+          <div className="kv-cell stagger-item" style={idx(3)}>
             <div className="kv-k">生词本</div>
-            <div className="kv-v">{stats?.notebook_count ?? 0}</div>
+            <div className="kv-v mono">{stats?.notebook_count ?? 0}</div>
           </div>
         </div>
       </section>
 
       {/* Sub-navigation */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
+      <div className="subtab-group">
         {(
           [
             ['study', '今日刷词'],
@@ -443,7 +435,8 @@ export function WordsView({ online, syncTick, notify }: Props) {
           <button
             key={id}
             type="button"
-            className={`btn sm ${sub === id ? 'primary' : ''}`}
+            className={`subtab${sub === id ? ' active' : ''}`}
+            aria-pressed={sub === id}
             onClick={() => setSub(id)}
           >
             {label}
@@ -453,113 +446,97 @@ export function WordsView({ online, syncTick, notify }: Props) {
 
       {/* 1. Study Flashcards */}
       {sub === 'study' && (
-        <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <section className="bento spotlight stack-col" {...spot}>
           {currentCard ? (
             <>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  fontSize: 12,
-                  color: 'var(--muted)',
-                }}
-              >
-                <span>
+              <div className="fc-meta">
+                <span className="mono">
                   第 {(cursor % queue.length) + 1} / {queue.length} 张
-                  {currentCard.is_requeue ? ` · 错词回炉 #${currentCard.requeue_count}` : ''}
+                  {currentCard.is_requeue
+                    ? ` · 回炉 #${currentCard.requeue_count ?? 0}`
+                    : ''}
                 </span>
-                <span>
-                  Lv.{currentCard.level ?? 0} · 半衰期 {(currentCard.halflife ?? 0).toFixed(1)}天
+                <span className="mono">
+                  Lv.{currentCard.level ?? 0} · 半衰期{' '}
+                  {(currentCard.halflife ?? 0).toFixed(1)}d
                 </span>
               </div>
 
               <div
+                key={`${cursor}-${currentCard.spelling}`}
+                className="flashcard"
                 role="button"
                 tabIndex={0}
+                aria-pressed={revealed}
+                aria-label={`${currentCard.spelling}，轻触翻转查看释义`}
                 onClick={() => setRevealed((r) => !r)}
                 onKeyDown={(e) => e.key === 'Enter' && setRevealed((r) => !r)}
-                style={{
-                  minHeight: 200,
-                  padding: '22px 16px',
-                  borderRadius: 12,
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface-2)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  justifyContent: 'center',
-                  alignItems: 'center',
-                  textAlign: 'center',
-                  cursor: 'pointer',
-                  gap: 8,
-                }}
               >
-                <div style={{ fontSize: 28, fontWeight: 700, letterSpacing: '-0.02em' }}>
-                  {currentCard.spelling}
-                </div>
-                {currentCard.phonetic && (
-                  <div style={{ fontSize: 14, color: 'var(--muted)' }}>
-                    {currentCard.phonetic}
-                  </div>
-                )}
-
-                {revealed ? (
-                  <div
-                    style={{
-                      marginTop: 10,
-                      width: '100%',
-                      borderTop: '1px solid var(--border)',
-                      paddingTop: 12,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ fontSize: 16, fontWeight: 500 }}>
-                      {currentCard.meaning || '（暂无释义）'}
+                <div className={`flashcard-inner${revealed ? ' revealed' : ''}`}>
+                  <div className="flashcard-face front">
+                    <div className="fc-front-top">
+                      <span className="fc-kicker">Obsidian Words</span>
+                      <span className="fc-kicker">
+                        {currentCard.is_requeue ? 'Requeue' : 'Front'}
+                      </span>
                     </div>
-                    {currentCard.example && (
-                      <div style={{ fontSize: 13, color: 'var(--text-sub)', marginTop: 4 }}>
-                        {currentCard.example}
-                      </div>
-                    )}
-                    {currentCard.example_cn && (
-                      <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                        {currentCard.example_cn}
-                      </div>
-                    )}
-                    {currentCard.note && (
-                      <div style={{ fontSize: 12, color: '#fbbf24', marginTop: 4 }}>
-                        笔记：{currentCard.note}
-                      </div>
-                    )}
+                    <div className="fc-word-wrap">
+                      <div className="fc-word">{currentCard.spelling}</div>
+                      {currentCard.phonetic && (
+                        <div className="fc-phonetic mono">{currentCard.phonetic}</div>
+                      )}
+                    </div>
+                    <div className="fc-hint">轻触翻转查看释义与例句</div>
                   </div>
-                ) : (
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 16 }}>
-                    轻触卡片翻转查看释义与例句
+
+                  <div className="flashcard-face back">
+                    <div className="fc-back-head">
+                      <span className="fc-back-word">{currentCard.spelling}</span>
+                      {currentCard.phonetic && (
+                        <span className="fc-back-phon mono">{currentCard.phonetic}</span>
+                      )}
+                    </div>
+                    <div className="fc-back-scroll">
+                      <div className="fc-meaning">
+                        {currentCard.meaning || '（暂无释义）'}
+                      </div>
+                      {currentCard.example && (
+                        <div className="fc-example">{currentCard.example}</div>
+                      )}
+                      {currentCard.example_cn && (
+                        <div className="fc-example-cn">{currentCard.example_cn}</div>
+                      )}
+                      {currentCard.note && (
+                        <div className="fc-note">笔记 · {currentCard.note}</div>
+                      )}
+                    </div>
+                    <div className="fc-back-foot">轻触返回 · 选择记忆评分</div>
                   </div>
-                )}
+                </div>
               </div>
 
               {revealed && (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                <div className="grade-row">
                   <button
                     type="button"
-                    className="btn danger"
+                    className="btn danger grade-btn"
+                    style={idx(0)}
                     onClick={() => void handleGrade('unknown')}
                   >
                     不认识
                   </button>
                   <button
                     type="button"
-                    className="btn"
-                    style={{ borderColor: 'rgba(251,191,36,.45)', color: '#fde68a' }}
+                    className="btn grade-btn fuzzy"
+                    style={idx(1)}
                     onClick={() => void handleGrade('fuzzy')}
                   >
                     模糊
                   </button>
                   <button
                     type="button"
-                    className="btn primary"
+                    className="btn primary grade-btn"
+                    style={idx(2)}
                     onClick={() => void handleGrade('known')}
                   >
                     认识
@@ -567,7 +544,7 @@ export function WordsView({ online, syncTick, notify }: Props) {
                 </div>
               )}
 
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <div className="card-tools">
                 <button
                   type="button"
                   className="btn sm"
@@ -597,9 +574,14 @@ export function WordsView({ online, syncTick, notify }: Props) {
               </div>
             </>
           ) : (
-            <div style={{ textAlign: 'center', padding: '28px 12px', color: 'var(--muted)' }}>
-              <BookOpen size={28} style={{ opacity: 0.5, marginBottom: 8 }} />
-              <div>暂无可背单词，请连接设备同步或切换词书</div>
+            <div className="words-empty">
+              <div className="empty-orb">
+                <BookOpen size={22} strokeWidth={1.6} />
+              </div>
+              <div className="empty-title">暂无可背单词</div>
+              <div className="empty-sub">
+                连接设备同步今日词表，或在「词书管理」中切换一本词书
+              </div>
             </div>
           )}
         </section>
@@ -608,31 +590,34 @@ export function WordsView({ online, syncTick, notify }: Props) {
       {/* 2. Wordbooks Management & Streaming Upload */}
       {sub === 'books' && (
         <>
-          <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>SD 卡词书列表（{books.length} 本）</div>
-            {books.map((b) => (
+          <section
+            className="bento spotlight stack-col stagger-item"
+            {...spot}
+            style={idx(0)}
+          >
+            <div className="panel-head">
+              <BookOpen size={14} /> SD 卡词书
+              <span className="panel-count">{books.length} 本</span>
+            </div>
+            {books.length === 0 && (
+              <div className="hint">设备尚未返回词书列表，连接后会自动载入。</div>
+            )}
+            {books.map((b, i) => (
               <div
                 key={b.name}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  border: `1px solid ${b.is_active ? 'rgba(96,165,250,.45)' : 'var(--border)'}`,
-                  background: 'var(--surface-2)',
-                }}
+                className={`book-row stagger-item${b.is_active ? ' active' : ''}`}
+                style={idx(i)}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>
-                    {b.title} {b.is_active ? '· 当前' : ''}
+                <div className="row-main">
+                  <div className="row-title">
+                    <span>{b.title}</span>
+                    {b.is_active && <span className="book-tag">当前</span>}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                  <div className="row-sub mono">
                     {b.name} · {b.word_count} 词 · {formatBytes(b.file_size)}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div className="row-actions">
                   {!b.is_active && (
                     <button
                       type="button"
@@ -654,8 +639,9 @@ export function WordsView({ online, syncTick, notify }: Props) {
                   {!b.is_builtin && !b.is_notebook && (
                     <button
                       type="button"
-                      className="btn sm danger"
+                      className="btn sm danger icon-only"
                       disabled={!online}
+                      aria-label={`删除词书 ${b.title}`}
                       onClick={async () => {
                         try {
                           await deviceClient.deleteWordBook(b.name);
@@ -674,15 +660,19 @@ export function WordsView({ online, syncTick, notify }: Props) {
             ))}
           </section>
 
-          <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              <Upload size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
-              从手机导入词书到 SD 卡
+          <section
+            className="bento spotlight stack-col stagger-item"
+            {...spot}
+            style={idx(1)}
+          >
+            <div className="panel-head">
+              <Upload size={14} /> 从手机导入词书到 SD 卡
             </div>
-            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              支持 .jsonl / .json / .csv / .tsv（App 自动规范化并 4KB 流式写入设备 SD 卡，最高支持 12,000 词）
+            <div className="hint">
+              支持 .jsonl / .json / .csv / .tsv（App 自动规范化并 4KB 流式写入设备 SD
+              卡，最高支持 12,000 词）
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div className="grid-2">
               <input
                 className="input"
                 placeholder="词书代号（如 ielts）"
@@ -699,8 +689,8 @@ export function WordsView({ online, syncTick, notify }: Props) {
             <input
               ref={fileRef}
               type="file"
+              className="file-field"
               accept=".jsonl,.json,.csv,.tsv,.txt"
-              style={{ fontSize: 12, color: 'var(--muted)' }}
             />
             <button
               type="button"
@@ -708,6 +698,7 @@ export function WordsView({ online, syncTick, notify }: Props) {
               disabled={!online || upBusy}
               onClick={() => void handleUploadFile()}
             >
+              {upBusy && <PrismSpinner size={13} />}
               {upBusy ? '流式上传中…' : '转换并上传至设备'}
             </button>
           </section>
@@ -717,12 +708,18 @@ export function WordsView({ online, syncTick, notify }: Props) {
       {/* 3. Notebook & Search */}
       {sub === 'notebook' && (
         <>
-          <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>新增生词（支持 AI 一键补全）</div>
+          <section
+            className="bento spotlight stack-col stagger-item"
+            {...spot}
+            style={idx(0)}
+          >
+            <div className="panel-head">
+              <Sparkles size={14} /> 新增生词 · AI 一键补全
+            </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 className="input"
-                style={{ flex: 1 }}
+                style={{ flex: 1, minWidth: 0 }}
                 placeholder="输入英文单词"
                 value={nbSpelling}
                 onChange={(e) => setNbSpelling(e.target.value)}
@@ -733,10 +730,11 @@ export function WordsView({ online, syncTick, notify }: Props) {
                 disabled={!online || aiBusy}
                 onClick={() => void handleAiFill()}
               >
-                <Sparkles size={13} /> {aiBusy ? '补全中' : 'AI 补全'}
+                {aiBusy ? <PrismSpinner size={13} /> : <Sparkles size={13} />}{' '}
+                {aiBusy ? '补全中' : 'AI 补全'}
               </button>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+            <div className="grid-2">
               <input
                 className="input"
                 placeholder="音标"
@@ -768,7 +766,7 @@ export function WordsView({ online, syncTick, notify }: Props) {
               value={nbNote}
               onChange={(e) => setNbNote(e.target.value)}
             />
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="card-tools">
               <button
                 type="button"
                 className="btn sm primary"
@@ -800,11 +798,19 @@ export function WordsView({ online, syncTick, notify }: Props) {
             </div>
           </section>
 
-          <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <section
+            className="bento spotlight stack-col stagger-item"
+            {...spot}
+            style={idx(1)}
+          >
+            <div className="panel-head">
+              <Search size={14} /> 生词本 / 词书检索
+              <span className="panel-count">匹配 {browseTotal}</span>
+            </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <select
                 className="input"
-                style={{ width: 130 }}
+                style={{ width: 124, flexShrink: 0 }}
                 value={browseBook}
                 onChange={(e) => setBrowseBook(e.target.value)}
               >
@@ -819,60 +825,51 @@ export function WordsView({ online, syncTick, notify }: Props) {
               </select>
               <input
                 className="input"
-                style={{ flex: 1 }}
+                style={{ flex: 1, minWidth: 0 }}
                 placeholder="搜索拼写或释义…"
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
               />
               <button
                 type="button"
-                className="btn sm"
+                className="btn sm icon-only"
+                aria-label="搜索"
                 onClick={() => void loadBrowse()}
               >
                 <Search size={13} />
               </button>
             </div>
-            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+            <div className="hint">
               共匹配 {browseTotal} 词（显示前 {browseItems.length} 条）
             </div>
-            {browseItems.map((it) => (
+            {browseItems.map((it, i) => (
               <div
                 key={`${it.id}-${it.spelling}`}
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface-2)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  alignItems: 'center',
-                }}
+                className="browse-row stagger-item"
+                style={idx(i)}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>
-                    {it.spelling}{' '}
-                    <span style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 400 }}>
-                      {it.phonetic}
-                    </span>
+                <div className="row-main">
+                  <div className="browse-word">
+                    <span>{it.spelling}</span>
+                    <em className="mono">{it.phonetic}</em>
                   </div>
-                  <div style={{ fontSize: 12.5, color: 'var(--text-sub)', marginTop: 2 }}>
-                    {it.meaning}
-                  </div>
+                  <div className="browse-meaning">{it.meaning}</div>
                 </div>
-                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                <div className="row-actions">
                   <button
                     type="button"
-                    className="btn sm"
-                    onClick={() => void handlePushDesktop(it, true)}
+                    className="btn sm icon-only"
                     title="推到桌面"
+                    aria-label={`推送 ${it.spelling} 到桌面`}
+                    onClick={() => void handlePushDesktop(it, true)}
                   >
                     <MonitorUp size={13} />
                   </button>
                   {browseBook === 'notebook' && (
                     <button
                       type="button"
-                      className="btn sm danger"
+                      className="btn sm danger icon-only"
+                      aria-label={`移出生词本 ${it.spelling}`}
                       onClick={async () => {
                         await deviceClient.removeNotebookWord(it.spelling);
                         notify(`已删除 ${it.spelling}`, 'ok');
@@ -891,31 +888,33 @@ export function WordsView({ online, syncTick, notify }: Props) {
 
       {/* 4. Plan & Cross-Book Memory Backup */}
       {sub === 'plan' && (
-        <section className="bento" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ fontSize: 13, fontWeight: 600 }}>每日学习配额</div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <label style={{ fontSize: 12, color: 'var(--muted)' }}>
+        <section
+          className="bento spotlight stack-col stagger-item"
+          {...spot}
+          style={idx(0)}
+        >
+          <div className="panel-head">每日学习配额</div>
+          <div className="grid-2">
+            <label className="field-label">
               每日新词上限
               <input
                 type="number"
-                className="input"
+                className="input mono"
                 min={1}
                 max={200}
                 value={dailyNew}
                 onChange={(e) => setDailyNew(Number(e.target.value) || 15)}
-                style={{ marginTop: 4 }}
               />
             </label>
-            <label style={{ fontSize: 12, color: 'var(--muted)' }}>
+            <label className="field-label">
               每日复习上限
               <input
                 type="number"
-                className="input"
+                className="input mono"
                 min={5}
                 max={300}
                 value={dailyRev}
                 onChange={(e) => setDailyRev(Number(e.target.value) || 60)}
-                style={{ marginTop: 4 }}
               />
             </label>
           </div>
@@ -939,22 +938,17 @@ export function WordsView({ online, syncTick, notify }: Props) {
             保存学习计划
           </button>
 
-          <div
-            style={{
-              borderTop: '1px solid var(--border)',
-              paddingTop: 10,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }}
-          >
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              跨书记忆曲线档案（已追踪 {stats?.memory_total ?? 0} 词）
+          <div className="stack-col seam-top" style={{ paddingTop: 10 }}>
+            <div className="panel-head">
+              跨书记忆曲线档案
+              <span className="panel-count mono">
+                已追踪 {stats?.memory_total ?? 0} 词
+              </span>
             </div>
-            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+            <div className="hint">
               按单词拼写永久保存 SSP-MMC 半衰期与难度，切换词书自动继承；可随时导出备份或在换卡后合并恢复。
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="mem-actions">
               <button
                 type="button"
                 className="btn sm"

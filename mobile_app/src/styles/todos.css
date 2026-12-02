@@ -1,0 +1,356 @@
+/* ==========================================================================
+   Todos view — calendar grid, quick-add disclosure, todo list & empty state.
+   Owned by src/views/TodosView.tsx. Loaded after theme.css.
+   Motion rule for this file: animate transform / opacity / filter only — never
+   width, height, top, left or margin. Layout stays put; the optics move.
+   ========================================================================== */
+
+/* ---------- Calendar toolbar (month stepper + actions) ---------- */
+.cal-toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+  row-gap: 6px;
+}
+
+.cal-nav,
+.cal-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cal-actions {
+  margin-left: auto;
+}
+
+/* slightly tighter pills so 360px keeps the whole toolbar on one line */
+.cal-toolbar .btn.sm {
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.cal-toolbar .btn.sm.icon-only {
+  width: 32px;
+  padding: 0;
+}
+
+.cal-month {
+  min-width: 84px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Calendar grid: month-switch "view" fade ----------
+   The grid is keyed by `${calYear}-${calMonth}`, so a month change remounts it
+   and replays this entrance. Transform/opacity only. */
+.cal-grid {
+  transform-origin: 50% 0;
+  animation: cal-grid-in 0.42s var(--ease-expo) both;
+}
+
+@keyframes cal-grid-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- Calendar selection: re-draw on every new pick ----------
+   The capsule re-scales from its own centre (never touches width/height) and a
+   thin ring blooms outward once, then fades out. */
+.cal-cell.selected {
+  transform-origin: 50% 50%;
+  animation: cal-select-redraw 0.38s var(--ease-expo) backwards;
+}
+
+.cal-cell.selected::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 14px;
+  border: 1px solid rgba(244, 244, 245, 0.55);
+  pointer-events: none;
+  animation: cal-ring-bloom 0.52s var(--ease-expo) both;
+}
+
+@keyframes cal-select-redraw {
+  0% {
+    transform: scale(0.9);
+  }
+  55% {
+    transform: scale(1.075);
+  }
+  100% {
+    transform: scale(1.04);
+  }
+}
+
+@keyframes cal-ring-bloom {
+  from {
+    opacity: 0.7;
+    transform: scale(0.8);
+  }
+  60% {
+    opacity: 0.32;
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.2);
+  }
+}
+
+/* ---------- Selected-day summary strip ---------- */
+.cal-selected-bar {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  animation: todos-rise-in var(--dur-2) var(--ease-expo) both;
+}
+
+.cal-selected-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+.cal-selected-label strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---------- Quick add ---------- */
+.quick-add-row {
+  display: flex;
+  gap: 8px;
+}
+
+.quick-add-toggle {
+  margin-top: 9px;
+  padding: 2px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--dur-2) var(--ease),
+    transform var(--dur-1) var(--ease-expo);
+}
+
+.quick-add-toggle:hover {
+  color: var(--text-sub);
+}
+
+.quick-add-toggle:active {
+  transform: scale(0.97);
+}
+
+/* Disclosure never hard-cuts: it rises + fades in, then stays put. */
+.expand-block {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 10px;
+  transform-origin: 50% 0;
+  animation: todos-expand-in var(--dur-3) var(--ease-expo) both;
+}
+
+@keyframes todos-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-7px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes todos-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- Filter bar ---------- */
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.seg-filters button {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Todo list ---------- */
+.todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Keep the tactile press-scale alive after the entrance: don't pin transform.
+   The row's own dimmed "done" opacity is preserved as the last frame, so the
+   settle never flashes back to full white. */
+.todo-item.stagger-item {
+  animation: todo-item-in 0.46s var(--ease-expo) backwards;
+  animation-delay: calc(var(--i, 0) * 38ms);
+}
+
+.todo-item.done {
+  --todo-item-o: 0.52;
+}
+
+@keyframes todo-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.99);
+  }
+  to {
+    opacity: var(--todo-item-o, 1);
+    transform: none;
+  }
+}
+
+.todo-main {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Strikethrough is switched by class; only colour / opacity / the strike colour
+   transition, so the row never reflows. */
+.todo-title {
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--text);
+  word-break: break-word;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  text-decoration-color: transparent;
+  transition:
+    color var(--dur-2) var(--ease),
+    opacity var(--dur-2) var(--ease),
+    text-decoration-color var(--dur-2) var(--ease);
+}
+
+.todo-title.done {
+  color: var(--text-sub);
+  opacity: 0.86;
+  text-decoration-color: currentColor;
+}
+
+.todo-desc {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+  word-break: break-word;
+}
+
+.todo-meta {
+  margin-top: 6px;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.todo-actions {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+/* ---------- Empty state ---------- */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 34px 20px 30px;
+  text-align: center;
+}
+
+.empty-glyph {
+  width: 46px;
+  height: 46px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-sub);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(96, 165, 250, 0.18), transparent 72%),
+    rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line-strong);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 14px 34px -24px rgba(96, 165, 250, 0.7);
+}
+
+.empty-title {
+  max-width: 24ch;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-sub);
+}
+
+.empty-hint {
+  max-width: 26ch;
+}
+
+/* ---------- Narrow canvas (360px net) safety ---------- */
+@media (max-width: 380px) {
+  .cal-toolbar {
+    gap: 6px;
+    row-gap: 6px;
+  }
+
+  .cal-month {
+    min-width: 74px;
+    font-size: 14px;
+  }
+
+  .cal-selected-bar {
+    flex-wrap: wrap;
+  }
+
+  .cal-selected-label {
+    font-size: 12px;
+  }
+
+  .quick-add-row {
+    gap: 7px;
+  }
+
+  .empty-state {
+    padding: 30px 16px 26px;
+  }
+}

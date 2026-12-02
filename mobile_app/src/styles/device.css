@@ -1,0 +1,271 @@
+/* =====================================================================
+   device view — telemetry optics, tactile controls, WiFi list states
+   Obsidian surfaces; motion limited to transform / opacity / filter.
+   ===================================================================== */
+
+/* ---- Telemetry tiles: layered border + inner highlight + prism seam ---- */
+.metric-tile.tile-glow {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.014));
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 10px 24px -24px rgba(0, 0, 0, 0.95);
+}
+
+.metric-tile.tile-glow::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.34;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+}
+
+.metric-tile .v.tile-on {
+  color: var(--success);
+}
+
+.metric-tile .v.tile-off {
+  color: var(--muted);
+}
+
+/* ---- Word stats tile ---- */
+.word-tile {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  margin-bottom: 10px;
+}
+
+.word-tile .word-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: right;
+}
+
+/* ---- Night mode row + glass switch ---- */
+.night-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.night-copy {
+  min-width: 0;
+}
+
+.night-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+}
+
+.night-copy .hint {
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.night-row .switch {
+  transition:
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
+}
+
+.night-row .switch.on {
+  box-shadow:
+    0 0 0 3px rgba(52, 211, 153, 0.07),
+    0 6px 18px -10px rgba(52, 211, 153, 0.6);
+}
+
+/* ---- Tactile controls: press feedback on every maintenance button ---- */
+.btn.tactile:active:not(:disabled) {
+  transform: scale(0.955);
+  filter: brightness(1.08);
+  transition-duration: 90ms;
+}
+
+/* reboot arming: slow opacity bloom, no layout thrash */
+.btn.danger.armed {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn.danger.armed::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(120% 150% at 50% 130%, rgba(255, 255, 255, 0.55), transparent 62%);
+  opacity: 0.08;
+  pointer-events: none;
+  animation: armed-breathe 1.5s var(--ease-io) infinite;
+}
+
+@keyframes armed-breathe {
+  0%,
+  100% {
+    opacity: 0.06;
+  }
+  50% {
+    opacity: 0.24;
+  }
+}
+
+/* ---- WiFi scanner ---- */
+.wifi-empty {
+  margin: 0 0 10px;
+}
+
+.ap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  margin-bottom: 10px;
+  padding-right: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ap-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.028);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    box-shadow var(--dur-2) var(--ease);
+}
+
+.ap-row:active {
+  transform: scale(0.985);
+  transition-duration: 90ms;
+}
+
+.ap-name {
+  min-width: 0;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ap-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.ap-rssi {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* selected AP: brighter glass + prism seam on the top edge */
+.ap-row.selected {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(244, 244, 245, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 10px 22px -20px rgba(0, 0, 0, 0.95);
+}
+
+.ap-row.selected::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+/* 3-bar RSSI glyph, cold-blue only on the filled steps */
+.ap-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+}
+
+.ap-bars i {
+  display: block;
+  width: 2.5px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ap-bars i:nth-child(1) {
+  height: 4px;
+}
+
+.ap-bars i:nth-child(2) {
+  height: 8px;
+}
+
+.ap-bars i:nth-child(3) {
+  height: 12px;
+}
+
+.ap-bars[data-level='1'] i:nth-child(1),
+.ap-bars[data-level='2'] i:nth-child(-n + 2),
+.ap-bars[data-level='3'] i {
+  background: rgba(96, 165, 250, 0.78);
+}
+
+/* ---- WiFi form ---- */
+.wifi-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wifi-pass-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wifi-pass-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wifi-pass-row .btn {
+  flex: 0 0 auto;
+}

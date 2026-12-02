@@ -1,0 +1,210 @@
+/* =====================================================================
+   ai view — chat optics, staggered bubbles, 1px prism seams
+   Palette stays obsidian: #070709 ground, zinc-white user, cool-blue caret.
+   ===================================================================== */
+
+/* ---- Chat log ---- */
+.chat-log {
+  margin-bottom: 12px;
+}
+
+/* Per-bubble stagger: --i is the message index (capped at 6 in the view).
+   Scoped to the log so the global .bubble animation timing is untouched. */
+.chat-log .bubble {
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+
+/* Assistant: frosted slab with a hairline prism seam on the top edge. */
+.chat-log .bubble.assistant {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(28, 28, 37, 0.92), rgba(17, 17, 23, 0.95));
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  color: var(--text);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 14px 30px -26px rgba(0, 0, 0, 0.9);
+}
+
+.chat-log .bubble.assistant::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-radius: inherit;
+  background: var(--prism-edge);
+  opacity: 0.55;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+}
+
+/* User: keeps the zinc gradient, gains a crisp inner highlight + tighter bloom. */
+.chat-log .bubble.user {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 8px 20px -14px rgba(244, 244, 245, 0.5);
+}
+
+/* ---- Waiting-for-reply bubble: spinner + copy + 1px breathing caret ---- */
+.chat-log .bubble.typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: normal;
+  font-size: 12.5px;
+  color: var(--text-sub);
+  animation-delay: 0ms;
+}
+
+.chat-log .bubble.typing .arc-spinner {
+  color: var(--accent);
+}
+
+.chat-log .bubble.typing .caret {
+  display: block;
+  width: 1px;
+  height: 13px;
+  border-radius: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(96, 165, 250, 0.75);
+  animation: caret-blink 1.1s steps(1) infinite;
+}
+
+/* ---- Empty state ---- */
+.chat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 24px 8px 20px;
+  text-align: center;
+}
+
+.chat-empty-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 5px;
+  border-radius: 13px;
+  color: var(--text);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: halo-breathe 5.2s var(--ease-io) infinite;
+}
+
+.chat-empty-title {
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  color: var(--text-sub);
+}
+
+/* ---- Quick command pills (wrapping row, never widens the page) ---- */
+.quick-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 0 0 10px;
+  padding: 2px 0 0;
+}
+
+.quick-pill {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-sub);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition:
+    transform var(--dur-1) var(--ease-expo),
+    background-color var(--dur-2) var(--ease),
+    border-color var(--dur-2) var(--ease),
+    color var(--dur-2) var(--ease);
+}
+
+.quick-pill:active:not(:disabled) {
+  transform: scale(0.94);
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  transition-duration: 90ms;
+}
+
+.quick-pill:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* desynchronise the sheen sweep so four pills never flash in unison */
+.quick-pill.sheen::after {
+  animation-duration: 5.4s;
+}
+
+.quick-row .quick-pill:nth-child(2)::after {
+  animation-delay: 1.35s;
+}
+
+.quick-row .quick-pill:nth-child(3)::after {
+  animation-delay: 2.7s;
+}
+
+.quick-row .quick-pill:nth-child(4)::after {
+  animation-delay: 4.05s;
+}
+
+/* ---- Composer ---- */
+.ai-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-composer .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-composer .send-btn {
+  flex: 0 0 auto;
+  width: 46px;
+  min-height: 42px;
+  padding: 0;
+}
+
+/* ---- Speak studio ---- */
+.ai-pad-grid {
+  margin-bottom: 2px;
+}
+
+.ai-speak-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ai-speak-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-speak-row .btn {
+  flex: 0 0 auto;
+}

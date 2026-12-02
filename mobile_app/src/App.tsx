@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import {
   SlidersHorizontal,
   CalendarDays,
@@ -23,6 +24,9 @@ import {
   saveProfiles,
 } from './api/device';
 import { DeviceSheet } from './components/DeviceSheet';
+import { PrismSpinner } from './components/PrismSpinner';
+import { IdleEyes } from './components/IdleEyes';
+import type { IdleEyesState } from './components/IdleEyes';
 import { RemoteView } from './views/RemoteView';
 import { TodosView } from './views/TodosView';
 import { WordsView } from './views/WordsView';
@@ -30,6 +34,14 @@ import { AiVoiceView } from './views/AiVoiceView';
 import { DeviceView } from './views/DeviceView';
 
 type TabId = 'remote' | 'todo' | 'words' | 'ai' | 'device';
+
+const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
+  { id: 'remote', label: '遥控', icon: <SlidersHorizontal size={19} strokeWidth={1.8} /> },
+  { id: 'todo', label: '日程', icon: <CalendarDays size={19} strokeWidth={1.8} /> },
+  { id: 'words', label: '词库', icon: <BookOpen size={19} strokeWidth={1.8} /> },
+  { id: 'ai', label: 'AI', icon: <Mic size={19} strokeWidth={1.8} /> },
+  { id: 'device', label: '设备', icon: <Cpu size={19} strokeWidth={1.8} /> },
+];
 
 export default function App() {
   const [profiles, setProfiles] = useState<DeviceProfile[]>(() => loadProfiles());
@@ -84,6 +96,29 @@ export default function App() {
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
+
+  const tabIndex = Math.max(0, TABS.findIndex((t) => t.id === tab));
+
+  const [happyPulse, setHappyPulse] = useState(false);
+
+  // A successful toast makes the badge eyes beam for a moment.
+  useEffect(() => {
+    if (!toast) return;
+    if (toast.kind !== 'ok') {
+      setHappyPulse(false);
+      return;
+    }
+    setHappyPulse(true);
+    const id = window.setTimeout(() => setHappyPulse(false), 1600);
+    return () => window.clearTimeout(id);
+  }, [toast]);
+  // Freeze the canvas behind a modal sheet so the depth transition never
+  // fights with background scrolling.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('sheet-lock', sheetOpen);
+    return () => root.classList.remove('sheet-lock');
+  }, [sheetOpen]);
 
   const reloadTodos = useCallback(async () => {
     const res = await deviceClient.getTodos();
@@ -222,22 +257,31 @@ export default function App() {
           ? { cls: 'warn', text: '连接中' }
           : { cls: 'err', text: '离线' };
 
+  // The header badge mirrors the link state: syncing → circling pupils,
+  // auth → thinking, error → X eyes, and a successful action → a brief beam.
+  const badgeState: IdleEyesState = happyPulse
+    ? 'happy'
+    : linkState === 'ok'
+      ? 'normal'
+      : linkState === 'auth'
+        ? 'thinking'
+        : linkState === 'connecting'
+          ? 'syncing'
+          : 'error';
+
   return (
-    <div className="app-shell">
-      {/* Seamless Edge-to-Edge Frosted Header */}
+    <div className={`app-shell ${sheetOpen ? 'sheet-open' : ''}`}>
+      <div className="app-shell-content">
+        {/* Seamless Edge-to-Edge Frosted Header */}
       <header className="app-header">
         <button
           type="button"
           className="header-device"
           onClick={() => setSheetOpen(true)}
+          aria-label="切换或配置设备"
         >
           <span className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 32 32" width="19" height="19" fill="none">
-              <circle cx="11" cy="16" r="4.3" stroke="#f4f4f5" strokeWidth="2.1" />
-              <circle cx="11.5" cy="16" r="1.4" fill="#f4f4f5" />
-              <circle cx="21" cy="16" r="4.3" stroke="#f4f4f5" strokeWidth="2.1" />
-              <circle cx="21.5" cy="16" r="1.4" fill="#f4f4f5" />
-            </svg>
+            <IdleEyes variant="badge" state={badgeState} />
           </span>
           <div className="header-meta">
             <div className="header-title">
@@ -253,7 +297,11 @@ export default function App() {
           className={`status-pill ${statusMeta.cls}`}
           onClick={() => (linkState === 'ok' ? void syncAll() : setSheetOpen(true))}
         >
-          <span className="dot" />
+          {linkState === 'connecting' ? (
+            <PrismSpinner size={12} strokeWidth={2} />
+          ) : (
+            <span className="dot" />
+          )}
           <span>{statusMeta.text}</span>
         </button>
       </header>
@@ -310,7 +358,8 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'remote' && (
+        <div className="view-scope" key={tab}>
+          {tab === 'remote' && (
           <RemoteView
             control={control}
             focus={focus}
@@ -377,50 +426,31 @@ export default function App() {
             notify={notify}
           />
         )}
+        </div>
       </main>
+      </div>
+
+      <div className="dock-fade" aria-hidden="true" />
 
       {/* Floating Translucent Glass Pill Dock */}
-      <nav className="tabbar" aria-label="主导航">
-        <button
-          type="button"
-          className={tab === 'remote' ? 'active' : ''}
-          onClick={() => setTab('remote')}
-        >
-          <SlidersHorizontal size={19} strokeWidth={1.8} />
-          <span>遥控</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'todo' ? 'active' : ''}
-          onClick={() => setTab('todo')}
-        >
-          <CalendarDays size={19} strokeWidth={1.8} />
-          <span>日程</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'words' ? 'active' : ''}
-          onClick={() => setTab('words')}
-        >
-          <BookOpen size={19} strokeWidth={1.8} />
-          <span>词库</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'ai' ? 'active' : ''}
-          onClick={() => setTab('ai')}
-        >
-          <Mic size={19} strokeWidth={1.8} />
-          <span>AI</span>
-        </button>
-        <button
-          type="button"
-          className={tab === 'device' ? 'active' : ''}
-          onClick={() => setTab('device')}
-        >
-          <Cpu size={19} strokeWidth={1.8} />
-          <span>设备</span>
-        </button>
+      <nav
+        className="tabbar"
+        aria-label="主导航"
+        style={{ '--idx': tabIndex } as CSSProperties}
+      >
+        <span className="tabbar-glider" aria-hidden="true" />
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            className={`tab-btn ${tab === t.id ? 'active' : ''}`}
+            aria-current={tab === t.id ? 'page' : undefined}
+            onClick={() => setTab(t.id)}
+          >
+            {t.icon}
+            <span>{t.label}</span>
+          </button>
+        ))}
       </nav>
 
       {/* Device Profile Switcher Sheet */}
@@ -438,7 +468,15 @@ export default function App() {
         onClose={() => setSheetOpen(false)}
       />
 
-      {toast && <div className={`toast ${toast.kind ?? ''}`}>{toast.msg}</div>}
+      {toast && (
+        <div
+          key={`${toast.msg}-${toast.kind ?? ''}`}
+          className={`toast ${toast.kind ?? ''}`}
+          role="status"
+        >
+          {toast.msg}
+        </div>
+      )}
     </div>
   );
 }
