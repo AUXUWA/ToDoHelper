@@ -141,6 +141,28 @@ static bool s_mem_loaded;
 static word_nb_key_t *s_nb_keys;
 static size_t s_nb_count;
 
+/*
+ * 生词本文件的「读全文 → 改 → 整文件写回」事务锁。
+ *
+ * 为什么不用 s_lock：nb_refresh_index() 在事务结束后要拿 s_lock 重建索引，
+ * 而且查询路径（word_notebook_contains / hydrate_index）也会拿 s_lock。
+ * 如果事务用 s_lock 包住，s_lock 就会在 storage_*（storage 的 s_io_lock）
+ * 之外再被持有，锁序变成 s_lock -> storage；而别处若反序就会死锁。
+ * 这里用一把**独立**的 notebook 锁，锁序固定为
+ *
+ *     s_nb_lock -> (storage 的 s_io_lock)        事务内
+ *     s_nb_lock 释放后 -> s_lock                 重建索引
+ *
+ * 全仓没有任何路径在持有 storage 锁 / s_lock 时去拿 s_nb_lock，
+ * 所以不会形成锁序环。
+ *
+ * 并发来源：page_word 每次点击新建的任务、httpd、AI 工具任务。
+ * 之前全程无锁，两个 upsert 同时「读 → 追加 → 整文件覆盖」会丢掉后写的
+ * 那一条（整文件覆盖），这就是这里要堵的洞。
+ */
+static StaticSemaphore_t s_nb_lock_buf;
+static SemaphoreHandle_t s_nb_lock;
+
 /* Today's session queue */
 static word_queue_slot_t *s_queue;
 static size_t s_queue_len;
@@ -776,7 +798,9 @@ esp_err_t word_notebook_upsert(const word_item_t *item)
     if (!storage_available()) {
         return ESP_ERR_INVALID_STATE;
     }
-    (void)ensure_notebook_exists();
+    if (s_nb_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
     char target_lower[WORD_SPELLING_MAX];
     (void)fnv1a_lower(item->spelling, target_lower, sizeof(target_lower));
@@ -786,20 +810,34 @@ esp_err_t word_notebook_upsert(const word_item_t *item)
         return ESP_FAIL;
     }
 
+    /*
+     * 事务开始：从 ensure_notebook_exists() 到 storage_write_file() 全部在锁内。
+     * 事务里会 malloc（sb 缓冲、行缓冲）：数量小、只阻塞自己，不等待别的
+     * 任务；任何一条失败路径都走 done，文件保持不动。
+     */
+    if (xSemaphoreTake(s_nb_lock, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    (void)ensure_notebook_exists();
+
     sb_t sb;
     sb_init(&sb, 4096);
+    char *line = NULL;
+    word_item_t *cur = NULL;
+    esp_err_t err = ESP_OK;
+
     if (sb.oom) {
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto done;
     }
     sb_append(&sb, "{\"_meta\":true,\"title\":\"我的生词本\",\"lang\":\"en\",\"version\":2}\n");
 
-    char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
-    word_item_t *cur = (word_item_t *)psram_malloc(sizeof(word_item_t));
+    line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
+    cur = (word_item_t *)psram_malloc(sizeof(word_item_t));
     if (line == NULL || cur == NULL) {
-        heap_caps_free(sb.buf);
-        heap_caps_free(line);
-        heap_caps_free(cur);
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto done;
     }
 
     uint32_t next_id = 1;
@@ -834,26 +872,35 @@ esp_err_t word_notebook_upsert(const word_item_t *item)
         }
         fclose(fp);
     }
-    heap_caps_free(line);
 
-    if (!replaced) {
+    if (!replaced && err == ESP_OK) {
         *cur = *item;
         cur->id = next_id++;
         append_item_jsonl(&sb, cur);
     }
-    heap_caps_free(cur);
 
-    if (sb.oom) {
-        heap_caps_free(sb.buf);
-        return ESP_ERR_NO_MEM;
+    if (err == ESP_OK && sb.oom) {
+        err = ESP_ERR_NO_MEM;
+    }
+    if (err == ESP_OK) {
+        err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
     }
 
-    esp_err_t err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
+done:
     heap_caps_free(sb.buf);
+    heap_caps_free(line);
+    heap_caps_free(cur);
+    xSemaphoreGive(s_nb_lock);
+
     if (err != ESP_OK) {
+        /* OOM / 写失败：文件没被动过，调用方可以重试。 */
         return err;
     }
 
+    /*
+     * 索引重建、事件、notify 都放在锁外：它们要拿 s_lock / 事件锁，可能被
+     * 别的任务持有；在事务锁里做只会无谓地拉长临界区。
+     */
     nb_refresh_index();
     (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, NULL, 0);
     (void)sys_notify("word_updated", "{\"reason\":\"notebook\"}");
@@ -872,6 +919,9 @@ esp_err_t word_notebook_remove(const char *spelling)
     if (!storage_available()) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (s_nb_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
     char target_lower[WORD_SPELLING_MAX];
     (void)fnv1a_lower(spelling, target_lower, sizeof(target_lower));
@@ -880,8 +930,15 @@ esp_err_t word_notebook_remove(const char *spelling)
     if (storage_abspath(WORD_NOTEBOOK_FILE, abspath, sizeof(abspath)) != ESP_OK) {
         return ESP_FAIL;
     }
+
+    /* 事务：读全文 → 去掉目标词 → 整文件写回，见 upsert 的锁序说明。 */
+    if (xSemaphoreTake(s_nb_lock, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     FILE *fp = fopen(abspath, "r");
     if (fp == NULL) {
+        xSemaphoreGive(s_nb_lock);
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -889,12 +946,11 @@ esp_err_t word_notebook_remove(const char *spelling)
     sb_init(&sb, 4096);
     char *line = (char *)psram_malloc(WORD_LINE_BUF_SIZE);
     word_item_t *cur = (word_item_t *)psram_malloc(sizeof(word_item_t));
+    esp_err_t err = ESP_OK;
     if (sb.oom || line == NULL || cur == NULL) {
         fclose(fp);
-        heap_caps_free(sb.buf);
-        heap_caps_free(line);
-        heap_caps_free(cur);
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto done;
     }
     sb_append(&sb, "{\"_meta\":true,\"title\":\"我的生词本\",\"lang\":\"en\",\"version\":2}\n");
 
@@ -924,17 +980,23 @@ esp_err_t word_notebook_remove(const char *spelling)
         append_item_jsonl(&sb, cur);
     }
     fclose(fp);
-    heap_caps_free(line);
-    heap_caps_free(cur);
 
-    if (!removed) {
-        heap_caps_free(sb.buf);
-        return ESP_ERR_NOT_FOUND;
+    if (sb.oom) {
+        err = ESP_ERR_NO_MEM;
+    } else if (!removed) {
+        err = ESP_ERR_NOT_FOUND;
+    } else {
+        err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
     }
 
-    esp_err_t err = storage_write_file(WORD_NOTEBOOK_FILE, sb.buf, sb.len);
+done:
     heap_caps_free(sb.buf);
+    heap_caps_free(line);
+    heap_caps_free(cur);
+    xSemaphoreGive(s_nb_lock);
+
     if (err != ESP_OK) {
+        /* OOM / 未找到 / 写失败：文件保持原样。 */
         return err;
     }
 
@@ -1914,6 +1976,10 @@ esp_err_t word_service_init(void)
     }
     s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
     if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_nb_lock = xSemaphoreCreateMutexStatic(&s_nb_lock_buf);
+    if (s_nb_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
 

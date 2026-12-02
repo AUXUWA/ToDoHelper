@@ -43,6 +43,20 @@ static const ui_page_t *const s_pages[] = {
 static lv_obj_t *s_alert_overlay;
 static uint32_t s_alert_todo_id;
 
+/*
+ * Reminders deferred while the standby screen is up (R05).
+ *
+ * The alerts live on lv_layer_top(), which covers every page - including the
+ * black idle face, where nobody would see them and they would survive the next
+ * page switch. They are therefore stashed (one each) and shown when the device
+ * wakes up; see page_change_hook().
+ */
+static bool s_pending_todo_valid;
+static todo_reminder_t s_pending_todo;
+static bool s_pending_focus_valid;
+static focus_completed_t s_pending_focus;
+
+/** Safe when no overlay was ever created (or it was already closed). */
 static void alert_close(void)
 {
     if (s_alert_overlay != NULL) {
@@ -166,18 +180,9 @@ static void alert_add_btn(lv_obj_t *row, const char *text, lv_color_t bg, lv_col
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
 }
 
-static esp_err_t on_todo_due_reminder(int32_t event_id, void *data)
+/** Build the due-reminder card (LVGL task, page not in standby). */
+static esp_err_t show_todo_alert(const todo_reminder_t *rem)
 {
-    (void)event_id;
-    const todo_reminder_t *rem = (const todo_reminder_t *)data;
-    if (rem == NULL) {
-        return ESP_OK;
-    }
-    if (ui_night_mode_is_quiet()) {
-        ui_toast("待办到期：%s", rem->title);
-        return ESP_OK;
-    }
-
     lv_obj_t *row = alert_card_begin("待办到期提醒", rem->title,
                                      "任务已到设定时间，可直接勾选或延后。",
                                      UI_COLOR_WARNING);
@@ -191,14 +196,9 @@ static esp_err_t on_todo_due_reminder(int32_t event_id, void *data)
     return ESP_OK;
 }
 
-static esp_err_t on_focus_completed(int32_t event_id, void *data)
+/** Build the focus-completed card (LVGL task, page not in standby). */
+static esp_err_t show_focus_alert(const focus_completed_t *done)
 {
-    (void)event_id;
-    const focus_completed_t *done = (const focus_completed_t *)data;
-    if (done == NULL) {
-        return ESP_OK;
-    }
-
     char body[128];
     if (done->was_work) {
         snprintf(body, sizeof(body), "已完成 %u 分钟专注（%s），休息一下吧！",
@@ -226,6 +226,45 @@ static esp_err_t on_focus_completed(int32_t event_id, void *data)
     return ESP_OK;
 }
 
+static esp_err_t on_todo_due_reminder(int32_t event_id, void *data)
+{
+    (void)event_id;
+    const todo_reminder_t *rem = (const todo_reminder_t *)data;
+    if (rem == NULL) {
+        return ESP_OK;
+    }
+    if (ui_night_mode_is_quiet()) {
+        ui_toast("待办到期：%s", rem->title);
+        return ESP_OK;
+    }
+
+    /* Standby: stash it instead of drawing an overlay on the black screen. */
+    if (ui_page_current() == UI_PAGE_IDLE_FACE) {
+        s_pending_todo = *rem;
+        s_pending_todo_valid = true;
+        return ESP_OK;
+    }
+
+    return show_todo_alert(rem);
+}
+
+static esp_err_t on_focus_completed(int32_t event_id, void *data)
+{
+    (void)event_id;
+    const focus_completed_t *done = (const focus_completed_t *)data;
+    if (done == NULL) {
+        return ESP_OK;
+    }
+
+    if (ui_page_current() == UI_PAGE_IDLE_FACE) {
+        s_pending_focus = *done;
+        s_pending_focus_valid = true;
+        return ESP_OK;
+    }
+
+    return show_focus_alert(done);
+}
+
 static esp_err_t on_word_card_pushed(int32_t event_id, void *data)
 {
     (void)event_id;
@@ -233,6 +272,42 @@ static esp_err_t on_word_card_pushed(int32_t event_id, void *data)
     th_bsp_report_activity();
     (void)ui_page_switch(UI_PAGE_WORD);
     return ESP_OK;
+}
+
+/**
+ * Page-boundary policy for the global alert overlays (R05).
+ *
+ * The overlay lives on lv_layer_top(), i.e. above *every* page. Two rules:
+ *   1. any page switch closes it, so a reminder can never linger over the page
+ *      the user just navigated to;
+ *   2. reminders that arrived during standby were only stashed - replay them
+ *      once when the device leaves UI_PAGE_IDLE_FACE. Only one card can exist,
+ *      so a second pending item degrades to a toast.
+ *
+ * Called by ui_core from inside page_switch_locked() (LVGL lock held).
+ */
+static void page_change_hook(ui_page_id_t from, ui_page_id_t to)
+{
+    (void)to;
+    alert_close();
+
+    if (from != UI_PAGE_IDLE_FACE) {
+        return;
+    }
+
+    if (s_pending_todo_valid) {
+        s_pending_todo_valid = false;
+        (void)show_todo_alert(&s_pending_todo);
+    }
+    if (s_pending_focus_valid) {
+        s_pending_focus_valid = false;
+        if (s_alert_overlay == NULL) {
+            (void)show_focus_alert(&s_pending_focus);
+        } else {
+            ui_toast("专注完成提醒：%s",
+                     s_pending_focus.was_work ? "该休息一下了" : "可以继续专注了");
+        }
+    }
 }
 
 esp_err_t ui_pages_init(void)
@@ -246,6 +321,7 @@ esp_err_t ui_pages_init(void)
 
     esp_err_t err = ui_page_register(table, count);
     if (err == ESP_OK) {
+        (void)ui_core_set_page_change_hook(page_change_hook);
         (void)ui_event_subscribe(TODO_EVENT, TODO_EVENT_DUE_REMINDER,
                                  sizeof(todo_reminder_t), on_todo_due_reminder);
         (void)ui_event_subscribe(FOCUS_EVENT, FOCUS_EVENT_COMPLETED,

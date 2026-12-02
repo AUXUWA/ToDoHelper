@@ -142,6 +142,26 @@ static int s_gate_weather_hum = -1;
 static char s_gate_weather_city[32];
 static char s_gate_weather_cond[32];
 
+/*
+ * Greeting line / live focus badge fingerprint.
+ *
+ * The badge overwrites the greeting, and only its minute field / state / phase
+ * is visible, so it must not be redrawn on the 1 Hz tick of the focus timer.
+ * Keeping this separate from s_gate_* is what lets home_refresh() stop treating
+ * "focus is running" as "the whole dashboard is dirty" (R06).
+ */
+typedef struct {
+    bool valid;
+    bool synced;
+    int hour;                /* local hour, or -1 when the clock is not synced */
+    bool focus_active;
+    focus_state_t state;
+    focus_phase_t phase;
+    uint32_t rem_min;
+} greeting_fingerprint_t;
+
+static greeting_fingerprint_t s_greet_fp;
+
 /* ------------------------------------------------------------------------- */
 /* Cached LVGL setters                                                       */
 /* ------------------------------------------------------------------------- */
@@ -546,30 +566,84 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
     label_set_text_cached(s_cal_card.sub, sub_text);
 }
 
+/**
+ * Greeting line + live focus badge, dirty-checked on its own.
+ *
+ * Called once per tick (before the dashboard gate), but it only writes when the
+ * visible content changes: focus minute / state / phase, the local hour, or the
+ * clock sync state. A running focus timer therefore updates one label once a
+ * minute instead of forcing a full hero/weather repaint every second.
+ */
+static void greeting_render(bool synced, const struct tm *tm_ptr)
+{
+    if (s_greeting_label == NULL) {
+        return;
+    }
+
+    focus_snapshot_t fsnap;
+    const bool focus_active = (focus_get_snapshot(&fsnap) == ESP_OK &&
+                               fsnap.state != FOCUS_STATE_IDLE);
+    const int hour = (synced && tm_ptr != NULL) ? tm_ptr->tm_hour : -1;
+    /* Minute granularity on purpose: the badge is only rewritten when this
+     * value changes, so it must not print a seconds field (R06). */
+    const uint32_t rem_min = focus_active ? (fsnap.remaining_sec / 60u) : 0;
+    const focus_state_t state = focus_active ? fsnap.state : FOCUS_STATE_IDLE;
+    const focus_phase_t phase = focus_active ? fsnap.phase : FOCUS_PHASE_WORK;
+
+    if (s_greet_fp.valid && s_greet_fp.synced == synced && s_greet_fp.hour == hour &&
+        s_greet_fp.focus_active == focus_active && s_greet_fp.state == state &&
+        s_greet_fp.phase == phase && s_greet_fp.rem_min == rem_min) {
+        return;
+    }
+    s_greet_fp.valid = true;
+    s_greet_fp.synced = synced;
+    s_greet_fp.hour = hour;
+    s_greet_fp.focus_active = focus_active;
+    s_greet_fp.state = state;
+    s_greet_fp.phase = phase;
+    s_greet_fp.rem_min = rem_min;
+
+    if (focus_active) {
+        char fbuf[48];
+        const char *ftag = (state == FOCUS_STATE_PAUSED) ? "专注暂停"
+                           : (phase == FOCUS_PHASE_BREAK ? "短休息" : "专注中");
+        snprintf(fbuf, sizeof(fbuf), "%s · %u 分钟", ftag, (unsigned)rem_min);
+        label_set_text_cached(s_greeting_label, fbuf);
+        label_set_color_cached(s_greeting_label,
+                               (phase == FOCUS_PHASE_BREAK) ? UI_COLOR_SUCCESS : UI_COLOR_ACCENT);
+        return;
+    }
+
+    if (hour < 0) {
+        label_set_text_cached(s_greeting_label, "ToDoHelper · 桌面助手");
+        label_set_color_cached(s_greeting_label, UI_COLOR_TEXT_MUTED);
+        return;
+    }
+
+    const char *greet = "你好";
+    if (hour >= 5 && hour < 11) {
+        greet = "早上好";
+    } else if (hour >= 11 && hour < 14) {
+        greet = "中午好";
+    } else if (hour >= 14 && hour < 18) {
+        greet = "下午好";
+    } else if (hour >= 18 && hour < 23) {
+        greet = "晚上好";
+    } else {
+        greet = "夜深了";
+    }
+    label_set_text_cached(s_greeting_label, greet);
+    label_set_color_cached(s_greeting_label, UI_COLOR_TEXT_MUTED);
+}
+
 static void hero_and_weather_render(const sys_status_t *st, bool synced, const struct tm *tm_ptr)
 {
-    /* Clock + greeting + date */
+    /* Clock + date. The greeting line is owned by greeting_render(). */
     if (!synced || tm_ptr == NULL) {
-        label_set_text_cached(s_greeting_label, "ToDoHelper · 桌面助手");
         label_set_text_cached(s_clock_label, "--:--");
         label_set_color_cached(s_clock_label, UI_COLOR_TEXT_MUTED);
         label_set_text_cached(s_date_label, "等待网络校时");
     } else {
-        const char *greet = "你好";
-        if (tm_ptr->tm_hour >= 5 && tm_ptr->tm_hour < 11) {
-            greet = "早上好";
-        } else if (tm_ptr->tm_hour >= 11 && tm_ptr->tm_hour < 14) {
-            greet = "中午好";
-        } else if (tm_ptr->tm_hour >= 14 && tm_ptr->tm_hour < 18) {
-            greet = "下午好";
-        } else if (tm_ptr->tm_hour >= 18 && tm_ptr->tm_hour < 23) {
-            greet = "晚上好";
-        } else {
-            greet = "夜深了";
-        }
-        label_set_text_cached(s_greeting_label, greet);
-        label_set_color_cached(s_greeting_label, UI_COLOR_TEXT_MUTED);
-
         char clk[16];
         snprintf(clk, sizeof(clk), "%02d:%02d", tm_ptr->tm_hour, tm_ptr->tm_min);
         label_set_text_cached(s_clock_label, clk);
@@ -583,20 +657,6 @@ static void hero_and_weather_render(const sys_status_t *st, bool synced, const s
         snprintf(dstr, sizeof(dstr), "%04d 年 %02d 月 %02d 日 · 星期%s",
                  tm_ptr->tm_year + 1900, tm_ptr->tm_mon + 1, tm_ptr->tm_mday, wd);
         label_set_text_cached(s_date_label, dstr);
-    }
-
-    /* Live Focus timer badge overrides greeting line when active. */
-    focus_snapshot_t fsnap;
-    if (focus_get_snapshot(&fsnap) == ESP_OK && fsnap.state != FOCUS_STATE_IDLE) {
-        char fbuf[48];
-        const char *ftag = (fsnap.state == FOCUS_STATE_PAUSED) ? "专注暂停"
-                           : (fsnap.phase == FOCUS_PHASE_BREAK ? "短休息" : "专注中");
-        snprintf(fbuf, sizeof(fbuf), "%s · %02u:%02u", ftag,
-                 (unsigned)(fsnap.remaining_sec / 60),
-                 (unsigned)(fsnap.remaining_sec % 60));
-        label_set_text_cached(s_greeting_label, fbuf);
-        label_set_color_cached(s_greeting_label,
-                               fsnap.phase == FOCUS_PHASE_BREAK ? UI_COLOR_SUCCESS : UI_COLOR_ACCENT);
     }
 
     /* Weather Bento card */
@@ -665,10 +725,17 @@ static void home_refresh(void)
     const int wifi_state = st.wifi_connected ? 2 : (st.wifi_connecting ? 1 : 0);
     const int temp_x10 = st.weather_valid ? (int)lroundf(st.weather_temp * 10.0f) : -9999;
 
+    /*
+     * The greeting / focus badge has its own dirty check and is deliberately
+     * *not* part of the gate below: while a focus session runs it changes at
+     * most once a minute, and it must still be refreshed on every tick so a
+     * pause/resume shows up immediately instead of at the next minute boundary.
+     */
+    greeting_render(synced, have_tm ? &tm_local : NULL);
+
     s_refresh_count++;
     const bool ai_due = (s_refresh_count - s_ai_data_tick) >= HOME_AI_POLL_TICKS;
-    const bool focus_running = focus_is_active();
-    if (s_gate_valid && !s_cards_dirty && !ai_due && !focus_running && version == s_gate_version &&
+    if (s_gate_valid && !s_cards_dirty && !ai_due && version == s_gate_version &&
         st.todo_total == s_gate_total && st.todo_pending == s_gate_pending &&
         storage == s_gate_storage && synced == s_gate_synced &&
         clock_key == s_gate_clock && day_key == s_gate_day &&
@@ -1216,6 +1283,10 @@ static esp_err_t build_utility_column(lv_obj_t *parent)
 
 static esp_err_t home_create(lv_obj_t *parent)
 {
+    /* Fresh labels: force the greeting/badge dirty check to render once even if
+     * the page container is built again (page cache eviction / rebuild). */
+    s_greet_fp.valid = false;
+
     /* Exact zero-scroll 800x436 Bento canvas (pad 14 hor / 12 ver -> 772x412). */
     lv_obj_set_style_pad_hor(parent, UI_PAGE_PAD, 0);
     lv_obj_set_style_pad_ver(parent, BENTO_GAP, 0);

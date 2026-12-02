@@ -79,6 +79,27 @@ static StaticSemaphore_t s_lock_buf;
 static SemaphoreHandle_t s_lock;
 
 /*
+ * 双通道会话闸门（R13）。
+ *
+ * ai_service_chat() 跑在 HTTP worker 任务里，ai_service_chat_stream() 跑在
+ * UI 的 th_ai 任务里（还有 ai_task 直接调用它）。两者共享 s_abort、对话
+ * 历史、s_last_reply 和「当前状态」：
+ *   - 一方的 abort 会把另一方的请求打断；
+ *   - history 里两轮 user/assistant 会交错，模型看到的是错乱上下文；
+ *   - s_last_reply 后写的覆盖先写的。
+ *
+ * 用一把独立于 s_lock 的**会话锁**做单飞闸门：入口 xSemaphoreTake(…, 0)，
+ * 拿不到立即返回 ESP_ERR_INVALID_STATE，绝不排队（HTTP 与 UI 都不该为一个
+ * 已经失败的请求无限等待）。用独立的锁是因为 s_lock 在会话内部还会被
+ * 多次短暂持有（读写 s_last_reply、按键缓存），用它当闸门会拉长临界区，
+ * 也会和 ai_service_save_history() 等路径形成竞争。
+ *
+ * 锁序：s_session_lock（整轮会话）-> s_lock（瞬时）。没有反向路径。
+ */
+static StaticSemaphore_t s_session_buf;
+static SemaphoreHandle_t s_session_lock;
+
+/*
  * 「是否已配置 API Key」缓存。
  *
  * 首页的状态卡每 5 秒调一次 ai_service_has_api_key()，而这个调用跑在**持有
@@ -921,15 +942,26 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     }
     reply[0] = '\0';
 
+    /* 单飞闸门：另一条通道（UI 的流式会话）正在跑，就立刻拒绝，不排队。 */
+    if (s_session_lock == NULL || xSemaphoreTake(s_session_lock, 0) != pdTRUE) {
+        SYS_LOGW(TAG, "chat rejected: another AI session is already running");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
+    char *answer = NULL;
+
     sys_status_t st;
     if (sys_status_get(&st) == ESP_OK && !st.online && !st.wifi_connected) {
         /* Requirement FR7: offline must be an explicit, contained state. */
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_INVALID_STATE;
+        err = ESP_ERR_INVALID_STATE;
+        goto done;
     }
     if (!ai_service_has_api_key()) {
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_NOT_FOUND;
+        err = ESP_ERR_NOT_FOUND;
+        goto done;
     }
 
     set_state(AI_STATE_THINKING);
@@ -938,12 +970,12 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     char *body = build_request_json_ex(false, true, NULL);
     if (body == NULL) {
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto done;
     }
 
-    char *answer = NULL;
     ai_tool_batch_t batch = { 0 };
-    esp_err_t err = ai_perform(body, false, NULL, NULL, &answer, &batch);
+    err = ai_perform(body, false, NULL, NULL, &answer, &batch);
     cJSON_free(body);
 
     if (err == ESP_OK && batch.count > 0) {
@@ -955,7 +987,8 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
         cJSON_Delete(extra);
         if (body2 == NULL) {
             set_state(AI_STATE_ERROR);
-            return ESP_ERR_NO_MEM;
+            err = ESP_ERR_NO_MEM;
+            goto done;
         }
         err = ai_perform(body2, false, NULL, NULL, &answer, NULL);
         cJSON_free(body2);
@@ -965,9 +998,14 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
 
     if (err != ESP_OK || answer == NULL) {
         free(answer);
+        answer = NULL;
         set_state(AI_STATE_ERROR);
+        /* 事件里的 err 保持原有语义（err 可能是 ESP_OK，表示「没有答案」）。 */
         (void)sys_event_post_to(AI_EVENT, AI_EVENT_ERROR, &err, sizeof(err));
-        return (err != ESP_OK) ? err : ESP_ERR_INVALID_RESPONSE;
+        if (err == ESP_OK) {
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
+        goto done;
     }
 
     strlcpy(reply, answer, len);
@@ -977,6 +1015,7 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     strlcpy(s_last_reply, answer, sizeof(s_last_reply));
     xSemaphoreGive(s_lock);
     free(answer);
+    answer = NULL;
 
     set_state(AI_STATE_SPEAKING);
     (void)sys_event_post_to(AI_EVENT, AI_EVENT_REPLY_DONE, NULL, 0);
@@ -985,7 +1024,12 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     }
 
     set_state(AI_STATE_IDLE);
-    return ESP_OK;
+    err = ESP_OK;
+
+done:
+    /* 唯一收尾点：所有 return 都经过这里，会话锁只释放一次。 */
+    xSemaphoreGive(s_session_lock);
+    return err;
 }
 
 esp_err_t ai_service_chat_stream(const char *text,
@@ -996,30 +1040,43 @@ esp_err_t ai_service_chat_stream(const char *text,
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* 单飞闸门：HTTP 侧的非流式会话正在跑，就立刻拒绝，不排队。 */
+    if (s_session_lock == NULL || xSemaphoreTake(s_session_lock, 0) != pdTRUE) {
+        SYS_LOGW(TAG, "stream rejected: another AI session is already running");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
+    char *body = NULL;
+    char *answer = NULL;
+    ai_tool_batch_t batch = { 0 };
+
     sys_status_t st;
     if (sys_status_get(&st) == ESP_OK && !st.online && !st.wifi_connected) {
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_INVALID_STATE;
+        err = ESP_ERR_INVALID_STATE;
+        goto done;
     }
     if (!ai_service_has_api_key()) {
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_NOT_FOUND;
+        err = ESP_ERR_NOT_FOUND;
+        goto done;
     }
 
     set_state(AI_STATE_THINKING);
     history_append("user", text);
 
-    char *body = build_request_json_ex(true, true, NULL);
+    body = build_request_json_ex(true, true, NULL);
     if (body == NULL) {
         set_state(AI_STATE_ERROR);
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto done;
     }
 
-    char *answer = NULL;
-    ai_tool_batch_t batch = { 0 };
     set_state(AI_STATE_SPEAKING);
-    esp_err_t err = ai_perform(body, true, on_chunk, arg, &answer, &batch);
+    err = ai_perform(body, true, on_chunk, arg, &answer, &batch);
     cJSON_free(body);
+    body = NULL;
 
     if (err == ESP_OK && batch.count > 0) {
         free(answer);
@@ -1031,7 +1088,8 @@ esp_err_t ai_service_chat_stream(const char *text,
         cJSON_Delete(extra);
         if (body2 == NULL) {
             set_state(AI_STATE_ERROR);
-            return ESP_ERR_NO_MEM;
+            err = ESP_ERR_NO_MEM;
+            goto done;
         }
         set_state(AI_STATE_SPEAKING);
         err = ai_perform(body2, true, on_chunk, arg, &answer, NULL);
@@ -1043,7 +1101,7 @@ esp_err_t ai_service_chat_stream(const char *text,
     if (err != ESP_OK) {
         set_state(AI_STATE_ERROR);
         (void)sys_event_post_to(AI_EVENT, AI_EVENT_ERROR, &err, sizeof(err));
-        return err;
+        goto done;
     }
 
     if (answer != NULL) {
@@ -1052,6 +1110,7 @@ esp_err_t ai_service_chat_stream(const char *text,
         strlcpy(s_last_reply, answer, sizeof(s_last_reply));
         xSemaphoreGive(s_lock);
         free(answer);
+        answer = NULL;
     }
 
     (void)sys_event_post_to(AI_EVENT, AI_EVENT_REPLY_DONE, NULL, 0);
@@ -1060,7 +1119,12 @@ esp_err_t ai_service_chat_stream(const char *text,
     }
 
     set_state(AI_STATE_IDLE);
-    return ESP_OK;
+    err = ESP_OK;
+
+done:
+    /* 唯一收尾点：所有 return 都经过这里，会话锁只释放一次。 */
+    xSemaphoreGive(s_session_lock);
+    return err;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1375,6 +1439,10 @@ esp_err_t ai_service_init(void)
 
     s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
     if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_session_lock = xSemaphoreCreateMutexStatic(&s_session_buf);
+    if (s_session_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
 

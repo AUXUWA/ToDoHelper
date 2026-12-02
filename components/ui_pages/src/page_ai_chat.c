@@ -948,7 +948,9 @@ static esp_err_t ai_chat_create(lv_obj_t *parent)
     render_state();
 
     (void)ui_event_bind(AI_EVENT, AI_EVENT_STATE_CHANGED, UI_PAGE_AI_CHAT, sizeof(ai_state_t));
-    (void)ui_event_bind(AI_EVENT, AI_EVENT_REPLY_CHUNK, UI_PAGE_AI_CHAT, AI_MESSAGE_MAX);
+    /* 流式文本是 NUL 结尾字符串：用 _str 版本，按实际长度拷贝，
+     * 不再把 1 KB 的声明容量当成实际长度（R03）。 */
+    (void)ui_event_bind_str(AI_EVENT, AI_EVENT_REPLY_CHUNK, UI_PAGE_AI_CHAT, AI_MESSAGE_MAX);
     (void)ui_event_bind(AI_EVENT, AI_EVENT_REPLY_DONE, UI_PAGE_AI_CHAT, 0);
     (void)ui_event_bind(AI_EVENT, AI_EVENT_ERROR, UI_PAGE_AI_CHAT, sizeof(esp_err_t));
 
@@ -956,8 +958,9 @@ static esp_err_t ai_chat_create(lv_obj_t *parent)
      * 绑到同一个页面的 on_event 上会分不清。 */
     (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_RECORD_DONE,
                              sizeof(voice_recording_t), voice_event_cb);
-    (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_ASR_DONE, VOICE_TEXT_MAX,
-                             voice_event_cb);
+    /* 识别结果同样是 NUL 结尾字符串，按实际长度拷贝（R03）。 */
+    (void)ui_event_subscribe_str(VOICE_EVENT, VOICE_EVENT_ASR_DONE, VOICE_TEXT_MAX,
+                                 voice_event_cb);
     (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_PLAY_DONE, sizeof(esp_err_t),
                              voice_event_cb);
     /* 本地关键词唤醒（v2.0.0）：订阅是全局的（不随页面隐藏失效），所以

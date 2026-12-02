@@ -24,6 +24,8 @@
 #include "voice_service.h"
 #include "word_service.h"
 
+static const char *TAG = "page_word";
+
 static lv_obj_t *s_parent;
 static lv_obj_t *s_book_btn;
 static lv_obj_t *s_book_btn_label;
@@ -40,6 +42,94 @@ static EXT_RAM_BSS_ATTR word_item_t s_word;
 static bool s_have_word;
 static bool s_revealed;
 static bool s_is_pushed;
+
+static void render_card(void);
+
+/*
+ * Card fetching moved off the LVGL task (R04).
+ *
+ * word_next() may take the slow path of word_service (fopen/fseek/fread/cJSON
+ * in hydrate_index()), which used to run inside button callbacks - i.e. with
+ * the LVGL lock held, freezing rendering for the whole SD read.
+ *
+ * A single resident worker owns the cursor: the UI only raises a request,
+ * the worker calls word_next() into s_pending_card, and the result is handed
+ * back to the LVGL task through ui_run_async(). s_next_busy coalesces repeated
+ * clicks so the cursor advances exactly once per visible card.
+ */
+static EXT_RAM_BSS_ATTR word_item_t s_pending_card;
+static bool s_next_busy;
+static TaskHandle_t s_next_task;
+
+static void apply_pending_card(void *arg);
+static void show_load_error(void *arg);
+
+/** Resident worker: no LVGL call, SD I/O stays here. */
+static void word_next_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const bool ok = (word_next(&s_pending_card) == ESP_OK);
+        (void)ui_run_async(ok ? apply_pending_card : show_load_error, NULL);
+    }
+}
+
+/** Create the worker exactly once (page rebuilds must not spawn a second one). */
+static bool next_task_ensure(void)
+{
+    if (s_next_task != NULL) {
+        return true;
+    }
+    if (xTaskCreate(word_next_worker, "th_word_next", 4096, NULL, 3, &s_next_task) != pdPASS) {
+        s_next_task = NULL;
+        SYS_LOGE(TAG, "word_next worker create failed");
+        return false;
+    }
+    return true;
+}
+
+/** Runs in the LVGL task (button callback / event handler): only a notify. */
+static void request_next_card(void)
+{
+    if (s_next_busy) {
+        return;
+    }
+    if (!next_task_ensure()) {
+        ui_toast("读取词卡失败，请检查存储");
+        return;
+    }
+    s_next_busy = true;
+    (void)xTaskNotifyGive(s_next_task);
+}
+
+/** Runs in the LVGL task: adopt the card the worker fetched. */
+static void apply_pending_card(void *arg)
+{
+    (void)arg;
+
+    s_word = s_pending_card;
+    s_have_word = true;
+    s_revealed = false;
+    s_is_pushed = false;
+
+    /* Hidden page: keep the state, render when on_show() runs. */
+    if (ui_page_current() == UI_PAGE_WORD) {
+        render_card();
+    }
+    s_next_busy = false;
+}
+
+/** Runs in the LVGL task: keep the current card, tell the user. */
+static void show_load_error(void *arg)
+{
+    (void)arg;
+    s_next_busy = false;
+    if (ui_page_current() != UI_PAGE_WORD) {
+        return;
+    }
+    ui_toast("读取词卡失败，请检查存储");
+}
 
 /* ------------------------------------------------------------------------ */
 /* Rendering                                                                 */
@@ -171,19 +261,6 @@ static void render_card(void)
     }
 }
 
-static void load_next_card(void)
-{
-    s_is_pushed = false;
-    if (word_next(&s_word) == ESP_OK) {
-        s_have_word = true;
-        s_revealed = false;
-    } else {
-        s_have_word = false;
-        s_revealed = false;
-    }
-    render_card();
-}
-
 static bool apply_pushed_card_if_any(void)
 {
     bool speak = false;
@@ -279,7 +356,7 @@ static void card_clicked_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_have_word) {
-        load_next_card();
+        request_next_card();
         return;
     }
     if (!s_revealed) {
@@ -290,7 +367,9 @@ static void card_clicked_cb(lv_event_t *e)
 
 static void grade_clicked_cb(lv_event_t *e)
 {
-    if (!s_have_word) {
+    /* Ignore a second tap while the next card is being fetched: the current
+     * card is still on screen, so an unguarded tap would grade it twice. */
+    if (!s_have_word || s_next_busy) {
         return;
     }
     const word_review_result_t grade =
@@ -301,7 +380,7 @@ static void grade_clicked_cb(lv_event_t *e)
     } else {
         (void)word_review(s_word.id, grade);
     }
-    load_next_card();
+    request_next_card();
 }
 
 static void speak_clicked_cb(lv_event_t *e)
@@ -351,7 +430,7 @@ static void restart_clicked_cb(lv_event_t *e)
 {
     (void)e;
     (void)word_restart_queue();
-    load_next_card();
+    request_next_card();
     ui_toast("已重新开始今日队列");
 }
 
@@ -362,20 +441,29 @@ static void restart_clicked_cb(lv_event_t *e)
 static esp_err_t on_word_event(int32_t event_id, void *data)
 {
     (void)data;
+    const bool visible = (ui_page_current() == UI_PAGE_WORD);
+
     if (event_id == WORD_EVENT_CARD_PUSHED) {
         (void)apply_pushed_card_if_any();
     } else if (event_id == WORD_EVENT_LOADED) {
-        if (!apply_pushed_card_if_any()) {
-            load_next_card();
+        /* 页面绑定的 LOADED：隐藏时由 ui_core 延迟重放（show 之后才会走到
+         * 这里），因此这里只在可见时推进游标——取卡本身交给 worker。 */
+        if (visible && !apply_pushed_card_if_any()) {
+            request_next_card();
         }
     } else if (event_id == WORD_EVENT_BOOK_LOADING || event_id == WORD_EVENT_LOAD_FAILED) {
         s_have_word = false;
-        render_card();
+        s_revealed = false;
+        if (visible) {
+            render_card();
+        }
     } else if (event_id == WORD_EVENT_BOOKS_CHANGED) {
         if (s_have_word) {
             s_word.in_notebook = word_notebook_contains(s_word.spelling);
         }
-        render_card();
+        if (visible) {
+            render_card();
+        }
     }
     return ESP_OK;
 }
@@ -536,7 +624,18 @@ static esp_err_t word_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_stats_label, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(s_stats_label, UI_COLOR_TEXT_MUTED, 0);
 
-    (void)ui_event_subscribe(WORD_EVENT, ESP_EVENT_ANY_ID, 0, on_word_event);
+    /*
+     * LOADED is a pure "the queue is ready, fetch the next card" repaint
+     * trigger: bind it to the page so a hidden page only gets it replayed on
+     * show (page_defer_repaint / page_replay_deferred) instead of advancing the
+     * cursor behind the user's back. The other ids keep the plain subscription
+     * they had through the old ANY_ID binding.
+     */
+    (void)ui_event_bind(WORD_EVENT, WORD_EVENT_LOADED, UI_PAGE_WORD, 0);
+    (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_CARD_PUSHED, 0, on_word_event);
+    (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_BOOK_LOADING, 0, on_word_event);
+    (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_LOAD_FAILED, 0, on_word_event);
+    (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, 0, on_word_event);
     return ESP_OK;
 }
 
@@ -549,7 +648,7 @@ static esp_err_t word_on_show(void)
         return ESP_OK;
     }
     if (!s_have_word && word_book_state() == WORD_BOOK_READY) {
-        load_next_card();
+        request_next_card();
     } else {
         if (s_have_word) {
             s_word.in_notebook = word_notebook_contains(s_word.spelling);

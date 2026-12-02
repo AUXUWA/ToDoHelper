@@ -61,6 +61,7 @@
 #include "ai_service.h"
 #include "calendar_service.h"
 #include "http_router.h"
+#include "sync_server.h"
 #include "sys_keys.h"
 #include "sys_status.h"
 #include "sys_utils.h"
@@ -1676,6 +1677,27 @@ static void dbg_exec(char *line, dbg_out_t *out)
  */
 static esp_err_t exec_common(httpd_req_t *req, const char *cmd)
 {
+    /*
+     * Fail closed when no access token is configured.
+     *
+     * The shell can reboot the board, move the UI and read the HTTP token back
+     * out, and it is the one endpoint that is marked "always auth required"
+     * even while the rest of the device is open. But "auth required" against an
+     * empty token means any LAN client gets in - so before running anything,
+     * demand that a real token exists. No command runs and no output (not even
+     * a version number, which would fingerprint the firmware) is produced.
+     *
+     * This does NOT change the LAN-wide policy: ordinary routes stay open
+     * without a token, that decision lives in sync_server_check_auth().
+     */
+    if (!sync_server_auth_required()) {
+        SYS_LOGW(TAG, "debug exec refused: no access token configured");
+        return http_reply_json(req, 403,
+                               "debug shell requires an access token; "
+                               "configure one in the device settings first",
+                               "null");
+    }
+
     dbg_out_t out = { 0 };
     if (cmd == NULL || cmd[0] == '\0') {
         out_printf(&out, "no command; try 'help'\n");

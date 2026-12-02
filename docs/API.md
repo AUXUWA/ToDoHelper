@@ -208,7 +208,7 @@ idf.py -p COM34 flash monitor
 | 挂载 | `esp_err_t http_router_attach(httpd_handle_t server);` | 注册 `/*` + `HTTP_ANY` catch-all；已挂过返回 `ESP_OK` |
 | 查询 | `size_t http_router_count(void);` | 已注册路由数（`/api/v1/device/status` 的 `routes`） |
 | 鉴权 | `void http_router_set_auth_check(http_auth_check_t check);` | 由 `sync_server` 安装 |
-| 鉴权 | `bool http_router_check_auth(httpd_req_t *req);` | 未装 hook 时 **fail-open** 返回 `true` |
+| 鉴权 | `bool http_router_check_auth(httpd_req_t *req);` | 未装 hook 时 **fail-closed** 返回 `false`（本轮整改起，2026-12） |
 | 响应 | `esp_err_t http_reply_json(httpd_req_t *req, int status, const char *msg, const char *data_json);` | 统一信封；`200/201` → `code:0`，其余 `code=status`；`data_json==NULL` → `null` |
 | 响应 | `esp_err_t http_reply_ok(httpd_req_t *req, const char *data_json);` | 200 + `code:0` + `msg:"ok"` |
 | 响应 | `esp_err_t http_reply_err(httpd_req_t *req, int status, const char *msg);` | `data:null` |
@@ -1501,8 +1501,8 @@ POST /api/v1/ota/reboot                             → 200 {"ok":true,"state":"
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/api/v1/debug/exec?cmd=<命令>` | **强制** | 跑一条命令，返回纯文本输出 |
-| POST | `/api/v1/debug/exec` | **强制** | body `{"cmd":"..."}`（或直接一行原文）；返回 `{"out":"..."}` |
+| GET | `/api/v1/debug/exec?cmd=<命令>` | **强制 + 必须已配令牌** | 跑一条命令，返回纯文本输出；未配令牌 → 403 |
+| POST | `/api/v1/debug/exec` | **强制 + 必须已配令牌** | body `{"cmd":"..."}`（或直接一行原文）；返回 `{"out":"..."}`；未配令牌 → 403 |
 
 * **强制鉴权**：这条路由能重启设备、动界面，所以即使全局没开鉴权也要令牌。
 * 命令表见 `components/debug_shell/src/debug_shell.c` 的 `cmd_help()`
@@ -1547,12 +1547,12 @@ POST /api/v1/ota/reboot                             → 200 {"ok":true,"state":"
 | 存储 | NVS 键 `auth_token`（明文，局域网内传输；**不提供 HTTPS**） |
 | 默认状态 | 未设置 token 时 `auth_enabled=false`：局域网内大多接口可无鉴权访问（便于电脑端直接改待办） |
 | 开启方式 | `POST /api/v1/device/auth` body `{"token":"..."}`；长度 >63 → `ESP_ERR_INVALID_ARG`（500）；空串/`null` 则删除键并关闭鉴权。**设备没设令牌时这个接口不需要旧令牌**（否则「设置第一个令牌」这条路会被自己堵死）；设备已经有令牌时，这个请求自己要带**当前**令牌 |
-| **模型一：没设令牌** | `auth_enabled=false` → **所有路由都不校验**（局域网默认）。这是设备出厂与常用的状态，也让「写第一个令牌」「配 AI Key」「用调试 shell」这三条路走得通 |
+| **模型一：没设令牌** | `auth_enabled=false` → **普通路由都不校验**（局域网默认）。这是设备出厂与常用的状态，也让「写第一个令牌」「配 AI Key」这两条路走得通。**调试 shell 例外**：`/api/v1/debug/exec` 要求 NVS 里已存在非空令牌，否则一律 **403**（本轮整改起，防止未配令牌的机器被 LAN 内任意主机拿到 shell） |
 | **模型二：设了令牌** | **所有路由都要带 token，包括 GET**。`POST`/`PUT`/`PATCH`/`DELETE` 由 `is_write_method()` 强制过 hook；**只读路由**由 `http_router_require_auth()` 标记后同样过 hook：<br>`GET /api/v1/todos`、`GET /api/v1/todos/*`（含 `{id}`、`export`）、`GET /api/v1/ai/history` |
 | 标记时机 | 路由由各组件在 `init()` 里注册，而 `require_auth()` 只能在**注册之后**调用；因此 `sync_server` 在**服务器启动时**与 **`SYS_EVENT_READY`（所有模块初始化完毕）**各标记一次 |
 | 令牌缓存 | token 在内存里缓存（`s_auth_token`），设置/清除时刷新；**不再每个请求都读一遍 NVS**（那会让 httpd 任务排在 flash 写后面）。令牌本身**不写日志**、不通过任何接口回读 |
 | 失败关闭 | 缓存里的令牌放不下（只可能发生在有人绕过本组件直接改 NVS 时）→ **鉴权按开启处理**，宁可谁也进不来，也不把设备敞开 |
-| hook 缺失 | `http_router_check_auth()` **fail-open 返回 `true`**（只在没装 `sync_server` 的测试环境出现） |
+| hook 缺失 | `http_router_check_auth()` **fail-closed 返回 `false`**（本轮整改起；正常启动时 `sync_server` 在 `httpd_start()` 之前安装 hook，不会走到这里） |
 | 失败响应 | HTTP **401** + `{"code":401,"msg":"unauthorized","data":null}`；同时发 `SYNC_EVENT_AUTH_FAILED`（payload = 路径）并打 `TH:sync: auth failed for <path>` |
 | 真机实测 | 2026-10-20 板子（`192.168.1.50`）：设令牌后 `GET /api/v1/todos` 无令牌 → **401**、错令牌 → **401**、正确令牌 → **200**；`GET /api/v1/ai/history` 无令牌 → **401**（这一条在 v1.4.0 是 200，**是本轮修掉的那个洞**） |
 

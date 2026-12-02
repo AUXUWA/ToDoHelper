@@ -47,6 +47,13 @@ ESP_EVENT_DEFINE_BASE(VOICE_EVENT);
 #define VOICE_READ_CHUNK (VOICE_CODEC_CHANNELS * 256)   /* frames*channels */
 #define VOICE_MAX_SAMPLES ((VOICE_SAMPLE_RATE * VOICE_MAX_RECORD_MS) / 1000)
 
+/** 等 codec 锁（录音/播放互斥）的上限：等不到就放弃这次录音（R16）。 */
+#define VOICE_CODEC_LOCK_WAIT_MS 5000
+/** 在 VOICE_MAX_RECORD_MS 之外再给打开/关闭 codec 的余量（墙钟硬上限，R16）。 */
+#define VOICE_RECORD_DEADLINE_SLACK_MS 2000
+/** 连续多少次读失败就认定 I2S/codec 异常并中止录音（R16）。 */
+#define VOICE_READ_ERROR_MAX 50
+
 /* ------------------------------------------------------------------------ */
 /* State                                                                     */
 /* ------------------------------------------------------------------------ */
@@ -89,6 +96,20 @@ static SemaphoreHandle_t s_init_lock;
  * This mutex makes them take turns.
  */
 static SemaphoreHandle_t s_codec_lock;
+
+/*
+ * TTS 单飞闸门（R17）。
+ *
+ * voice_service_speak_async_ex() 每次都 xTaskCreate(th_tts, 8 KB)：AI 页的
+ * 「朗读」、生词卡推送、debug shell 三处都可能同时触发，两个 TTS 任务会
+ * 一起去抢 codec（同一颗 ES8389），结果是一段话被切碎、且 8 KB 栈 × N。
+ * 这里用一个原子占位做单飞：拿不到立即返回 ESP_ERR_INVALID_STATE（HTTP 层
+ * 会回 5xx，UI 有 toast），不清队列、不改并发模型。
+ *
+ * 置位/清位都在 taskENTER_CRITICAL 里做（只是翻转一个 bool，不阻塞）。
+ */
+static volatile bool s_speak_busy;
+static portMUX_TYPE s_speak_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int16_t *s_pcm;          /* VOICE_MAX_SAMPLES mono samples, in PSRAM */
 static size_t s_pcm_count;
@@ -433,15 +454,32 @@ static void record_task(void *arg)
         .bits_per_sample = VOICE_CODEC_BITS,
     };
 
-    /* One chip, two paths: take turns with the player. */
+    /*
+     * One chip, two paths: take turns with the player.
+     *
+     * The result **must** be checked (R16): the old code ignored it and then
+     * gave the semaphore back unconditionally, so a recording that never got
+     * the lock still called esp_codec_dev_open() (fighting the player for the
+     * ES8389 registers) and released a mutex it did not own. With a recursive
+     * mutex that even "works" silently; with the plain mutex it corrupts the
+     * count. `locked` records what we actually own, and the exit gives once.
+     */
+    bool locked = false;
     if (s_codec_lock != NULL) {
-        (void)xSemaphoreTake(s_codec_lock, pdMS_TO_TICKS(5000));
+        locked = (xSemaphoreTake(s_codec_lock, pdMS_TO_TICKS(VOICE_CODEC_LOCK_WAIT_MS)) == pdTRUE);
+        if (!locked) {
+            SYS_LOGW(TAG, "codec stayed busy for %d ms; dropping this capture",
+                     VOICE_CODEC_LOCK_WAIT_MS);
+            s_recording = false;
+            vTaskDelete(NULL);
+            return;
+        }
     }
 
     if (esp_codec_dev_open(mic, &fs) != ESP_OK) {
         SYS_LOGE(TAG, "codec open for capture failed");
         s_recording = false;
-        if (s_codec_lock != NULL) {
+        if (locked) {
             xSemaphoreGive(s_codec_lock);
         }
         vTaskDelete(NULL);
@@ -455,6 +493,18 @@ static void record_task(void *arg)
     size_t acc_index = 0;
     int32_t peak = 0;
     int read_error_logged = 0;
+    int consecutive_read_errors = 0;
+    bool capture_failed = false;
+
+    /*
+     * Wall-clock deadline (R16). The sample counter alone is not a bound: if
+     * the I2S/decimation path stops producing samples (codec wedged, DMA
+     * stall) `produced` stops growing but the loop keeps running, holding the
+     * codec lock forever. Give the capture VOICE_MAX_RECORD_MS plus a generous
+     * slack for open/close.
+     */
+    const int64_t deadline_us =
+        esp_timer_get_time() + (int64_t)(VOICE_MAX_RECORD_MS + VOICE_RECORD_DEADLINE_SLACK_MS) * 1000;
 
     /*
      * Silence truncation (v2.0.0): the button path ends on the second press,
@@ -471,6 +521,14 @@ static void record_task(void *arg)
     bool heard_speech = false;
 
     while (!s_stop_requested && produced < VOICE_MAX_SAMPLES) {
+        /* Hard wall-clock bound (see the deadline comment above). */
+        if (esp_timer_get_time() >= deadline_us) {
+            SYS_LOGW(TAG, "capture hit the %d ms deadline; stopping",
+                     VOICE_MAX_RECORD_MS + VOICE_RECORD_DEADLINE_SLACK_MS);
+            capture_failed = (produced == 0);
+            break;
+        }
+
         /*
          * esp_codec_dev_read() returns an **error code**, not a byte count:
          * 0 (ESP_CODEC_DEV_OK) means the read succeeded, negative means it
@@ -493,9 +551,22 @@ static void record_task(void *arg)
                 SYS_LOGW(TAG, "capture read failed: %d (0x%x); no samples yet",
                          ret, (unsigned)ret);
             }
+            /*
+             * A run of failures means the codec is not coming back (R16):
+             * bail out instead of holding the codec lock forever. The counter
+             * resets on the first good read, so a single glitch does not
+             * abort a recording.
+             */
+            if (++consecutive_read_errors > VOICE_READ_ERROR_MAX) {
+                SYS_LOGE(TAG, "capture aborted after %d consecutive read errors",
+                         consecutive_read_errors);
+                capture_failed = true;
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
+        consecutive_read_errors = 0;
 
         const size_t samples = sizeof(chunk) / sizeof(int16_t);
         for (size_t i = 0; i + 1 < samples; i += VOICE_CODEC_CHANNELS) {
@@ -535,8 +606,10 @@ static void record_task(void *arg)
     }
 
     esp_codec_dev_close(mic);
-    if (s_codec_lock != NULL) {
+    /* Give back only what we took (R16). */
+    if (locked) {
         xSemaphoreGive(s_codec_lock);
+        locked = false;
     }
     s_pcm_count = produced;
     s_pcm_ms = (uint32_t)((produced * 1000) / VOICE_SAMPLE_RATE);
@@ -563,6 +636,11 @@ static void record_task(void *arg)
     }
 #endif
 
+    if (capture_failed) {
+        /* 明确上报失败：下游（ASR / UI）看到 sample 计数异常就知道这次没有
+         * 可用的完整音频，不需要等一次空识别才知道。 */
+        SYS_LOGW(TAG, "capture failed (%u usable samples)", (unsigned)produced);
+    }
     SYS_LOGI(TAG, "recorded %u ms (%u samples)%s", (unsigned)s_pcm_ms, (unsigned)produced,
              info.saved ? ", saved" : "");
     (void)sys_event_post_to(VOICE_EVENT, VOICE_EVENT_RECORD_DONE, &info, sizeof(info));
@@ -1070,6 +1148,27 @@ typedef struct {
     char *extra;   /* JSON object string with tone/lang/split fields, may be NULL */
 } speak_job_t;
 
+/** 占住 TTS 单飞位；已经有人在说话就返回 false。 */
+static bool speak_claim(void)
+{
+    bool claimed = false;
+    taskENTER_CRITICAL(&s_speak_mux);
+    if (!s_speak_busy) {
+        s_speak_busy = true;
+        claimed = true;
+    }
+    taskEXIT_CRITICAL(&s_speak_mux);
+    return claimed;
+}
+
+/** 释放 TTS 单飞位（幂等）。 */
+static void speak_release(void)
+{
+    taskENTER_CRITICAL(&s_speak_mux);
+    s_speak_busy = false;
+    taskEXIT_CRITICAL(&s_speak_mux);
+}
+
 /**
  * The TTS request in this component's own task.
  *
@@ -1080,6 +1179,8 @@ static void tts_task(void *arg)
 {
     speak_job_t *job = (speak_job_t *)arg;
     (void)voice_service_speak_ex(job->text, job->extra);
+    /* 唯一出口：先把单飞闸门还回去，避免「播完就锁死」的状态泄漏（R17）。 */
+    speak_release();
     /* Both strings were copied for us by voice_service_speak_async_ex(). */
     free(job->text);
     free(job->extra);
@@ -1110,11 +1211,18 @@ esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* 单飞（R17）：上一句还没播完就拒绝，不并发开第二个 th_tts。 */
+    if (!speak_claim()) {
+        SYS_LOGW(TAG, "speak rejected: the previous utterance is still playing");
+        return ESP_ERR_INVALID_STATE;
+    }
+
     speak_job_t *job = heap_caps_malloc(sizeof(speak_job_t), MALLOC_CAP_SPIRAM);
     if (job == NULL) {
         job = malloc(sizeof(speak_job_t));
     }
     if (job == NULL) {
+        speak_release();
         return ESP_ERR_NO_MEM;
     }
     job->text = NULL;
@@ -1127,6 +1235,7 @@ esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json)
     }
     if (job->text == NULL) {
         free(job);
+        speak_release();
         return ESP_ERR_NO_MEM;
     }
     memcpy(job->text, text, len);
@@ -1136,6 +1245,7 @@ esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json)
         if (job->extra == NULL) {
             free(job->text);
             free(job);
+            speak_release();
             return ESP_ERR_NO_MEM;
         }
     }
@@ -1144,8 +1254,10 @@ esp_err_t voice_service_speak_async_ex(const char *text, const char *extra_json)
         free(job->text);
         free(job->extra);
         free(job);
+        speak_release();
         return ESP_ERR_NO_MEM;
     }
+    /* 成功之后由 tts_task 在退出时释放单飞位。 */
     return ESP_OK;
 }
 

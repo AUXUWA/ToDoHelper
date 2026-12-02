@@ -307,19 +307,6 @@ void app_main(void)
     }
     sys_heap_log("ui_assets");
 
-    /*
-     * Confirm the running firmware **as early as possible**.
-     *
-     * After an OTA the bootloader starts the new image in the PENDING_VERIFY
-     * state and gives it a time window to say "I'm fine" (by calling
-     * esp_ota_mark_app_valid_cancel_rollback()). If the new image does not
-     * manage that in time, the bootloader rolls back to the previous one - which
-     * is exactly what should happen when a new image is broken. Calling it
-     * here (rather than at the very end of app_main) keeps as much of that
-     * window as possible for the real work of booting.
-     */
-    (void)ota_service_mark_valid();
-
     ESP_ERROR_CHECK(ui_core_init());
     sys_heap_log("ui_core");
 
@@ -359,6 +346,28 @@ void app_main(void)
     if (ui_page_switch(UI_PAGE_HOME) != ESP_OK) {
         SYS_LOGE(TAG, "home page unavailable");
     }
+
+    /*
+     * Confirm the running firmware only **after** the UI and the services are
+     * up (R18).
+     *
+     * After an OTA the bootloader starts the new image in the PENDING_VERIFY
+     * state and rolls back unless the image calls
+     * esp_ota_mark_app_valid_cancel_rollback() within its window. The old
+     * placement - right after ui_assets and *before* ui_core_init() - called it
+     * before anything that can realistically break had run: a firmware that
+     * panicked in the UI or in a service would still have been marked "valid"
+     * and would have replaced the working image for good. Reaching this line
+     * means th_bsp, storage, ui_core, ui_pages and run_modules() all came up
+     * and the home page is on screen, so "healthy" is a claim we have actually
+     * earned. ui_page_switch() failing is not fatal by design (the boot log
+     * page stays up), so it does not veto the confirmation either; a broken
+     * ui_core aborts earlier via ESP_ERROR_CHECK().
+     *
+     * Still called exactly once, still non-fatal on failure, and still no
+     * extra delay task: nothing here waits.
+     */
+    (void)ota_service_mark_valid();
 
     /* Do not touch the status bar from here: ui_core owns it, and LVGL must only
      * be driven from the LVGL task or under the lock. Ask for a refresh instead. */

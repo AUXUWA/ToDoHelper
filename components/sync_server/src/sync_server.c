@@ -134,6 +134,35 @@ static char s_auth_token[SYNC_AUTH_TOKEN_MAX];
  */
 static bool s_auth_enabled;
 
+/**
+ * When the failure path last re-read the token from NVS.
+ *
+ * The failure path re-reads NVS so a token changed behind our back (the debug
+ * shell writes it directly) is not locked out by a stale cache. Doing that on
+ * *every* request with a wrong token turns an unauthenticated LAN client into a
+ * flash/lock hammer: two nvs_get_str() calls plus the global config lock per
+ * attempt. The first failure refreshes, then further misses stay in RAM for
+ * this long. (`s_auth_refresh_valid` starts false, so the very first failure
+ * always refreshes, even right after boot.)
+ */
+#define SYNC_AUTH_REFRESH_MIN_MS 10000
+static bool s_auth_refresh_valid;
+static int64_t s_auth_refresh_ms;
+
+/**
+ * Rate limit for the "auth failed" log line and event.
+ *
+ * A script can send wrong tokens as fast as the socket allows; one warning plus
+ * one broadcast per request would flood both the log ring and every SSE
+ * subscriber. Allow a small burst per minute - enough to notice, not enough to
+ * drown the log.
+ */
+#define SYNC_AUTH_REPORT_WINDOW_MS     60000
+#define SYNC_AUTH_REPORT_MAX_PER_WINDOW 3
+static bool s_auth_report_window_valid;
+static int64_t s_auth_report_window_ms;
+static unsigned s_auth_report_count;
+
 static QueueHandle_t s_sse_queues[SYNC_SSE_MAX_CLIENTS];
 
 /**
@@ -198,6 +227,72 @@ static void auth_cache_refresh(void)
     }
 
     s_cfg.auth_enabled = s_auth_enabled;
+}
+
+/**
+ * Refresh the token cache at most once per SYNC_AUTH_REFRESH_MIN_MS.
+ *
+ * Called from the *failure* path only. The first failure always refreshes (the
+ * timestamp starts unset), so a token written behind our back is picked up on
+ * the first rejected request; later wrong tokens stay in RAM instead of
+ * reading NVS and taking the global config lock on every attempt.
+ */
+static void auth_cache_refresh_throttled(void)
+{
+    const int64_t now = sys_time_ms();
+    if (s_auth_refresh_valid && (now - s_auth_refresh_ms) < SYNC_AUTH_REFRESH_MIN_MS) {
+        return;
+    }
+    auth_cache_refresh();
+    s_auth_refresh_ms = now;
+    s_auth_refresh_valid = true;
+}
+
+/**
+ * Constant-time byte comparison.
+ *
+ * Never returns on the first mismatch: the caller's timing must not reveal how
+ * many leading bytes of the token were correct.
+ */
+static bool ct_equal(const char *a, const char *b, size_t n)
+{
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
+    }
+    return diff == 0;
+}
+
+/**
+ * Token equality: the length is compared first (it is not a secret), the bytes
+ * themselves in constant time. Callers only reach this once the auth flag says
+ * a token exists, so "no token configured" is never decided here.
+ */
+static bool token_equals(const char *a, const char *b)
+{
+    const size_t la = strlen(a);
+    const size_t lb = strlen(b);
+    if (la != lb) {
+        return false;
+    }
+    return ct_equal(a, b, la);
+}
+
+/** @brief True when a failure may be reported now (log + event share the gate). */
+static bool auth_report_allowed(void)
+{
+    const int64_t now = sys_time_ms();
+    if (!s_auth_report_window_valid ||
+        (now - s_auth_report_window_ms) >= SYNC_AUTH_REPORT_WINDOW_MS) {
+        s_auth_report_window_valid = true;
+        s_auth_report_window_ms = now;
+        s_auth_report_count = 0;
+    }
+    if (s_auth_report_count >= SYNC_AUTH_REPORT_MAX_PER_WINDOW) {
+        return false;
+    }
+    s_auth_report_count++;
+    return true;
 }
 
 static void refresh_url(void)
@@ -277,18 +372,19 @@ static bool token_matches(httpd_req_t *req)
         return false;
     }
 
-    if (s_auth_enabled && s_auth_token[0] != '\0' && strcmp(s_auth_token, provided) == 0) {
+    if (s_auth_enabled && s_auth_token[0] != '\0' && token_equals(s_auth_token, provided)) {
         return true;   /* cache hit: the happy path never reads NVS */
     }
 
     /*
      * Cache miss. Either the client sent the wrong token, or the token was
-     * changed behind our back (the debug shell writes NVS directly). Re-read
-     * once so a fresh token cannot be locked out by a stale cache - this only
-     * happens on the failure path.
+     * changed behind our back (the debug shell writes NVS directly). Re-read -
+     * but at most once per SYNC_AUTH_REFRESH_MIN_MS - so a fresh token cannot
+     * be locked out by a stale cache while a wrong-token storm does not hammer
+     * NVS and the global config lock.
      */
-    auth_cache_refresh();
-    return s_auth_enabled && s_auth_token[0] != '\0' && strcmp(s_auth_token, provided) == 0;
+    auth_cache_refresh_throttled();
+    return s_auth_enabled && s_auth_token[0] != '\0' && token_equals(s_auth_token, provided);
 }
 
 /**
@@ -316,8 +412,12 @@ bool sync_server_check_auth(httpd_req_t *req)
 
     const bool ok = token_matches(req);
     if (!ok) {
-        SYS_LOGW(TAG, "auth failed for %s", path);
-        (void)sys_event_post_to(SYNC_EVENT, SYNC_EVENT_AUTH_FAILED, path, strlen(path) + 1);
+        /* Log and event share one limiter: a wrong-token loop must not be able
+         * to fill the log ring or flood every SSE subscriber. */
+        if (auth_report_allowed()) {
+            SYS_LOGW(TAG, "auth failed for %s", path);
+            (void)sys_event_post_to(SYNC_EVENT, SYNC_EVENT_AUTH_FAILED, path, strlen(path) + 1);
+        }
     }
     return ok;
 }

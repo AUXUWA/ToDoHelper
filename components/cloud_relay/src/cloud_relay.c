@@ -306,9 +306,39 @@ static bool sock_write_all(int fd, const uint8_t *buf, size_t len)
     return true;
 }
 
+/**
+ * Bounds for the peer-controlled fields formatted into hdr[] below.
+ *
+ * method/path/content-type come straight out of the WSS peer's JSON request
+ * frame (`cloud_relay.c`, the `"t":"req"` branch), i.e. they are untrusted.
+ * They are checked before formatting so the header block provably fits.
+ */
+#define LOCAL_REQ_METHOD_MAX 16
+#define LOCAL_REQ_PATH_MAX   384
+#define LOCAL_REQ_CT_MAX     96
+
 static bool local_begin_request(uint32_t id, const char *method, const char *path,
                                 const char *content_type, size_t content_len)
 {
+    if (method == NULL || path == NULL) {
+        return false;
+    }
+
+    const size_t method_len = strlen(method);
+    const size_t path_len = strlen(path);
+    const size_t ct_len = (content_type != NULL) ? strlen(content_type) : 0;
+    if (method_len == 0 || method_len > LOCAL_REQ_METHOD_MAX ||
+        path_len == 0 || path_len > LOCAL_REQ_PATH_MAX ||
+        ct_len > LOCAL_REQ_CT_MAX) {
+        SYS_LOGW(TAG, "reject local request: bad field lengths (m=%u p=%u ct=%u)",
+                 (unsigned)method_len, (unsigned)path_len, (unsigned)ct_len);
+        /* A new request supersedes any in-flight one (matching the
+         * local_close() at the top of the old implementation), so a rejected
+         * request cannot reuse a stale socket. */
+        local_close();
+        return false;
+    }
+
     local_close();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -331,25 +361,63 @@ static bool local_begin_request(uint32_t id, const char *method, const char *pat
     char auth[64] = { 0 };
     (void)sys_config_get_str(SYS_KEY_AUTH_TOKEN, auth, sizeof(auth));
 
+    /*
+     * Build the header block with an explicit write cursor.
+     *
+     * snprintf() returns the length it *would* have written, so the old
+     * `n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, ...)` pattern went
+     * wrong as soon as one segment was truncated: n > sizeof(hdr) made the
+     * `sizeof(hdr) - n` subtraction wrap around to ~4 GB and `hdr + n` point
+     * far outside the buffer. Every append now checks its own return value,
+     * and the remaining space is only ever computed from a `used` cursor that
+     * is known to be < sizeof(hdr).
+     */
     char hdr[768];
-    int n = snprintf(hdr, sizeof(hdr),
+    size_t used = 0;
+    int w = snprintf(hdr, sizeof(hdr),
                      "%s %s HTTP/1.1\r\n"
                      "Host: 127.0.0.1\r\n"
                      "Connection: close\r\n",
                      method, path);
-    if (content_type && content_type[0]) {
-        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "Content-Type: %s\r\n", content_type);
+    if (w < 0 || (size_t)w >= sizeof(hdr)) {
+        close(fd);
+        return false;
+    }
+    used = (size_t)w;
+
+    if (content_type != NULL && content_type[0] != '\0') {
+        w = snprintf(hdr + used, sizeof(hdr) - used, "Content-Type: %s\r\n", content_type);
+        if (w < 0 || (size_t)w >= sizeof(hdr) - used) {
+            close(fd);
+            return false;
+        }
+        used += (size_t)w;
     }
     if (content_len > 0) {
-        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "Content-Length: %u\r\n",
-                      (unsigned)content_len);
+        w = snprintf(hdr + used, sizeof(hdr) - used, "Content-Length: %u\r\n",
+                     (unsigned)content_len);
+        if (w < 0 || (size_t)w >= sizeof(hdr) - used) {
+            close(fd);
+            return false;
+        }
+        used += (size_t)w;
     }
-    if (auth[0]) {
-        n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "X-Auth-Token: %s\r\n", auth);
+    if (auth[0] != '\0') {
+        w = snprintf(hdr + used, sizeof(hdr) - used, "X-Auth-Token: %s\r\n", auth);
+        if (w < 0 || (size_t)w >= sizeof(hdr) - used) {
+            close(fd);
+            return false;
+        }
+        used += (size_t)w;
     }
-    n += snprintf(hdr + n, sizeof(hdr) - (size_t)n, "\r\n");
+    w = snprintf(hdr + used, sizeof(hdr) - used, "\r\n");
+    if (w < 0 || (size_t)w >= sizeof(hdr) - used) {
+        close(fd);
+        return false;
+    }
+    used += (size_t)w;
 
-    if (!sock_write_all(fd, (const uint8_t *)hdr, (size_t)n)) {
+    if (!sock_write_all(fd, (const uint8_t *)hdr, used)) {
         close(fd);
         return false;
     }

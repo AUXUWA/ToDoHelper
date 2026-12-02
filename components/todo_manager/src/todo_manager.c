@@ -674,14 +674,16 @@ esp_err_t todo_item_from_json(const cJSON *obj, todo_item_t *out, bool require_t
 }
 
 /**
- * @brief 导入过程中的 id 是否已经被前面的条目占用。
+ * @brief id 是否已经出现在 @p items 的前 @p count 条里。
  *
- * 必须在持有 s_lock 时调用。
+ * 导入把整份文档先解析进一个**暂存数组**，id 去重也必须针对那份暂存数据，
+ * 而不是正在使用的 s_items —— 所以这个判断不再隐含「持有 s_lock」，
+ * 由调用方保证 @p items / @p count 的一致性即可。
  */
-static bool id_taken_locked(uint32_t id)
+static bool id_taken_in(const todo_item_t *items, size_t count, uint32_t id)
 {
-    for (size_t i = 0; i < s_count; i++) {
-        if (s_items[i].id == id) {
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].id == id) {
             return true;
         }
     }
@@ -705,6 +707,21 @@ static bool id_taken_locked(uint32_t id)
  *   开机装载缓存。读进来又原样写回去是白写一次 —— LittleFS 的第一次写
  *   要擦块、要分配，真机实测这一步约 500 ms（"todo: imported" 到
  *   "todo: ready" 之间），白等半秒还白磨一次 flash。
+ *
+ * 原子性（R09）：整份文档先解析进暂存区，全部成功后才一次性替换 s_items；
+ * 任何失败都返回错误且**不改动现有清单、不落盘**。
+ *
+ * 返回值：
+ * - ESP_OK              清单已经整体替换（persist=true 时也已经写进介质）；
+ * - ESP_ERR_INVALID_ARG JSON 不合法 / 没有 items 数组，清单未动；
+ * - ESP_ERR_NO_MEM      暂存区或扩容失败，清单未动；
+ * - 其他（persist=true）清单已在内存里替换成功，但**写盘失败**；调用方
+ *   必须把它当失败处理（HTTP 导入据此回 5xx），内存状态仍然是新的。
+ *
+ * 截断语义：超过 TODO_MAX_ITEMS 的条目会被丢弃，但**仍然返回 ESP_OK**
+ * （保持既有行为：HTTP 导入不会因为多出来的条目变成失败）。丢的是用户
+ * 数据，所以这里一定会打一条 WARN；真要「宁失败不丢数据」，把下面的
+ * limit 判断改成返回 ESP_ERR_INVALID_SIZE 即可。
  */
 static esp_err_t todo_import_json_ex(const char *json, bool persist)
 {
@@ -740,23 +757,48 @@ static esp_err_t todo_import_json_ex(const char *json, bool persist)
         SYS_LOGW(TAG, "import truncated to %d items", TODO_MAX_ITEMS);
     }
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_count = 0;
+    /*
+     * 先把整份文档解析进一个**暂存数组**，全部成功后再一次性换进 s_items。
+     *
+     * 旧实现是「take(s_lock) → s_count = 0 → 边遍历边 reserve_locked()」，
+     * 中途内存不足就 break，但后面照样 bump_change_seq() + todo_save()，
+     * 于是**半份清单**被写进 todos.json、HTTP 还回 200 —— 一次失败的导入
+     * 就把用户的清单毁掉了。现在任何失败（暂存区分配不出来）都发生在
+     * 改动 s_items / s_count / 落盘之前，现有清单原样保留。
+     *
+     * 暂存区按**实际条目数**分配（上限 TODO_MAX_ITEMS），一条 todo_item_t
+     * 约 424 B，满 256 条约 108 KB：放 PSRAM，拿不到再退回普通堆。
+     * 解析期间不持 s_lock —— 这一段时间可能会被 UI / HTTP 的读操作穿插，
+     * 但它们看到的仍然是完整的旧清单，这正是原子性想要的效果。
+     */
+    const size_t limit = (incoming > TODO_MAX_ITEMS) ? TODO_MAX_ITEMS : incoming;
+    todo_item_t *staged = NULL;
+    if (limit > 0) {
+        staged = (todo_item_t *)heap_caps_malloc_prefer(
+            limit * sizeof(todo_item_t), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+        if (staged == NULL) {
+            staged = (todo_item_t *)malloc(limit * sizeof(todo_item_t));
+        }
+        if (staged == NULL) {
+            cJSON_Delete(root);
+            SYS_LOGW(TAG, "no memory to stage %u imported item(s); keeping the current list",
+                     (unsigned)limit);
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
+    size_t staged_count = 0;
     uint32_t max_id = 0;
     const cJSON *entry = NULL;
     cJSON_ArrayForEach(entry, items) {
-        if (s_count >= TODO_MAX_ITEMS) {
+        if (staged_count >= limit) {
             break;
         }
         if (!cJSON_IsObject(entry)) {
             continue;
         }
-        if (reserve_locked(s_count + 1) != ESP_OK) {
-            break;
-        }
 
-        todo_item_t *dst = &s_items[s_count];
+        todo_item_t *dst = &staged[staged_count];
         memset(dst, 0, sizeof(*dst));
         /* A negative or oversized id is as unusable as id 0. */
         const int64_t raw_id_value = json_read_i64(entry, "id", 0);
@@ -781,12 +823,12 @@ static esp_err_t todo_import_json_ex(const char *json, bool persist)
          * item, so ids are made unique here: id 0 and ids that are already
          * taken get the next free one.
          */
-        if (raw_id == 0 || id_taken_locked(raw_id)) {
+        if (raw_id == 0 || id_taken_in(staged, staged_count, raw_id)) {
             uint32_t candidate = max_id + 1;
             if (candidate == 0) {
                 candidate = 1;      /* 回绕：0 是保留值 */
             }
-            while (id_taken_locked(candidate)) {
+            while (id_taken_in(staged, staged_count, candidate)) {
                 candidate++;
                 if (candidate == 0) {
                     candidate = 1;
@@ -801,19 +843,44 @@ static esp_err_t todo_import_json_ex(const char *json, bool persist)
         if (dst->id > max_id) {
             max_id = dst->id;
         }
-        s_count++;
+        staged_count++;
     }
 
     const int64_t stored_next = json_read_i64(root, "next_id", 0);
-    s_next_id = (uint32_t)((stored_next > (int64_t)max_id) ? stored_next : (int64_t)(max_id + 1));
-    if (s_next_id == 0) {
-        s_next_id = 1;
+    uint32_t next_id = (uint32_t)((stored_next > (int64_t)max_id) ? stored_next
+                                                                 : (int64_t)(max_id + 1));
+    if (next_id == 0) {
+        next_id = 1;
     }
-    bump_version();
+
+    /*
+     * 提交：只有在暂存区整份构建成功之后才动 s_items / s_count。
+     * reserve_locked() 是 realloc 式的增长，失败时 s_items 保持原样，
+     * 所以「扩容失败」同样不破坏现有清单。
+     */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const esp_err_t commit_err = reserve_locked(staged_count);
+    if (commit_err == ESP_OK) {
+        if (staged_count > 0) {
+            memcpy(s_items, staged, staged_count * sizeof(todo_item_t));
+        }
+        s_count = staged_count;
+        s_next_id = next_id;
+        bump_version();
+    }
     xSemaphoreGive(s_lock);
+
+    free(staged);
     cJSON_Delete(root);
 
-    SYS_LOGI(TAG, "imported %u items (next id %lu)", (unsigned)s_count, (unsigned long)s_next_id);
+    if (commit_err != ESP_OK) {
+        SYS_LOGW(TAG, "no memory to install %u imported item(s); keeping the current list",
+                 (unsigned)staged_count);
+        return commit_err;
+    }
+
+    SYS_LOGI(TAG, "imported %u items (next id %lu)", (unsigned)staged_count,
+             (unsigned long)next_id);
 
     (void)sys_event_post_to(TODO_EVENT, TODO_EVENT_LIST_CHANGED, NULL, 0);
 
@@ -833,13 +900,17 @@ static esp_err_t todo_import_json_ex(const char *json, bool persist)
      * away: waiting for the debounce window would lose the import on a power
      * cut. The change counter is bumped (so the writer knows the state) and
      * the explicit todo_save() below is the one that actually writes.
+     *
+     * 落盘失败必须**如实上报**：内存里已经是新清单、介质上还是旧的，
+     * 调用方（HTTP 导入）要据此回 5xx，而不是回 200 让用户以为已经保存。
+     * 变更序号仍然 bump —— 内容确实变了，去抖写盘线程还会再试一次。
      */
     bump_change_seq();
     const esp_err_t save_err = todo_save();
     if (save_err != ESP_OK) {
         SYS_LOGW(TAG, "import could not be persisted: %s", esp_err_to_name(save_err));
     }
-    return ESP_OK;
+    return save_err;
 }
 
 /**
@@ -936,9 +1007,12 @@ static bool todo_meta_newer(const todo_meta_t *a, const todo_meta_t *b)
  *   - 文件是合法 JSON（用带深度上限的解析器，坏文件不能把开机路径搞崩）；
  *   - 顶层是对象且带 items 数组（真的是清单，而不是别的什么文件）。
  *
- * @return true 表示认领成功（内容已装入内存并落盘）。
+ * @return ESP_OK     认领完成（内容已在内存里；写盘失败会单独打 WARN，
+ *                    但不算「没认领」——内存里已经是这份清单了）；
+ *         ESP_ERR_NOT_FOUND 没有可认领的遗留文件；
+ *         其他      装载失败（暂存区分配不出来等），清单未被改动。
  */
-static bool todo_adopt_leftover(void)
+static esp_err_t todo_adopt_leftover(void)
 {
     static const char *const suffixes[] = { ".tmp", ".new", ".bak" };
 
@@ -980,12 +1054,21 @@ static bool todo_adopt_leftover(void)
         const esp_err_t imported = todo_import_json_ex(json, true);
         free(json);
         if (imported != ESP_OK) {
-            SYS_LOGW(TAG, "adopting '%s' failed (%s)", name, esp_err_to_name(imported));
-            return false;
+            /*
+             * 失败要分清两种：暂存/解析失败 —— 内存里的清单没变，后面的
+             * 后缀还可以再试；落盘失败 —— 清单其实已经换进内存了，只是
+             * 介质上还没有，这时再试别的后缀反而会把刚认领的清单覆盖成
+             * 更旧的一份。用 ESP_ERR_INVALID_ARG / ESP_ERR_NO_MEM 区分。
+             */
+            SYS_LOGW(TAG, "adopting '%s' did not complete (%s)", name,
+                     esp_err_to_name(imported));
+            if (imported == ESP_ERR_INVALID_ARG || imported == ESP_ERR_NO_MEM) {
+                return imported;
+            }
         }
-        return true;
+        return ESP_OK;
     }
-    return false;
+    return ESP_ERR_NOT_FOUND;
 }
 
 static esp_timer_handle_t s_reminder_timer;
@@ -1113,13 +1196,20 @@ esp_err_t todo_manager_init(void)
             const bool persist = take_root;
             const esp_err_t parse = todo_import_json_ex(chosen, persist);
             if (parse != ESP_OK) {
-                SYS_LOGW(TAG, "cache file unreadable (%s), starting empty",
+                /* 失败有两种：清单未被改动（解析/内存不足），或者清单已在
+                 * 内存里换好但落盘失败。两种都不能假装成功，日志也不该
+                 * 断言「还是旧清单」。 */
+                SYS_LOGW(TAG, "cache import returned %s (load may be incomplete)",
                          esp_err_to_name(parse));
             }
-        } else if (todo_adopt_leftover()) {
-            /* 认领成功，todo_import_json_ex(..., true) 已经把内容装进内存并落盘。 */
         } else {
-            SYS_LOGI(TAG, "no todo cache yet, starting empty");
+            const esp_err_t adopt = todo_adopt_leftover();
+            if (adopt == ESP_ERR_NOT_FOUND) {
+                SYS_LOGI(TAG, "no todo cache yet, starting empty");
+            } else if (adopt != ESP_OK) {
+                SYS_LOGW(TAG, "leftover adoption did not complete: %s",
+                         esp_err_to_name(adopt));
+            }
         }
 
         free(pinned_json);

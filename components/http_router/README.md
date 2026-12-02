@@ -52,7 +52,7 @@ todo_manager (L3) --> http_router (L1) <-- sync_server (L4)
 5. **鉴权由 L1 统一执行，策略来自 `sync_server`**。`http_router_set_auth_check()` 安装 hook（`sync_server` 持有 token 与 §8.8 策略）；
    写方法（POST / PUT / PATCH / DELETE）**无条件**过 hook，`http_router_require_auth()` 在此基础上让**读方法**也必须过
    （`sync_server` 用它保护 `/api/v1/device/reboot`、`/api/v1/device/auth`、`/api/v1/ai/config`、`/api/v1/ai/history`）。
-   hook 缺失时 fail-open（`http_router_check_auth()` 返回 `true`），只影响不装 server 的测试。
+   hook 缺失时 fail-closed（`http_router_check_auth()` 返回 `false`），只影响不装 server 的测试/启动异常路径。
    失败统一 `http_reply_unauthorized()` = 401 + `{"code":401,"msg":"unauthorized","data":null}`。
 6. **`OPTIONS` 不进路由表**：直接返回 `204 No Content` 并带上
    `Access-Control-Allow-Origin: *`、`Allow-Methods: GET,POST,PUT,PATCH,DELETE,OPTIONS`、

@@ -13,6 +13,8 @@
 #include "esp_log.h"
 #include "esp_attr.h"
 
+#include "sys_utils.h"   /* sys_time_ms() - see http_read_body() */
+
 static const char *TAG = "http_router";
 
 #define ROUTER_PATH_MAX 64
@@ -288,7 +290,17 @@ void http_router_set_auth_check(http_auth_check_t check)
 bool http_router_check_auth(httpd_req_t *req)
 {
     if (s_auth_check == NULL) {
-        return true;
+        /*
+         * Fail closed: no auth hook means we cannot decide, so protected
+         * routes (write methods and anything marked auth_required) are
+         * rejected instead of silently opened.
+         *
+         * This is only a degraded path: sync_server installs the hook before
+         * it starts httpd, so a running server always has a decision function.
+         * Returning true here would have turned any future ordering mistake
+         * into "the device is on the LAN with auth off".
+         */
+        return false;
     }
     return s_auth_check(req);
 }
@@ -443,6 +455,18 @@ esp_err_t http_get_path(httpd_req_t *req, char *out, size_t len)
     return (uri[n] == '\0' || uri[n] == '?') ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
+/**
+ * Wall-clock budget for reading one POST body.
+ *
+ * httpd_req_recv() reports a socket timeout as HTTPD_SOCK_ERR_TIMEOUT rather
+ * than an error, and the old loop simply retried forever: a client that opened
+ * a request and then dribbled (or sent nothing) held an httpd session - and a
+ * worker - indefinitely. The whole body must now arrive within this window.
+ * A full 16 KB body over the LAN is a couple of milliseconds, so 5 s is
+ * generous for slow links while still bounding a stalled upload.
+ */
+#define HTTP_BODY_READ_MAX_MS 5000
+
 esp_err_t http_read_body(httpd_req_t *req, char **out, size_t *len)
 {
     if (req == NULL || out == NULL) {
@@ -463,12 +487,22 @@ esp_err_t http_read_body(httpd_req_t *req, char **out, size_t *len)
         return ESP_ERR_NO_MEM;
     }
 
+    const int64_t start_ms = sys_time_ms();
     size_t received = 0;
     while (received < total) {
+        /* Checked before every recv, so a client that trickles one byte just
+         * under the socket timeout is bounded by wall clock as well. */
+        if (sys_time_ms() - start_ms > HTTP_BODY_READ_MAX_MS) {
+            ESP_LOGW(TAG, "body read timed out (%u/%u bytes)",
+                     (unsigned)received, (unsigned)total);
+            free(buf);
+            return ESP_FAIL;
+        }
+
         const int got = httpd_req_recv(req, buf + received, total - received);
         if (got <= 0) {
             if (got == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
+                continue;   /* bounded by the wall-clock check above */
             }
             free(buf);
             return ESP_FAIL;

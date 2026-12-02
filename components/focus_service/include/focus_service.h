@@ -58,6 +58,14 @@ typedef struct {
     uint32_t today_sessions;
     uint32_t today_minutes;
     uint32_t total_sessions;
+    /**
+     * 内部记账：上面的「今日」计数属于哪一天（YYYYMMDD，0 = 还没拿到日期）。
+     *
+     * 只用于跨天归零的**内存**判断（R07/R08）：getter 不碰 NVS，日切由 1 Hz
+     * tick 比较这个字段完成，真正落盘交给异步 worker。它不参与任何 JSON /
+     * HTTP 输出，加在结构体末尾是为了不影响既有字段的偏移。
+     */
+    int32_t day_key;
 } focus_snapshot_t;
 
 typedef struct {

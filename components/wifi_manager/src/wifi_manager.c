@@ -7,8 +7,10 @@
 #include "wifi_manager.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi_default.h"
@@ -105,9 +107,19 @@ static size_t s_scan_count;
 /**
  * Pull the completed scan's results into the cache.
  *
- * Runs on the scan worker's own stack. The local `records` array is
- * WIFI_SCAN_CACHE_MAX * sizeof(wifi_ap_record_t) - about 2.7 KB with the default
- * of 24 - which is precisely why it must not live in the WiFi event handler.
+ * Runs on the scan worker's own stack (4 KB). The records array is
+ * WIFI_SCAN_CACHE_MAX * sizeof(wifi_ap_record_t) - about 2.7 KB with the
+ * default of 24 - which is why it must not live in the WiFi event handler
+ * (~2.8 KB stack, the original stack-overflow bug).
+ *
+ * It must not live on this stack either (R15): 2.7 KB of locals on a 4 KB
+ * task leaves almost nothing for esp_wifi_scan_get_ap_records()'s own call
+ * chain. So it is heap-allocated per scan (PSRAM first, then internal) and
+ * freed before returning. Deliberately **not** a global static: that would
+ * keep 2.7 KB resident for a scan that happens a few times per boot.
+ *
+ * If the allocation fails the previous cache is left untouched - a stale scan
+ * list is better than an empty one, and the caller still gets SCAN_DONE.
  */
 static void scan_collect(void)
 {
@@ -118,10 +130,27 @@ static void scan_collect(void)
     if (num > WIFI_SCAN_CACHE_MAX) {
         num = WIFI_SCAN_CACHE_MAX;
     }
+    if (num == 0) {
+        s_scan_count = 0;
+        SYS_LOGI(TAG, "scan done: 0 AP(s)");
+        return;
+    }
 
-    wifi_ap_record_t records[WIFI_SCAN_CACHE_MAX];
+    const size_t bytes = (size_t)num * sizeof(wifi_ap_record_t);
+    wifi_ap_record_t *records = (wifi_ap_record_t *)heap_caps_malloc_prefer(
+        bytes, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    if (records == NULL) {
+        records = (wifi_ap_record_t *)malloc(bytes);
+    }
+    if (records == NULL) {
+        SYS_LOGW(TAG, "no memory for %u scan records; keeping the previous cache",
+                 (unsigned)num);
+        return;
+    }
+
     uint16_t got = num;
-    if (got > 0 && esp_wifi_scan_get_ap_records(&got, records) == ESP_OK) {
+    const esp_err_t err = (got > 0) ? esp_wifi_scan_get_ap_records(&got, records) : ESP_OK;
+    if (err == ESP_OK) {
         if (got > WIFI_SCAN_CACHE_MAX) {
             got = WIFI_SCAN_CACHE_MAX;
         }
@@ -136,8 +165,10 @@ static void scan_collect(void)
         }
         s_scan_count = got;
     } else {
+        SYS_LOGW(TAG, "scan result read failed: %s", esp_err_to_name(err));
         s_scan_count = 0;
     }
+    free(records);
 
     SYS_LOGI(TAG, "scan done: %u AP(s)", (unsigned)s_scan_count);
 }

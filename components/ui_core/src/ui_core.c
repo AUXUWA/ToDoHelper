@@ -63,7 +63,13 @@ typedef struct {
     int32_t event_id;       /* ESP_EVENT_ANY_ID acts as a wildcard */
     ui_page_id_t page;      /* UI_PAGE_MAX when this is a plain handler */
     ui_event_fn_t handler;
+    /**
+     * Declared payload capacity: bytes to copy for a struct binding, string
+     * buffer capacity for @c is_str. Only the actual string length is copied.
+     */
     size_t data_size;
+    /** Payload is a NUL terminated string; copy strnlen(data, data_size) + 1. */
+    bool is_str;
     bool used;
 } ui_binding_t;
 
@@ -85,6 +91,8 @@ static ui_page_id_t s_current = UI_PAGE_MAX;
 static ui_page_id_t s_nav[UI_NAV_STACK_MAX];
 static size_t s_nav_depth;
 static bool s_initialized;
+/** Optional observer notified after every successful page switch. */
+static ui_page_change_fn_t s_page_change_hook;
 
 /**
  * The 1 Hz clock timer.
@@ -372,7 +380,26 @@ static void ui_loop_handler(void *arg, esp_event_base_t base, int32_t event_id, 
         if (b->event_id != ESP_EVENT_ANY_ID && b->event_id != event_id) {
             continue;
         }
-        ui_post_event(event_id, b->page, b->handler, b->data_size, data);
+
+        /*
+         * For a string binding b->data_size is the publisher's buffer capacity,
+         * not the length of this event: measure the string so the queued copy
+         * (and the memcpy in ui_post_event) stays inside what was actually
+         * published. Publishers send strlen(s) + 1, so the +1 covers the NUL;
+         * a payload without a terminator is clamped instead of over-read.
+         */
+        size_t size = b->data_size;
+        if (b->is_str) {
+            if (data == NULL || b->data_size == 0) {
+                size = 0;
+            } else {
+                size = strnlen((const char *)data, b->data_size) + 1;
+                if (size > b->data_size) {
+                    size = b->data_size;
+                }
+            }
+        }
+        ui_post_event(event_id, b->page, b->handler, size, data);
     }
 }
 
@@ -398,7 +425,8 @@ static esp_err_t ensure_base_registered(esp_event_base_t base)
 }
 
 static esp_err_t binding_add(esp_event_base_t base, int32_t event_id,
-                             ui_page_id_t page, ui_event_fn_t handler, size_t data_size)
+                             ui_page_id_t page, ui_event_fn_t handler, size_t data_size,
+                             bool is_str)
 {
     if (base == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -412,8 +440,9 @@ static esp_err_t binding_add(esp_event_base_t base, int32_t event_id,
         if (b->used &&
             b->base == base && b->event_id == event_id &&
             b->page == page && b->handler == handler) {
-            /* Re-binding the same triple refreshes the payload size. */
+            /* Re-binding the same triple refreshes the payload size and kind. */
             b->data_size = data_size;
+            b->is_str = is_str;
             return ESP_OK;
         }
     }
@@ -426,6 +455,7 @@ static esp_err_t binding_add(esp_event_base_t base, int32_t event_id,
             b->page = page;
             b->handler = handler;
             b->data_size = data_size;
+            b->is_str = is_str;
             b->used = true;
             return ensure_base_registered(base);
         }
@@ -440,7 +470,16 @@ esp_err_t ui_event_bind(esp_event_base_t base, int32_t event_id, ui_page_id_t pa
     if (page >= UI_PAGE_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    return binding_add(base, event_id, page, NULL, data_size);
+    return binding_add(base, event_id, page, NULL, data_size, false);
+}
+
+esp_err_t ui_event_bind_str(esp_event_base_t base, int32_t event_id, ui_page_id_t page,
+                            size_t max_len)
+{
+    if (page >= UI_PAGE_MAX || max_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return binding_add(base, event_id, page, NULL, max_len, true);
 }
 
 esp_err_t ui_event_bind_all(esp_event_base_t base, ui_page_id_t page, size_t data_size)
@@ -451,7 +490,16 @@ esp_err_t ui_event_bind_all(esp_event_base_t base, ui_page_id_t page, size_t dat
 esp_err_t ui_event_subscribe(esp_event_base_t base, int32_t event_id, size_t data_size,
                              ui_event_fn_t handler)
 {
-    return binding_add(base, event_id, UI_PAGE_MAX, handler, data_size);
+    return binding_add(base, event_id, UI_PAGE_MAX, handler, data_size, false);
+}
+
+esp_err_t ui_event_subscribe_str(esp_event_base_t base, int32_t event_id, size_t max_len,
+                                 ui_event_fn_t handler)
+{
+    if (max_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return binding_add(base, event_id, UI_PAGE_MAX, handler, max_len, true);
 }
 
 /** One-shot closure used by ui_run_async(). */
@@ -628,6 +676,7 @@ static esp_err_t page_switch_locked(ui_page_id_t id)
     if (s_current == id) {
         return ESP_OK;
     }
+    const ui_page_id_t from = s_current;
 
     if (s_current < UI_PAGE_MAX) {
         ui_slot_t *cur = &s_slots[s_current];
@@ -694,6 +743,17 @@ static esp_err_t page_switch_locked(ui_page_id_t id)
      */
     page_replay_deferred(slot);
 
+    /*
+     * The switch is complete: tell the observer. This is the only place the
+     * hook runs, so a switch that also goes through enter_idle()/leave_idle()
+     * (they call ui_page_switch()) is not reported twice. The hook runs with
+     * the LVGL lock held - which is also true for the rare service-originated
+     * switch (sync_server, ai_tools), so widgets may be touched.
+     */
+    if (s_page_change_hook != NULL) {
+        s_page_change_hook(from, id);
+    }
+
     SYS_LOGD(TAG, "page -> %s", slot->desc->name);
     return ESP_OK;
 }
@@ -739,6 +799,12 @@ esp_err_t ui_nav_back(void)
 bool ui_nav_can_back(void)
 {
     return s_nav_depth > 0;
+}
+
+esp_err_t ui_core_set_page_change_hook(ui_page_change_fn_t fn)
+{
+    s_page_change_hook = fn;
+    return ESP_OK;
 }
 
 /* ------------------------------------------------------------------------- */

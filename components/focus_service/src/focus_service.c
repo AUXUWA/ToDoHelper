@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "http_router.h"
 #include "th_bsp.h"
@@ -23,11 +24,31 @@ static const char *TAG = "focus";
 
 ESP_EVENT_DEFINE_BASE(FOCUS_EVENT);
 
+/*
+ * 统计落盘（R07/R08）。
+ *
+ * 旧实现把 NVS 写放在两条热路径上：1 Hz 的 esp_timer 回调（持 s_lock 做 4 次
+ * sys_config_set_i32，每次都 nvs_commit）和 focus_get_snapshot()（LVGL 任务里
+ * 1 Hz 调用，里面 stats_rollover_locked() 会读 NVS、跨天时再写 3 次）。
+ * 现在两条路径都只碰内存：计数变了只置 s_stats_dirty 并唤醒这个低优先级
+ * 任务，由它在**不持 s_lock** 时把 DAY/CNT/MIN/TOT 写进 NVS。
+ */
+#define FOCUS_SAVE_TASK_STACK  3072
+#define FOCUS_SAVE_TASK_PRIO   2
+/** 合并短时间内的多次触发（例如「完成」紧跟着一次「开始」）。 */
+#define FOCUS_SAVE_DEBOUNCE_MS 300
+/** esp_timer 回调里允许等状态锁的上限：拿不到就跳过这一秒，绝不无界等待。 */
+#define FOCUS_LOCK_TIMEOUT_MS  50
+
 static bool s_initialized;
 static StaticSemaphore_t s_lock_buf;
 static SemaphoreHandle_t s_lock;
 static esp_timer_handle_t s_timer;
 static focus_snapshot_t s_snap;
+
+/** true = 内存里的统计比 NVS 新，等 worker 落盘。 */
+static volatile bool s_stats_dirty;
+static TaskHandle_t s_save_task;
 
 /* ------------------------------------------------------------------------ */
 /* Helpers                                                                   */
@@ -46,19 +67,100 @@ static int32_t today_key(void)
     return (lt.tm_year + 1900) * 10000 + (lt.tm_mon + 1) * 100 + lt.tm_mday;
 }
 
+/**
+ * @brief 跨天归零。**纯内存**：不读、不写 NVS（R08）。
+ *
+ * 由 1 Hz tick（以及 focus_start）在持有 s_lock 时调用。日期记在
+ * s_snap.day_key 里；真落盘只置 s_stats_dirty，交给 focus_save_worker()。
+ */
 static void stats_rollover_locked(void)
 {
     const int32_t day = today_key();
-    if (day == 0) {
+    if (day == 0 || s_snap.day_key == day) {
         return;
     }
-    const int32_t stored_day = sys_config_get_i32_or(SYS_KEY_FOCUS_DAY, 0);
-    if (stored_day != day) {
+
+    if (s_snap.day_key != 0) {
+        /* 确实是新的一天：清零内存里的「今日」计数。
+         * day_key == 0 表示这是开机后第一次拿到日期（或者 NVS 里没有记录），
+         * 此时计数本就该保持开机读出来的值，只记账不清零。 */
         s_snap.today_sessions = 0;
         s_snap.today_minutes = 0;
-        (void)sys_config_set_i32(SYS_KEY_FOCUS_DAY, day);
-        (void)sys_config_set_i32(SYS_KEY_FOCUS_CNT, 0);
-        (void)sys_config_set_i32(SYS_KEY_FOCUS_MIN, 0);
+        s_stats_dirty = true;
+    }
+    s_snap.day_key = day;
+}
+
+/**
+ * @brief 唤醒落盘 worker（只发通知，不做任何 flash 操作）。
+ *
+ * 可以在持锁或不持锁时调用：xTaskNotifyGive() 不阻塞。
+ */
+static void focus_save_request(void)
+{
+    if (s_save_task != NULL) {
+        xTaskNotifyGive(s_save_task);
+    }
+}
+
+/**
+ * @brief 低优先级统计落盘任务（R07）。
+ *
+ * 不持 s_lock 写 NVS：sys_config_set_i32() 会拿 sys_config 自己的锁并
+ * nvs_commit()，那是 flash 操作。sys_config 没有批量写接口；如果以后加了
+ * （例如一个 set_i32_multi / commit 合并），把下面 4 次 set 换成一次事务即可，
+ * 字段名与语义保持不变。
+ */
+static void focus_save_worker(void *arg)
+{
+    (void)arg;
+
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        /* 合并紧跟其后的多次触发。 */
+        vTaskDelay(pdMS_TO_TICKS(FOCUS_SAVE_DEBOUNCE_MS));
+        (void)ulTaskNotifyTake(pdTRUE, 0);
+
+        int32_t day;
+        int32_t sessions;
+        int32_t minutes;
+        int32_t total;
+
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!s_stats_dirty) {
+            xSemaphoreGive(s_lock);
+            continue;
+        }
+        /* 先清位：写盘期间再有变化会重新置位并再发一次通知，不会丢。 */
+        s_stats_dirty = false;
+        day = s_snap.day_key;
+        sessions = (int32_t)s_snap.today_sessions;
+        minutes = (int32_t)s_snap.today_minutes;
+        total = (int32_t)s_snap.total_sessions;
+        xSemaphoreGive(s_lock);
+
+        esp_err_t err = ESP_OK;
+        if (day != 0) {
+            err = sys_config_set_i32(SYS_KEY_FOCUS_DAY, day);
+        }
+        if (err == ESP_OK) {
+            err = sys_config_set_i32(SYS_KEY_FOCUS_CNT, sessions);
+        }
+        if (err == ESP_OK) {
+            err = sys_config_set_i32(SYS_KEY_FOCUS_MIN, minutes);
+        }
+        if (err == ESP_OK) {
+            err = sys_config_set_i32(SYS_KEY_FOCUS_TOT, total);
+        }
+
+        if (err != ESP_OK) {
+            SYS_LOGW(TAG, "stats not persisted (%s); will retry", esp_err_to_name(err));
+            /* 数据还在内存里：重新置脏，下一次触发再写。 */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_stats_dirty = true;
+            xSemaphoreGive(s_lock);
+        }
     }
 }
 
@@ -104,10 +206,26 @@ static void focus_tick_cb(void *arg)
     focus_completed_t done_evt;
     memset(&done_evt, 0, sizeof(done_evt));
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /*
+     * R07：esp_timer 回调里**不能无界等锁**。定时器任务是所有 esp_timer
+     * 用户共用的，卡在这里等于拖垮整个定时器子系统。等不到就跳过这一秒：
+     * 下一拍照样会来，remaining_sec 最多少走一格。
+     */
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(FOCUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        SYS_LOGW(TAG, "tick skipped: state lock is busy");
+        return;
+    }
+
+    /* 日切检测放在 tick（R08）：纯内存，不碰 NVS。 */
+    stats_rollover_locked();
+    bool dirty = s_stats_dirty;
+
     if (s_snap.state != FOCUS_STATE_RUNNING) {
         timer_set_running(false);
         xSemaphoreGive(s_lock);
+        if (dirty) {
+            focus_save_request();
+        }
         return;
     }
 
@@ -123,17 +241,12 @@ static void focus_tick_cb(void *arg)
         strlcpy(done_evt.label, s_snap.label, sizeof(done_evt.label));
 
         if (done_evt.was_work) {
-            stats_rollover_locked();
             s_snap.today_sessions++;
             s_snap.today_minutes += done_evt.minutes;
             s_snap.total_sessions++;
-            const int32_t day = today_key();
-            if (day != 0) {
-                (void)sys_config_set_i32(SYS_KEY_FOCUS_DAY, day);
-            }
-            (void)sys_config_set_i32(SYS_KEY_FOCUS_CNT, (int32_t)s_snap.today_sessions);
-            (void)sys_config_set_i32(SYS_KEY_FOCUS_MIN, (int32_t)s_snap.today_minutes);
-            (void)sys_config_set_i32(SYS_KEY_FOCUS_TOT, (int32_t)s_snap.total_sessions);
+            /* 计数变了：只置脏 + 让 worker 去写，tick 里绝不做 NVS/flash。 */
+            s_stats_dirty = true;
+            dirty = true;
         }
 
         s_snap.state = FOCUS_STATE_IDLE;
@@ -143,6 +256,11 @@ static void focus_tick_cb(void *arg)
         timer_set_running(false);
     }
     xSemaphoreGive(s_lock);
+
+    if (dirty) {
+        /* 只发任务通知：真正的 4 次 sys_config_set_i32 在 worker 里。 */
+        focus_save_request();
+    }
 
     if (completed) {
         (void)th_bsp_led_set(TH_BSP_LED_OFF);
@@ -174,9 +292,14 @@ esp_err_t focus_get_snapshot(focus_snapshot_t *out)
         memset(out, 0, sizeof(*out));
         return ESP_ERR_INVALID_STATE;
     }
+    /*
+     * R07：这是 LVGL 任务里 1 Hz 的热路径，只做锁内 memcpy。
+     * 不读不写 NVS（旧代码在这里 stats_rollover_locked()，跨天时会做
+     * 1 次 NVS 读 + 3 次 NVS 写，每次写都要 nvs_commit()，UI 会卡在 flash 上）。
+     * 日切已挪到 1 Hz tick 的纯内存判断，落盘由 th_focus_save 异步完成。
+     */
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    stats_rollover_locked();
-    *out = s_snap;
+    memcpy(out, &s_snap, sizeof(*out));
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
@@ -199,7 +322,26 @@ esp_err_t focus_start(uint32_t minutes, focus_phase_t phase, uint32_t todo_id, c
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /*
+     * R38：RUNNING 时不再静默覆盖当前会话。
+     *
+     * 旧行为是「再点一次开始 → todo/label/剩余时间被悄悄换掉」，用户的
+     * 计时凭空重置。现在直接拒绝，调用方（HTTP 回 409、UI 的 page_focus
+     * 本来就只在 IDLE 调用）自己决定怎么提示。
+     *
+     * 只拦 RUNNING：PAUSED 状态允许重新开始，break 阶段（alert_start_break_cb
+     * 在 COMPLETED 之后调用，此时已经是 IDLE）也不受影响。
+     */
+    if (s_snap.state == FOCUS_STATE_RUNNING) {
+        xSemaphoreGive(s_lock);
+        SYS_LOGW(TAG, "start ignored: a session is already running");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 纯内存的日切（不碰 NVS）；落盘统一由 worker 做。 */
     stats_rollover_locked();
+    const bool dirty = s_stats_dirty;
 
     uint32_t mins = minutes;
     if (mins == 0) {
@@ -224,6 +366,10 @@ esp_err_t focus_start(uint32_t minutes, focus_phase_t phase, uint32_t todo_id, c
     }
     timer_set_running(true);
     xSemaphoreGive(s_lock);
+
+    if (dirty) {
+        focus_save_request();
+    }
 
     (void)th_bsp_led_set(phase == FOCUS_PHASE_WORK ? TH_BSP_LED_FOCUS : TH_BSP_LED_SYNC);
     (void)sys_event_post_to(FOCUS_EVENT, FOCUS_EVENT_CHANGED, NULL, 0);
@@ -260,6 +406,8 @@ esp_err_t focus_set_paused(bool paused)
         (void)sys_event_post_to(FOCUS_EVENT, FOCUS_EVENT_CHANGED, NULL, 0);
         (void)sys_notify("focus_changed", NULL);
     }
+    /* 状态迁移统一唤醒落盘 worker（它自己判断有没有东西要写）。 */
+    focus_save_request();
     return ESP_OK;
 }
 
@@ -300,6 +448,7 @@ esp_err_t focus_stop(void)
     (void)th_bsp_led_set(TH_BSP_LED_OFF);
     (void)sys_event_post_to(FOCUS_EVENT, FOCUS_EVENT_CHANGED, NULL, 0);
     (void)sys_notify("focus_changed", NULL);
+    focus_save_request();
     return ESP_OK;
 }
 
@@ -329,6 +478,7 @@ esp_err_t focus_skip(void)
     (void)th_bsp_led_set(TH_BSP_LED_OFF);
     (void)sys_event_post_to(FOCUS_EVENT, FOCUS_EVENT_CHANGED, NULL, 0);
     (void)sys_notify("focus_changed", NULL);
+    focus_save_request();
     return ESP_OK;
 }
 
@@ -403,6 +553,15 @@ static esp_err_t focus_start_post_handler(httpd_req_t *req)
     uint32_t todo_id = 0;
     char label[FOCUS_LABEL_MAX] = { 0 };
 
+    /*
+     * 先看一眼状态：既然 RUNNING 时的 start 会被拒绝，就不该在拒绝之前
+     * 先把 work_min/break_min 写进 NVS（那是对本次请求的副作用）。
+     */
+    focus_snapshot_t before;
+    if (focus_get_snapshot(&before) == ESP_OK && before.state == FOCUS_STATE_RUNNING) {
+        return http_reply_err(req, 409, "a focus session is already running");
+    }
+
     char *body = NULL;
     if (http_read_body(req, &body, NULL) == ESP_OK && body != NULL) {
         cJSON *root = sys_json_parse(body, 16);
@@ -438,7 +597,22 @@ static esp_err_t focus_start_post_handler(httpd_req_t *req)
         cJSON_Delete(root);
     }
 
-    (void)focus_start(minutes, phase, todo_id, label);
+    const esp_err_t start_err = focus_start(minutes, phase, todo_id, label);
+    if (start_err == ESP_ERR_INVALID_STATE) {
+        /*
+         * R38：RUNNING 时拒绝覆盖，回 409 Conflict。
+         *
+         * 响应体选择「错误 JSON」而不是「当前快照」：前端必须知道这次点击
+         * **没有生效**；把 200 + 快照回回去会让人以为切换成功了。当前状态
+         * 由下一次 GET /api/v1/focus 拉取（协议字段一个都没改）。
+         * 这里再判一次是因为上面的状态检查和 focus_start 之间可能有别的
+         * 任务抢先开始会话（HTTP 与 UI 都会调 focus_start）。
+         */
+        return http_reply_err(req, 409, "a focus session is already running");
+    }
+    if (start_err != ESP_OK) {
+        return http_reply_esp_error(req, start_err, "focus start");
+    }
     return reply_snapshot(req);
 }
 
@@ -489,6 +663,8 @@ esp_err_t focus_service_init(void)
     s_snap.today_sessions = (uint32_t)sys_config_get_i32_or(SYS_KEY_FOCUS_CNT, 0);
     s_snap.today_minutes = (uint32_t)sys_config_get_i32_or(SYS_KEY_FOCUS_MIN, 0);
     s_snap.total_sessions = (uint32_t)sys_config_get_i32_or(SYS_KEY_FOCUS_TOT, 0);
+    /* 一次性把「这些计数属于哪一天」读进内存（R08）；之后日切只看内存。 */
+    s_snap.day_key = sys_config_get_i32_or(SYS_KEY_FOCUS_DAY, 0);
     stats_rollover_locked();
 
     const esp_timer_create_args_t args = {
@@ -501,6 +677,20 @@ esp_err_t focus_service_init(void)
     if (err != ESP_OK) {
         SYS_LOGE(TAG, "timer create failed: %s", esp_err_to_name(err));
         return err;
+    }
+
+    /*
+     * 统计落盘 worker。建不出来不阻断 focus 服务本身（计时/UI 都在内存里），
+     * 只是跨天归零后写不回 NVS —— 绝对不能在热路径上退化成同步写，
+     * 所以这里只告警。任务只在 init 建一次。
+     */
+    if (xTaskCreate(focus_save_worker, "th_focus_save", FOCUS_SAVE_TASK_STACK,
+                    NULL, FOCUS_SAVE_TASK_PRIO, &s_save_task) != pdPASS) {
+        s_save_task = NULL;
+        SYS_LOGW(TAG, "no task for the stats writer; daily stats stay in memory only");
+    } else if (s_stats_dirty) {
+        /* 开机时已经完成了一次日切：把归零后的值尽快写回 NVS。 */
+        focus_save_request();
     }
 
     (void)http_router_register("/api/v1/focus", HTTP_GET, focus_get_handler);

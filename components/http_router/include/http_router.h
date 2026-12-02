@@ -114,8 +114,9 @@ void http_router_set_auth_check(http_auth_check_t check);
 /**
  * @brief Ask the installed hook whether @p req may proceed.
  *
- * Returns true when no hook is installed (fail-open) - sync_server always
- * installs one, so this only affects tests.
+ * Fails **closed**: without a hook there is no way to decide, so protected
+ * routes are rejected. sync_server installs the hook before it starts httpd,
+ * so a running server always has one.
  */
 bool http_router_check_auth(httpd_req_t *req);
 

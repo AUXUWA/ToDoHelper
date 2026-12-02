@@ -27,6 +27,29 @@ static uint32_t s_selected_min = 25;
 
 static const uint32_t s_presets[3] = { 15, 25, 45 };
 
+/**
+ * What is currently on screen.
+ *
+ * The 1 Hz FOCUS_EVENT_TICK used to rewrite the time, phase, task, arc, stats,
+ * primary button and all three preset buttons every second - seven widget
+ * writes (and three style rebuilds) per second while a session runs. Only the
+ * time label and the arc really change at 1 Hz; everything else is compared
+ * against this snapshot first (R06).
+ */
+typedef struct {
+    bool valid;
+    uint32_t remaining_sec;
+    uint32_t total_sec;
+    focus_state_t state;
+    focus_phase_t phase;
+    uint32_t today_sessions;
+    uint32_t today_minutes;
+    uint32_t selected_min;
+    char label[FOCUS_LABEL_MAX];
+} focus_fingerprint_t;
+
+static focus_fingerprint_t s_fp;
+
 static void focus_refresh(void)
 {
     focus_snapshot_t snap;
@@ -34,13 +57,39 @@ static void focus_refresh(void)
         return;
     }
 
-    const uint32_t mins = snap.remaining_sec / 60;
-    const uint32_t secs = snap.remaining_sec % 60;
-    if (s_time_lbl != NULL) {
-        lv_label_set_text_fmt(s_time_lbl, "%02u:%02u", (unsigned)mins, (unsigned)secs);
+    const focus_fingerprint_t prev = s_fp;
+    const bool first = !prev.valid;
+    const char *task = snap.label[0] ? snap.label : "专注时光";
+
+    const bool time_changed = first || prev.remaining_sec != snap.remaining_sec;
+    const bool phase_changed = first || prev.phase != snap.phase;
+    const bool state_changed = first || prev.state != snap.state;
+    const bool task_changed = first || strcmp(prev.label, task) != 0;
+    const bool stats_changed = first || prev.today_sessions != snap.today_sessions ||
+                               prev.today_minutes != snap.today_minutes;
+    const bool arc_changed = first || prev.remaining_sec != snap.remaining_sec ||
+                             prev.total_sec != snap.total_sec;
+    const bool presets_changed = first || prev.state != snap.state ||
+                                 prev.selected_min != s_selected_min;
+
+    s_fp.valid = true;
+    s_fp.remaining_sec = snap.remaining_sec;
+    s_fp.total_sec = snap.total_sec;
+    s_fp.state = snap.state;
+    s_fp.phase = snap.phase;
+    s_fp.today_sessions = snap.today_sessions;
+    s_fp.today_minutes = snap.today_minutes;
+    s_fp.selected_min = s_selected_min;
+    strlcpy(s_fp.label, task, sizeof(s_fp.label));
+
+    /* The only 1 Hz write: the countdown itself. */
+    if (time_changed && s_time_lbl != NULL) {
+        lv_label_set_text_fmt(s_time_lbl, "%02u:%02u",
+                              (unsigned)(snap.remaining_sec / 60u),
+                              (unsigned)(snap.remaining_sec % 60u));
     }
 
-    if (s_phase_lbl != NULL) {
+    if ((state_changed || phase_changed) && s_phase_lbl != NULL) {
         const char *pt = (snap.phase == FOCUS_PHASE_BREAK) ? "短休息" : "专注中";
         if (snap.state == FOCUS_STATE_IDLE) {
             pt = (snap.phase == FOCUS_PHASE_BREAK) ? "准备休息" : "准备专注";
@@ -53,26 +102,28 @@ static void focus_refresh(void)
             (snap.phase == FOCUS_PHASE_BREAK) ? UI_COLOR_SUCCESS : UI_COLOR_TEXT_SUB, 0);
     }
 
-    if (s_task_lbl != NULL) {
-        lv_label_set_text(s_task_lbl, snap.label[0] ? snap.label : "专注时光");
+    if (task_changed && s_task_lbl != NULL) {
+        lv_label_set_text(s_task_lbl, task);
     }
 
-    if (s_arc != NULL) {
+    if (arc_changed && s_arc != NULL) {
         const uint32_t total = (snap.total_sec > 0) ? snap.total_sec : 1;
         const int32_t pct = (int32_t)((snap.remaining_sec * 1000u) / total);
         lv_arc_set_value(s_arc, pct);
-        lv_obj_set_style_arc_color(
-            s_arc,
-            (snap.phase == FOCUS_PHASE_BREAK) ? UI_COLOR_SUCCESS : UI_COLOR_PRIMARY,
-            LV_PART_INDICATOR);
+        if (phase_changed) {
+            lv_obj_set_style_arc_color(
+                s_arc,
+                (snap.phase == FOCUS_PHASE_BREAK) ? UI_COLOR_SUCCESS : UI_COLOR_PRIMARY,
+                LV_PART_INDICATOR);
+        }
     }
 
-    if (s_stats_pill != NULL) {
+    if (stats_changed && s_stats_pill != NULL) {
         lv_label_set_text_fmt(s_stats_pill, "今日 %u 番茄 · %u 分钟",
                               (unsigned)snap.today_sessions, (unsigned)snap.today_minutes);
     }
 
-    if (s_primary_lbl != NULL) {
+    if ((state_changed || phase_changed) && s_primary_lbl != NULL) {
         if (snap.state == FOCUS_STATE_RUNNING) {
             lv_label_set_text(s_primary_lbl, "暂停专注");
         } else if (snap.state == FOCUS_STATE_PAUSED) {
@@ -83,18 +134,22 @@ static void focus_refresh(void)
         }
     }
 
-    for (int i = 0; i < 3; i++) {
-        if (s_preset_btn[i] == NULL) {
-            continue;
-        }
-        const bool sel = (snap.state == FOCUS_STATE_IDLE && s_presets[i] == s_selected_min);
-        page_style_button(s_preset_btn[i],
-                          sel ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT,
-                          sel ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_SUB,
-                          true);
-        lv_obj_t *lbl = lv_obj_get_child(s_preset_btn[i], 0);
-        if (lbl != NULL) {
-            lv_obj_set_style_text_color(lbl, sel ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_SUB, 0);
+    /* Style rebuild is expensive: only when the selected preset or the
+     * idle/running mode actually changed, never on a tick. */
+    if (presets_changed) {
+        for (int i = 0; i < 3; i++) {
+            if (s_preset_btn[i] == NULL) {
+                continue;
+            }
+            const bool sel = (snap.state == FOCUS_STATE_IDLE && s_presets[i] == s_selected_min);
+            page_style_button(s_preset_btn[i],
+                              sel ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT,
+                              sel ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_SUB,
+                              true);
+            lv_obj_t *lbl = lv_obj_get_child(s_preset_btn[i], 0);
+            if (lbl != NULL) {
+                lv_obj_set_style_text_color(lbl, sel ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_SUB, 0);
+            }
         }
     }
 }
@@ -332,12 +387,17 @@ static esp_err_t focus_create(lv_obj_t *parent)
 
     (void)ui_event_bind(FOCUS_EVENT, FOCUS_EVENT_CHANGED, UI_PAGE_FOCUS, 0);
     (void)ui_event_bind(FOCUS_EVENT, FOCUS_EVENT_TICK, UI_PAGE_FOCUS, 0);
+    /* Fresh widgets: the first refresh has to write every field once. */
+    s_fp.valid = false;
     focus_refresh();
     return ESP_OK;
 }
 
 static esp_err_t focus_on_show(void)
 {
+    /* The session kept running while another page was visible: invalidate so
+     * every field is re-checked once on the frame the page appears. */
+    s_fp.valid = false;
     focus_refresh();
     return ESP_OK;
 }

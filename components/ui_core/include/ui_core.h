@@ -128,6 +128,21 @@ esp_err_t ui_nav_back(void);
 /** @brief True when there is a page to go back to. */
 bool ui_nav_can_back(void);
 
+/**
+ * @brief Observer called after a page switch completed.
+ *
+ * @p from is the page that was visible (UI_PAGE_MAX on the very first switch),
+ * @p to is the page that is now visible. The hook runs inside the switch, i.e.
+ * in the LVGL task for every UI-originated navigation and with the LVGL lock
+ * held for the rare service-originated switch, so it may touch widgets.
+ *
+ * There is exactly one hook; passing NULL removes it.
+ */
+typedef void (*ui_page_change_fn_t)(ui_page_id_t from, ui_page_id_t to);
+
+/** @brief Install (or clear) the page-change hook. */
+esp_err_t ui_core_set_page_change_hook(ui_page_change_fn_t fn);
+
 /* ------------------------------------------------------------------------ */
 /* Threading                                                                 */
 /* ------------------------------------------------------------------------ */
@@ -176,12 +191,28 @@ esp_err_t ui_event_bind(esp_event_base_t base, int32_t event_id, ui_page_id_t pa
 esp_err_t ui_event_bind_all(esp_event_base_t base, ui_page_id_t page, size_t data_size);
 
 /**
+ * @brief Like ui_event_bind(), but the payload is a NUL terminated string.
+ *
+ * @p max_len is the capacity of the publisher's buffer, not the length of the
+ * current message. ui_core copies only `strnlen(data, max_len) + 1` bytes, so a
+ * 1 KB binding declaration no longer makes every streamed chunk copy (and read)
+ * 1 KB, and the queued node shrinks with the actual text. Use this only when
+ * the publisher really posts a NUL terminated string (`strlen(s) + 1`).
+ */
+esp_err_t ui_event_bind_str(esp_event_base_t base, int32_t event_id, ui_page_id_t page,
+                            size_t max_len);
+
+/**
  * @brief Subscribe a plain handler to a shared-loop event, marshalled into the
  *        LVGL task. Used by ui_core itself and by non-page UI modules such as
  *        idle_face.
  */
 esp_err_t ui_event_subscribe(esp_event_base_t base, int32_t event_id, size_t data_size,
                              ui_event_fn_t handler);
+
+/** @brief String payload variant of ui_event_subscribe(); see ui_event_bind_str(). */
+esp_err_t ui_event_subscribe_str(esp_event_base_t base, int32_t event_id, size_t max_len,
+                                 ui_event_fn_t handler);
 
 /* ------------------------------------------------------------------------ */
 /* Common widgets                                                            */
