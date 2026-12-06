@@ -154,7 +154,7 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
   会退化成整张 FAT 遍历，而它被设置页的 5 s 定时器在 **LVGL 锁内**调用
   （AGENT.md 9.0.1.1 第 1 条）；pinned 分区那行每 5 秒重复的 INFO 降为 DEBUG。
 
-### Verified（真机 COM34，2026-10-26，WiFi 已连 192.168.137.138）
+### Verified（真机 COM34，2026-10-26，WiFi 已连 192.168.1.50）
 
 | 项 | 2.2.1 | 2.2.2 |
 |---|---|---|
@@ -241,7 +241,7 @@ tone/text_lang/split_method 全丢，GPT-SoVITS 收到的是无参数请求。
 
 设备端 ASR/TTS 端点（`voice/config`）接上电脑上的**明日香 GPT-SoVITS v2Pro**：
 
-- **电脑侧网关** `D:\project\Voice\GPT-SoVITS-v2pro-20261006\gateway\voice_gateway.py`
+- **电脑侧网关** `<voice_gateway>/gateway/voice_gateway.py`
   （用整合包自带 runtime 跑，零新环境）：`/asr`（funasr 中文 paraformer，整合包
   自带模型）+ `/tts`（转发本机 api_v2 :9880 明日香模型，32k→16k 重采样）+
   `/health`（带 CORS，供上位机浏览器直测）；`start_voice.bat` 一键起两个服务。
@@ -734,8 +734,8 @@ SNTP 查询发不出去 → **时钟永远同步不上**。
 ### 真机验证
 
 ```
-TH:wifi: static address 192.168.137.138 (gw 192.168.137.1, mask 255.255.255.0)
-TH:wifi: DNS server 192.168.137.1
+TH:wifi: static address 192.168.1.50 (gw 192.168.1.1, mask 255.255.255.0)
+TH:wifi: DNS server 192.168.1.1
 TH:calendar: SNTP started (ntp.aliyun.com)
 TH:calendar: time synchronised: 1792562190
 ```
@@ -775,7 +775,7 @@ DeepSeek Key、墨墨令牌、WiFi 密码、HTTP 鉴权令牌**一条都不在�
 
 ### 历史里的残留（**不改写**）
 
-* 板子的真实 MAC（`1C:29:04:D0:71:B6`）在**早期提交**里出现过 9 次，
+* 板子的真实 MAC（`1c:29:04:xx:xx:xx`）在**早期提交**里出现过 9 次，
   当时的提交就把它打码了（当前树里没有）；
 * 热点 SSID 在历史里出现过 9 次。
 
