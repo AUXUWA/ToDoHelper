@@ -6,9 +6,31 @@
 
 /**
  * @file page_word.c
- * @brief FR5: Self-maintained flashcard study page with flip, 3-way SSP-MMC
- *        grading, same-session re-queue badge, quick SD book switcher,
- *        personal notebook star toggle, TTS pronunciation, and push-to-desktop.
+ * @brief Editorial 2-column Bento flashcard study page for 800x480 screen.
+ *
+ * Layout (zero-scroll 772x408 usable canvas, dark-gallery aesthetic matching
+ * page_weather.c, page_calendar.c, and page_todo.c):
+ *   - Header (44 px):
+ *       [Back] "单词背诵"        [词书: ...] [朗读] [☆ 生词本]
+ *   - Main Bento Split (flex_grow=1, ~352 px tall):
+ *       Left Column (flex_grow=1, ~520 px):
+ *         1. Hero Flashcard (flex_grow=1):
+ *            - Top meta row: queue/requeue/push pill + Lv./halflife caption
+ *            - Giant spelling (UI_FONT_HUGE) + accent phonetic
+ *            - Reveal area (divider + meaning + scrollable bilingual example/note)
+ *            - Unrevealed prompt: "轻触卡片查看释义与双语例句"
+ *         2. Bottom Action Bar (46 px):
+ *            - Unrevealed: full-width [查看释义] white CTA
+ *            - Revealed  : 3-way SSP-MMC grading [不认识] [模糊] [认识]
+ *       Right Column (240 px):
+ *         1. Today Progress Card: streak badge, today_reviewed / daily_target,
+ *            hairline progress bar.
+ *         2. Book Stats Card: 待复习 / 已掌握 / 生词本 KV rows + [重头开始队列].
+ *
+ * Performance & memory invariants preserved:
+ *   - On-demand word_next_worker (15 s idle auto-delete) keeps SD I/O off LVGL
+ *   - Flashcard inner content destroyed on_hide() and rebuilt on_show()
+ *   - Dirty-checked label updates, zero blocking disk/NVS calls in callbacks
  */
 
 #include <stdio.h>
@@ -26,17 +48,36 @@
 
 static const char *TAG = "page_word";
 
-static lv_obj_t *s_parent;
-static lv_obj_t *s_book_btn;
+/* Shell containers (built once) */
 static lv_obj_t *s_book_btn_label;
-static lv_obj_t *s_progress_label;
-static lv_obj_t *s_card;
-static lv_obj_t *s_card_label;
-static lv_obj_t *s_hint_label;
-static lv_obj_t *s_grade_bar;
+static lv_obj_t *s_star_btn;
 static lv_obj_t *s_star_btn_label;
-static lv_obj_t *s_stats_label;
-static int32_t s_content_index;
+static lv_obj_t *s_card_slot;
+static lv_obj_t *s_reveal_btn;
+static lv_obj_t *s_grade_bar;
+
+/* Right Bento dashboard widgets (lightweight shell) */
+static lv_obj_t *s_streak_pill;
+static lv_obj_t *s_streak_label;
+static lv_obj_t *s_today_big;
+static lv_obj_t *s_today_bar;
+static lv_obj_t *s_stat_due;
+static lv_obj_t *s_stat_learned;
+static lv_obj_t *s_stat_nb;
+
+/* Dynamic flashcard content (destroyed on_hide, rebuilt on_show) */
+static lv_obj_t *s_card;
+static lv_obj_t *s_queue_pill;
+static lv_obj_t *s_queue_label;
+static lv_obj_t *s_meta_label;
+static lv_obj_t *s_spelling_label;
+static lv_obj_t *s_phonetic_label;
+static lv_obj_t *s_prompt_label;
+static lv_obj_t *s_reveal_wrap;
+static lv_obj_t *s_meaning_label;
+static lv_obj_t *s_example_label;
+static lv_obj_t *s_example_cn_label;
+static lv_obj_t *s_note_label;
 
 static EXT_RAM_BSS_ATTR word_item_t s_word;
 static bool s_have_word;
@@ -45,18 +86,10 @@ static bool s_is_pushed;
 
 static void render_card(void);
 
-/*
- * Card fetching moved off the LVGL task (R04).
- *
- * word_next() may take the slow path of word_service (fopen/fseek/fread/cJSON
- * in hydrate_index()), which used to run inside button callbacks - i.e. with
- * the LVGL lock held, freezing rendering for the whole SD read.
- *
- * A single resident worker owns the cursor: the UI only raises a request,
- * the worker calls word_next() into s_pending_card, and the result is handed
- * back to the LVGL task through ui_run_async(). s_next_busy coalesces repeated
- * clicks so the cursor advances exactly once per visible card.
- */
+/* ------------------------------------------------------------------------ */
+/* On-demand card fetcher (SD I/O off LVGL task, exits after 15 s idle)      */
+/* ------------------------------------------------------------------------ */
+
 static EXT_RAM_BSS_ATTR word_item_t s_pending_card;
 static volatile bool s_next_busy;
 static TaskHandle_t s_next_task;
@@ -66,7 +99,6 @@ static SemaphoreHandle_t s_next_lock;
 static void apply_pending_card(void *arg);
 static void show_load_error(void *arg);
 
-/** On-demand worker: no LVGL call, SD I/O stays here; exits after 15 s idle. */
 static void word_next_worker(void *arg)
 {
     (void)arg;
@@ -86,7 +118,6 @@ static void word_next_worker(void *arg)
     }
 }
 
-/** Runs in the LVGL task (button callback / event handler): only a notify. */
 static void request_next_card(void)
 {
     if (s_next_busy) {
@@ -111,24 +142,20 @@ static void request_next_card(void)
     (void)xTaskNotifyGive(task);
 }
 
-/** Runs in the LVGL task: adopt the card the worker fetched. */
 static void apply_pending_card(void *arg)
 {
     (void)arg;
-
     s_word = s_pending_card;
     s_have_word = true;
     s_revealed = false;
     s_is_pushed = false;
 
-    /* Hidden page: keep the state, render when on_show() runs. */
     if (ui_page_current() == UI_PAGE_WORD) {
         render_card();
     }
     s_next_busy = false;
 }
 
-/** Runs in the LVGL task: keep the current card, tell the user. */
 static void show_load_error(void *arg)
 {
     (void)arg;
@@ -140,132 +167,230 @@ static void show_load_error(void *arg)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Helpers                                                                   */
+/* ------------------------------------------------------------------------ */
+
+static void label_set_if_diff(lv_obj_t *label, const char *text)
+{
+    if (label == NULL || text == NULL) {
+        return;
+    }
+    if (strcmp(lv_label_get_text(label), text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+static void set_visible(lv_obj_t *obj, bool visible)
+{
+    if (obj == NULL) {
+        return;
+    }
+    const bool hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    if (visible && hidden) {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else if (!visible && !hidden) {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
 /* Rendering                                                                 */
 /* ------------------------------------------------------------------------ */
 
-static void render_stats_bar(void)
+static void render_dashboard(void)
 {
-    if (s_stats_label == NULL) {
-        return;
-    }
     word_stats_t st;
     if (word_stats(&st) == ESP_OK) {
-        char buf[128];
-        snprintf(buf, sizeof(buf),
-                 "今日已学 %u · 连续 %u 天 · 待复习 %u · 掌握 %u/%u · 生词本 %u",
-                 (unsigned)st.today_reviewed, (unsigned)st.streak_days,
-                 (unsigned)st.due, (unsigned)st.learned, (unsigned)st.total,
-                 (unsigned)st.notebook_count);
-        lv_label_set_text(s_stats_label, buf);
+        const uint32_t daily = word_get_daily_count();
+        const uint32_t target = (daily > 0) ? daily : WORD_DEFAULT_DAILY_COUNT;
+        const bool goal_met = (st.today_reviewed >= target);
+
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%u / %u", (unsigned)st.today_reviewed, (unsigned)target);
+        label_set_if_diff(s_today_big, buf);
+        if (s_today_big != NULL) {
+            lv_obj_set_style_text_color(s_today_big,
+                                        goal_met ? UI_COLOR_SUCCESS : UI_COLOR_TEXT, 0);
+        }
+
+        if (s_today_bar != NULL) {
+            int32_t pct = (int32_t)((st.today_reviewed * 100u) / target);
+            if (pct > 100) pct = 100;
+            if (lv_bar_get_value(s_today_bar) != pct) {
+                lv_bar_set_value(s_today_bar, pct, LV_ANIM_OFF);
+            }
+            lv_obj_set_style_bg_color(s_today_bar,
+                                      goal_met ? UI_COLOR_SUCCESS : UI_COLOR_PRIMARY,
+                                      LV_PART_INDICATOR);
+        }
+
+        snprintf(buf, sizeof(buf), "连续 %u 天", (unsigned)st.streak_days);
+        label_set_if_diff(s_streak_label, buf);
+        if (s_streak_label != NULL && s_streak_pill != NULL) {
+            const lv_color_t sc = (st.streak_days > 0) ? UI_COLOR_WARNING : UI_COLOR_TEXT_MUTED;
+            lv_obj_set_style_text_color(s_streak_label, sc, 0);
+            lv_obj_set_style_border_color(s_streak_pill,
+                                          (st.streak_days > 0) ? UI_COLOR_WARNING : UI_COLOR_BORDER,
+                                          0);
+        }
+
+        snprintf(buf, sizeof(buf), "%u", (unsigned)st.due);
+        label_set_if_diff(s_stat_due, buf);
+        if (s_stat_due != NULL) {
+            lv_obj_set_style_text_color(s_stat_due,
+                                        st.due > 0 ? UI_COLOR_WARNING : UI_COLOR_SUCCESS, 0);
+        }
+
+        snprintf(buf, sizeof(buf), "%u / %u", (unsigned)st.learned, (unsigned)st.total);
+        label_set_if_diff(s_stat_learned, buf);
+
+        snprintf(buf, sizeof(buf), "%u", (unsigned)st.notebook_count);
+        label_set_if_diff(s_stat_nb, buf);
     } else if (word_book_state() == WORD_BOOK_LOADING) {
-        lv_label_set_text(s_stats_label, "词库索引加载中…");
+        label_set_if_diff(s_today_big, "加载中");
+        label_set_if_diff(s_stat_due, "--");
+        label_set_if_diff(s_stat_learned, "--");
+        label_set_if_diff(s_stat_nb, "--");
     } else {
-        lv_label_set_text(s_stats_label, "词库暂不可用");
+        label_set_if_diff(s_today_big, "--");
+        label_set_if_diff(s_stat_due, "--");
+        label_set_if_diff(s_stat_learned, "--");
+        label_set_if_diff(s_stat_nb, "--");
     }
 }
 
 static void render_book_badge(void)
 {
     if (s_book_btn_label != NULL) {
-        char buf[128];
+        char buf[96];
         snprintf(buf, sizeof(buf), "词书: %s", word_get_book_title());
-        lv_label_set_text(s_book_btn_label, buf);
+        label_set_if_diff(s_book_btn_label, buf);
     }
 }
 
 static void render_star_button(void)
 {
-    if (s_star_btn_label == NULL) {
+    if (s_star_btn_label == NULL || s_star_btn == NULL) {
         return;
     }
     const bool starred = s_have_word && s_word.in_notebook;
-    lv_label_set_text(s_star_btn_label, starred ? "★ 已收藏" : "☆ 生词本");
+    label_set_if_diff(s_star_btn_label, starred ? "★ 已收藏" : "☆ 生词本");
+    lv_obj_set_style_text_color(s_star_btn_label,
+                                starred ? UI_COLOR_WARNING : UI_COLOR_TEXT_SUB, 0);
+    lv_obj_set_style_border_color(s_star_btn,
+                                  starred ? UI_COLOR_WARNING : UI_COLOR_BORDER, 0);
 }
 
 static void render_card(void)
 {
     render_book_badge();
-    render_stats_bar();
+    render_dashboard();
     render_star_button();
 
-    if (s_card_label == NULL || s_hint_label == NULL) {
+    if (s_card == NULL || s_spelling_label == NULL) {
         return;
     }
 
     const word_book_state_t bst = word_book_state();
     if (!s_have_word) {
+        set_visible(s_queue_pill, false);
+        label_set_if_diff(s_meta_label, "");
+        set_visible(s_phonetic_label, false);
+        set_visible(s_reveal_wrap, false);
+        set_visible(s_prompt_label, true);
+        set_visible(s_reveal_btn, false);
+        set_visible(s_grade_bar, false);
+
+        lv_obj_set_style_text_font(s_spelling_label, ui_font(UI_FONT_TITLE), 0);
         if (bst == WORD_BOOK_LOADING) {
-            lv_label_set_text(s_card_label, "词库加载中…");
-            lv_label_set_text(s_hint_label, "正在后台建立 SD 卡词书索引");
+            label_set_if_diff(s_spelling_label, "词库加载中…");
+            label_set_if_diff(s_prompt_label, "正在后台建立 SD 卡词书索引");
         } else if (bst == WORD_BOOK_FAILED) {
-            lv_label_set_text(s_card_label, "词库加载失败");
-            lv_label_set_text(s_hint_label, "请在手机 App 或网页端检查/上传词书");
+            label_set_if_diff(s_spelling_label, "词库加载失败");
+            label_set_if_diff(s_prompt_label, "请在手机 App 或网页端检查/上传词书");
         } else {
-            lv_label_set_text(s_card_label, "当前词书为空");
-            lv_label_set_text(s_hint_label, "点击左上角切换词书，或在手机 App 添加生词");
-        }
-        lv_label_set_text(s_progress_label, "");
-        if (s_grade_bar != NULL) {
-            lv_obj_add_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
+            label_set_if_diff(s_spelling_label, "当前词书为空");
+            label_set_if_diff(s_prompt_label, "点击顶部切换词书，或在手机 App 添加生词");
         }
         return;
     }
 
-    if (s_progress_label != NULL) {
-        size_t pos = 0, total = 0;
-        (void)word_queue_position(&pos, &total);
-        char pbuf[96];
-        if (s_is_pushed) {
-            snprintf(pbuf, sizeof(pbuf), "手机推送词卡 · Lv.%u", (unsigned)s_word.level);
-        } else if (s_word.is_requeue) {
-            snprintf(pbuf, sizeof(pbuf), "今日 %u / %u · [错词回炉 #%u]",
-                     (unsigned)pos, (unsigned)total, (unsigned)s_word.requeue_count);
-        } else {
-            snprintf(pbuf, sizeof(pbuf), "今日 %u / %u · Lv.%u · 半衰期 %.1f天",
-                     (unsigned)pos, (unsigned)total, (unsigned)s_word.level,
-                     (double)s_word.halflife);
-        }
-        lv_label_set_text(s_progress_label, pbuf);
+    /* Top queue badge & SSP-MMC metadata */
+    size_t pos = 0, total = 0;
+    (void)word_queue_position(&pos, &total);
+    char qbuf[48];
+    lv_color_t qcolor = UI_COLOR_TEXT_SUB;
+    if (s_is_pushed) {
+        strlcpy(qbuf, "手机推送", sizeof(qbuf));
+        qcolor = UI_COLOR_ACCENT;
+    } else if (s_word.is_requeue) {
+        snprintf(qbuf, sizeof(qbuf), "错词回炉 #%u", (unsigned)s_word.requeue_count);
+        qcolor = UI_COLOR_WARNING;
+    } else {
+        snprintf(qbuf, sizeof(qbuf), "今日 %u / %u", (unsigned)pos, (unsigned)total);
+        qcolor = UI_COLOR_TEXT_SUB;
+    }
+    set_visible(s_queue_pill, true);
+    label_set_if_diff(s_queue_label, qbuf);
+    lv_obj_set_style_text_color(s_queue_label, qcolor, 0);
+    lv_obj_set_style_border_color(s_queue_pill,
+                                  (s_is_pushed || s_word.is_requeue) ? qcolor : UI_COLOR_BORDER, 0);
+
+    char mbuf[48];
+    snprintf(mbuf, sizeof(mbuf), "Lv.%u · 半衰期 %.1f天",
+             (unsigned)s_word.level, (double)s_word.halflife);
+    label_set_if_diff(s_meta_label, mbuf);
+
+    /* Spelling + Phonetic */
+    const bool long_word = (strlen(s_word.spelling) > 15);
+    lv_obj_set_style_text_font(s_spelling_label,
+                               ui_font(long_word ? UI_FONT_TITLE : UI_FONT_HUGE), 0);
+    label_set_if_diff(s_spelling_label, s_word.spelling);
+
+    const bool has_phon = (s_word.phonetic[0] != '\0');
+    set_visible(s_phonetic_label, has_phon);
+    if (has_phon) {
+        label_set_if_diff(s_phonetic_label, s_word.phonetic);
     }
 
-    static EXT_RAM_BSS_ATTR char s_text_buf[1024];
     if (!s_revealed) {
-        if (s_word.phonetic[0] != '\0') {
-            snprintf(s_text_buf, sizeof(s_text_buf), "%s\n\n%s",
-                     s_word.spelling, s_word.phonetic);
-        } else {
-            snprintf(s_text_buf, sizeof(s_text_buf), "%s", s_word.spelling);
-        }
-        lv_obj_set_style_text_font(s_card_label, ui_font(UI_FONT_TITLE), 0);
-        lv_label_set_text(s_card_label, s_text_buf);
-        lv_label_set_text(s_hint_label, "轻触卡片查看释义与双语例句");
-        if (s_grade_bar != NULL) {
-            lv_obj_add_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
-        }
+        set_visible(s_reveal_wrap, false);
+        set_visible(s_prompt_label, true);
+        label_set_if_diff(s_prompt_label, "轻触卡片或下方按钮查看释义与例句");
+        set_visible(s_reveal_btn, true);
+        set_visible(s_grade_bar, false);
     } else {
-        size_t used = 0;
-        used += (size_t)snprintf(s_text_buf + used, sizeof(s_text_buf) - used,
-                                 "%s  %s\n\n%s",
-                                 s_word.spelling, s_word.phonetic,
-                                 s_word.meaning[0] ? s_word.meaning : "（暂无释义）");
-        if (s_word.example[0] != '\0' && used + 16 < sizeof(s_text_buf)) {
-            used += (size_t)snprintf(s_text_buf + used, sizeof(s_text_buf) - used,
-                                     "\n\n%s", s_word.example);
+        set_visible(s_prompt_label, false);
+        set_visible(s_reveal_wrap, true);
+        if (s_reveal_wrap != NULL) {
+            lv_obj_scroll_to_y(s_reveal_wrap, 0, LV_ANIM_OFF);
         }
-        if (s_word.example_cn[0] != '\0' && used + 16 < sizeof(s_text_buf)) {
-            used += (size_t)snprintf(s_text_buf + used, sizeof(s_text_buf) - used,
-                                     "\n%s", s_word.example_cn);
+
+        label_set_if_diff(s_meaning_label,
+                          s_word.meaning[0] ? s_word.meaning : "（暂无释义）");
+
+        const bool has_ex = (s_word.example[0] != '\0');
+        set_visible(s_example_label, has_ex);
+        if (has_ex) {
+            label_set_if_diff(s_example_label, s_word.example);
         }
-        if (s_word.note[0] != '\0' && used + 16 < sizeof(s_text_buf)) {
-            (void)snprintf(s_text_buf + used, sizeof(s_text_buf) - used,
-                           "\n\n笔记：%s", s_word.note);
+
+        const bool has_ex_cn = (s_word.example_cn[0] != '\0');
+        set_visible(s_example_cn_label, has_ex_cn);
+        if (has_ex_cn) {
+            label_set_if_diff(s_example_cn_label, s_word.example_cn);
         }
-        lv_obj_set_style_text_font(s_card_label, ui_font(UI_FONT_BODY), 0);
-        lv_label_set_text(s_card_label, s_text_buf);
-        lv_label_set_text(s_hint_label, "请按记忆程度评分（不认识/模糊将在本次回炉重测）");
-        if (s_grade_bar != NULL) {
-            lv_obj_remove_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
+
+        const bool has_note = (s_word.note[0] != '\0');
+        set_visible(s_note_label, has_note);
+        if (has_note) {
+            char nbuf[WORD_NOTE_MAX + 16];
+            snprintf(nbuf, sizeof(nbuf), "笔记：%s", s_word.note);
+            label_set_if_diff(s_note_label, nbuf);
         }
+
+        set_visible(s_reveal_btn, false);
+        set_visible(s_grade_bar, true);
     }
 }
 
@@ -296,7 +421,7 @@ static void star_done_async(void *arg)
     const bool added = (arg != NULL);
     s_word.in_notebook = added;
     render_star_button();
-    render_stats_bar();
+    render_dashboard();
     ui_toast(added ? "已加入生词本" : "已移出生词本");
 }
 
@@ -360,7 +485,7 @@ static void cycle_book_worker(void *arg)
 /* Button callbacks                                                          */
 /* ------------------------------------------------------------------------ */
 
-static void card_clicked_cb(lv_event_t *e)
+static void card_reveal_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_have_word) {
@@ -375,8 +500,6 @@ static void card_clicked_cb(lv_event_t *e)
 
 static void grade_clicked_cb(lv_event_t *e)
 {
-    /* Ignore a second tap while the next card is being fetched: the current
-     * card is still on screen, so an unguarded tap would grade it twice. */
     if (!s_have_word || s_next_busy) {
         return;
     }
@@ -454,8 +577,6 @@ static esp_err_t on_word_event(int32_t event_id, void *data)
     if (event_id == WORD_EVENT_CARD_PUSHED) {
         (void)apply_pushed_card_if_any();
     } else if (event_id == WORD_EVENT_LOADED) {
-        /* 页面绑定的 LOADED：隐藏时由 ui_core 延迟重放（show 之后才会走到
-         * 这里），因此这里只在可见时推进游标——取卡本身交给 worker。 */
         if (visible && !apply_pushed_card_if_any()) {
             request_next_card();
         }
@@ -477,7 +598,7 @@ static esp_err_t on_word_event(int32_t event_id, void *data)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Content block (destroy on hide, rebuild on show to save internal RAM)     */
+/* Dynamic flashcard content (destroy on_hide, rebuild on_show)              */
 /* ------------------------------------------------------------------------ */
 
 static void content_destroy(void)
@@ -485,49 +606,152 @@ static void content_destroy(void)
     if (s_card != NULL) {
         lv_obj_delete(s_card);
         s_card = NULL;
-        s_card_label = NULL;
     }
-    if (s_hint_label != NULL) {
-        lv_obj_delete(s_hint_label);
-        s_hint_label = NULL;
-    }
+    s_queue_pill = NULL;
+    s_queue_label = NULL;
+    s_meta_label = NULL;
+    s_spelling_label = NULL;
+    s_phonetic_label = NULL;
+    s_prompt_label = NULL;
+    s_reveal_wrap = NULL;
+    s_meaning_label = NULL;
+    s_example_label = NULL;
+    s_example_cn_label = NULL;
+    s_note_label = NULL;
 }
 
-static bool content_create(lv_obj_t *parent)
+static bool content_create(void)
 {
-    if (parent == NULL || s_card != NULL) {
+    if (s_card_slot == NULL || s_card != NULL) {
         return s_card != NULL;
     }
 
-    s_card = lv_button_create(parent);
+    s_card = lv_obj_create(s_card_slot);
     if (s_card == NULL) {
         return false;
     }
-    lv_obj_set_width(s_card, LV_PCT(100));
-    lv_obj_set_flex_grow(s_card, 1);
-    page_style_surface(s_card, UI_CARD_RADIUS + 2);
+    lv_obj_remove_style_all(s_card);
+    lv_obj_set_size(s_card, LV_PCT(100), LV_PCT(100));
+    page_style_surface(s_card, UI_CARD_RADIUS);
     lv_obj_set_style_bg_color(s_card, UI_COLOR_SURFACE_ALT, LV_STATE_PRESSED);
     lv_obj_set_style_border_color(s_card, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
-    lv_obj_set_style_pad_all(s_card, 20, 0);
+    lv_obj_set_style_pad_hor(s_card, 20, 0);
+    lv_obj_set_style_pad_ver(s_card, 14, 0);
+    lv_obj_set_style_pad_row(s_card, 8, 0);
     lv_obj_set_flex_flow(s_card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(s_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_add_event_cb(s_card, card_clicked_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_remove_flag(s_card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_card, card_reveal_cb, LV_EVENT_CLICKED, NULL);
 
-    s_card_label = lv_label_create(s_card);
-    lv_obj_set_width(s_card_label, LV_PCT(100));
-    lv_label_set_long_mode(s_card_label, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_align(s_card_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(s_card_label, ui_font(UI_FONT_TITLE), 0);
-    lv_obj_set_style_text_color(s_card_label, UI_COLOR_TEXT, 0);
+    /* Top meta row inside card */
+    lv_obj_t *top = lv_obj_create(s_card);
+    lv_obj_remove_style_all(top);
+    lv_obj_set_width(top, LV_PCT(100));
+    lv_obj_set_height(top, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(top, LV_OBJ_FLAG_CLICKABLE);
 
-    s_hint_label = lv_label_create(parent);
-    lv_obj_set_width(s_hint_label, LV_PCT(100));
-    lv_obj_set_style_text_align(s_hint_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(s_hint_label, ui_font(UI_FONT_SMALL), 0);
-    lv_obj_set_style_text_color(s_hint_label, UI_COLOR_TEXT_MUTED, 0);
+    s_queue_pill = lv_obj_create(top);
+    lv_obj_remove_style_all(s_queue_pill);
+    lv_obj_set_size(s_queue_pill, LV_SIZE_CONTENT, 24);
+    lv_obj_set_style_bg_color(s_queue_pill, UI_COLOR_PILL_BG, 0);
+    lv_obj_set_style_bg_opa(s_queue_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_queue_pill, 1, 0);
+    lv_obj_set_style_border_color(s_queue_pill, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_opa(s_queue_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_queue_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(s_queue_pill, 10, 0);
+    lv_obj_set_flex_flow(s_queue_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_queue_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(s_queue_pill, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_move_to_index(s_card, s_content_index);
-    lv_obj_move_to_index(s_hint_label, s_content_index + 1);
+    s_queue_label = lv_label_create(s_queue_pill);
+    lv_label_set_text(s_queue_label, "");
+    lv_obj_set_style_text_font(s_queue_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_queue_label, UI_COLOR_TEXT_SUB, 0);
+
+    s_meta_label = lv_label_create(top);
+    lv_label_set_text(s_meta_label, "");
+    lv_obj_set_style_text_font(s_meta_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_meta_label, UI_COLOR_TEXT_MUTED, 0);
+
+    /* Word spelling + phonetic */
+    s_spelling_label = lv_label_create(s_card);
+    lv_obj_set_width(s_spelling_label, LV_PCT(100));
+    lv_label_set_long_mode(s_spelling_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_spelling_label, ui_font(UI_FONT_HUGE), 0);
+    lv_obj_set_style_text_color(s_spelling_label, UI_COLOR_TEXT, 0);
+    lv_label_set_text(s_spelling_label, "");
+
+    s_phonetic_label = lv_label_create(s_card);
+    lv_obj_set_width(s_phonetic_label, LV_PCT(100));
+    lv_obj_set_style_text_font(s_phonetic_label, ui_font(UI_FONT_BODY), 0);
+    lv_obj_set_style_text_color(s_phonetic_label, UI_COLOR_ACCENT, 0);
+    lv_label_set_text(s_phonetic_label, "");
+
+    /* Unrevealed prompt */
+    s_prompt_label = lv_label_create(s_card);
+    lv_obj_set_width(s_prompt_label, LV_PCT(100));
+    lv_obj_set_flex_grow(s_prompt_label, 1);
+    lv_obj_set_style_pad_top(s_prompt_label, 36, 0);
+    lv_obj_set_style_text_align(s_prompt_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_prompt_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_prompt_label, UI_COLOR_TEXT_MUTED, 0);
+    lv_label_set_text(s_prompt_label, "");
+
+    /* Revealed detail wrap (scrollable if example+note is long) */
+    s_reveal_wrap = lv_obj_create(s_card);
+    lv_obj_remove_style_all(s_reveal_wrap);
+    lv_obj_set_width(s_reveal_wrap, LV_PCT(100));
+    lv_obj_set_flex_grow(s_reveal_wrap, 1);
+    lv_obj_set_flex_flow(s_reveal_wrap, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_reveal_wrap, 6, 0);
+    lv_obj_set_style_pad_right(s_reveal_wrap, 4, 0);
+    lv_obj_add_flag(s_reveal_wrap, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(s_reveal_wrap, LV_DIR_VER);
+    lv_obj_add_flag(s_reveal_wrap, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *div = lv_obj_create(s_reveal_wrap);
+    lv_obj_remove_style_all(div);
+    lv_obj_set_size(div, LV_PCT(100), 1);
+    lv_obj_set_style_bg_color(div, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
+    lv_obj_set_style_margin_ver(div, 2, 0);
+
+    s_meaning_label = lv_label_create(s_reveal_wrap);
+    lv_obj_set_width(s_meaning_label, LV_PCT(100));
+    lv_label_set_long_mode(s_meaning_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_meaning_label, ui_font(UI_FONT_BODY), 0);
+    lv_obj_set_style_text_color(s_meaning_label, UI_COLOR_TEXT, 0);
+    lv_label_set_text(s_meaning_label, "");
+
+    s_example_label = lv_label_create(s_reveal_wrap);
+    lv_obj_set_width(s_example_label, LV_PCT(100));
+    lv_label_set_long_mode(s_example_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_example_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_example_label, UI_COLOR_TEXT_SUB, 0);
+    lv_obj_set_style_pad_top(s_example_label, 4, 0);
+    lv_label_set_text(s_example_label, "");
+
+    s_example_cn_label = lv_label_create(s_reveal_wrap);
+    lv_obj_set_width(s_example_cn_label, LV_PCT(100));
+    lv_label_set_long_mode(s_example_cn_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_example_cn_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_example_cn_label, UI_COLOR_TEXT_MUTED, 0);
+    lv_label_set_text(s_example_cn_label, "");
+
+    s_note_label = lv_label_create(s_reveal_wrap);
+    lv_obj_set_width(s_note_label, LV_PCT(100));
+    lv_label_set_long_mode(s_note_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_note_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_note_label, UI_COLOR_ACCENT, 0);
+    lv_obj_set_style_pad_top(s_note_label, 4, 0);
+    lv_label_set_text(s_note_label, "");
+
     return true;
 }
 
@@ -535,110 +759,274 @@ static bool content_create(lv_obj_t *parent)
 /* Page lifecycle                                                            */
 /* ------------------------------------------------------------------------ */
 
-static lv_obj_t *make_pill_btn(lv_obj_t *parent, const char *text, lv_color_t bg,
-                               lv_color_t fg, lv_event_cb_t cb, void *ud,
-                               lv_obj_t **out_label)
+static lv_obj_t *header_pill_btn(lv_obj_t *parent, const char *text, lv_color_t fg,
+                                 lv_event_cb_t cb, lv_obj_t **out_lbl)
 {
     lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_height(btn, 42);
-    lv_obj_set_style_bg_color(btn, bg, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(btn, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_border_width(btn, 1, 0);
-    lv_obj_set_style_border_color(btn, UI_COLOR_BORDER, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_set_height(btn, UI_TOUCH_MIN);
+    lv_obj_set_width(btn, LV_SIZE_CONTENT);
+    page_style_button(btn, UI_COLOR_SURFACE, fg, true);
     lv_obj_set_style_pad_hor(btn, 14, 0);
-    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, ud);
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, ui_font(UI_FONT_BODY), 0);
+    lv_obj_set_style_text_font(lbl, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(lbl, fg, 0);
     lv_obj_center(lbl);
-    if (out_label != NULL) {
-        *out_label = lbl;
+    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    if (out_lbl != NULL) {
+        *out_lbl = lbl;
     }
     return btn;
 }
 
+static lv_obj_t *grade_pill_btn(lv_obj_t *parent, const char *text, lv_color_t accent,
+                                bool solid, word_review_result_t grade)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_height(btn, 46);
+    lv_obj_set_flex_grow(btn, 1);
+    if (solid) {
+        page_style_button(btn, accent, UI_COLOR_ON_PRIMARY, true);
+    } else {
+        page_style_button(btn, UI_COLOR_SURFACE, accent, true);
+        lv_obj_set_style_border_color(btn, accent, 0);
+    }
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, ui_font(UI_FONT_BODY), 0);
+    lv_obj_set_style_text_color(lbl, solid ? UI_COLOR_ON_PRIMARY : accent, 0);
+    lv_obj_center(lbl);
+    lv_obj_add_event_cb(btn, grade_clicked_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)grade);
+    return btn;
+}
+
+static lv_obj_t *add_stat_row(lv_obj_t *parent, const char *name, lv_obj_t **out_val)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *k = lv_label_create(row);
+    lv_label_set_text(k, name);
+    lv_obj_set_style_text_font(k, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(k, UI_COLOR_TEXT_MUTED, 0);
+
+    lv_obj_t *v = lv_label_create(row);
+    lv_label_set_text(v, "--");
+    lv_obj_set_style_text_font(v, ui_font(UI_FONT_BODY), 0);
+    lv_obj_set_style_text_color(v, UI_COLOR_TEXT, 0);
+
+    if (out_val != NULL) {
+        *out_val = v;
+    }
+    return row;
+}
+
 static esp_err_t word_create(lv_obj_t *parent)
 {
-    (void)page_header_create(parent, "单词背诵");
-    s_parent = parent;
+    /* Zero-scroll editorial canvas */
+    lv_obj_remove_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Top meta bar: quick book switcher + queue progress */
-    lv_obj_t *meta = lv_obj_create(parent);
-    lv_obj_remove_style_all(meta);
-    lv_obj_set_size(meta, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(meta, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_remove_flag(meta, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_book_btn = make_pill_btn(meta, "词书: 加载中", UI_COLOR_SURFACE_ALT, UI_COLOR_PRIMARY,
-                               book_switch_cb, NULL, &s_book_btn_label);
-    lv_obj_set_height(s_book_btn, 32);
-
-    s_progress_label = lv_label_create(meta);
-    lv_obj_set_style_text_font(s_progress_label, ui_font(UI_FONT_SMALL), 0);
-    lv_obj_set_style_text_color(s_progress_label, UI_COLOR_TEXT_SUB, 0);
-
-    s_content_index = (int32_t)lv_obj_get_child_count(parent);
-    if (!content_create(parent)) {
+    /* ---- Header: [Back] "单词背诵"   [词书] [朗读] [生词本] ---- */
+    lv_obj_t *hdr = page_header_create(parent, "单词背诵");
+    if (hdr == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    lv_obj_set_style_pad_column(hdr, 8, 0);
 
-    /* 3-way grading bar */
-    s_grade_bar = lv_obj_create(parent);
-    lv_obj_remove_style_all(s_grade_bar);
-    lv_obj_set_size(s_grade_bar, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(s_grade_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(s_grade_bar, 10, 0);
-    lv_obj_remove_flag(s_grade_bar, LV_OBJ_FLAG_SCROLLABLE);
+    (void)header_pill_btn(hdr, "词书: 加载中", UI_COLOR_TEXT, book_switch_cb, &s_book_btn_label);
+    (void)header_pill_btn(hdr, "朗读", UI_COLOR_TEXT_SUB, speak_clicked_cb, NULL);
+    s_star_btn = header_pill_btn(hdr, "☆ 生词本", UI_COLOR_TEXT_SUB,
+                                 star_clicked_cb, &s_star_btn_label);
 
-    lv_obj_t *b1 = make_pill_btn(s_grade_bar, "不认识", UI_COLOR_DANGER, UI_COLOR_TEXT,
-                                 grade_clicked_cb, (void *)(uintptr_t)WORD_REVIEW_UNKNOWN, NULL);
-    lv_obj_t *b2 = make_pill_btn(s_grade_bar, "模糊", UI_COLOR_WARNING, lv_color_hex(0x09090B),
-                                 grade_clicked_cb, (void *)(uintptr_t)WORD_REVIEW_FUZZY, NULL);
-    lv_obj_t *b3 = make_pill_btn(s_grade_bar, "认识", UI_COLOR_SUCCESS, lv_color_hex(0x09090B),
-                                 grade_clicked_cb, (void *)(uintptr_t)WORD_REVIEW_KNOWN, NULL);
-    lv_obj_set_flex_grow(b1, 1);
-    lv_obj_set_flex_grow(b2, 1);
-    lv_obj_set_flex_grow(b3, 1);
+    /* ---- Main 2-column Bento row ---- */
+    lv_obj_t *bento = lv_obj_create(parent);
+    if (bento == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(bento);
+    lv_obj_set_width(bento, LV_PCT(100));
+    lv_obj_set_flex_grow(bento, 1);
+    lv_obj_set_flex_flow(bento, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(bento, UI_PAGE_GAP, 0);
+    lv_obj_remove_flag(bento, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Utility bar + stats */
-    lv_obj_t *util = lv_obj_create(parent);
-    lv_obj_remove_style_all(util);
-    lv_obj_set_size(util, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(util, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(util, 8, 0);
-    lv_obj_set_flex_align(util, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+    /* ==== Left Column (~520 px): Flashcard + Action Bar ==== */
+    lv_obj_t *left = lv_obj_create(bento);
+    if (left == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(left);
+    lv_obj_set_flex_grow(left, 1);
+    lv_obj_set_height(left, LV_PCT(100));
+    lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(left, 10, 0);
+    lv_obj_remove_flag(left, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_card_slot = lv_obj_create(left);
+    if (s_card_slot == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(s_card_slot);
+    lv_obj_set_width(s_card_slot, LV_PCT(100));
+    lv_obj_set_flex_grow(s_card_slot, 1);
+    lv_obj_remove_flag(s_card_slot, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Action Bar: Reveal button (shown before flip) */
+    s_reveal_btn = lv_button_create(left);
+    if (s_reveal_btn != NULL) {
+        lv_obj_set_width(s_reveal_btn, LV_PCT(100));
+        lv_obj_set_height(s_reveal_btn, 46);
+        page_style_button(s_reveal_btn, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
+        lv_obj_t *rl = lv_label_create(s_reveal_btn);
+        lv_label_set_text(rl, "查看释义");
+        lv_obj_set_style_text_font(rl, ui_font(UI_FONT_BODY), 0);
+        lv_obj_set_style_text_color(rl, UI_COLOR_ON_PRIMARY, 0);
+        lv_obj_center(rl);
+        lv_obj_add_event_cb(s_reveal_btn, card_reveal_cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    /* Action Bar: 3-way grading bar (shown after flip) */
+    s_grade_bar = lv_obj_create(left);
+    if (s_grade_bar != NULL) {
+        lv_obj_remove_style_all(s_grade_bar);
+        lv_obj_set_size(s_grade_bar, LV_PCT(100), 46);
+        lv_obj_set_flex_flow(s_grade_bar, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(s_grade_bar, 10, 0);
+        lv_obj_remove_flag(s_grade_bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s_grade_bar, LV_OBJ_FLAG_HIDDEN);
+
+        (void)grade_pill_btn(s_grade_bar, "不认识", UI_COLOR_DANGER, false, WORD_REVIEW_UNKNOWN);
+        (void)grade_pill_btn(s_grade_bar, "模糊", UI_COLOR_WARNING, false, WORD_REVIEW_FUZZY);
+        (void)grade_pill_btn(s_grade_bar, "认识", UI_COLOR_SUCCESS, true, WORD_REVIEW_KNOWN);
+    }
+
+    /* ==== Right Column (240 px): Progress + Book Stats ==== */
+    lv_obj_t *right = lv_obj_create(bento);
+    if (right == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(right);
+    lv_obj_set_width(right, 240);
+    lv_obj_set_height(right, LV_PCT(100));
+    lv_obj_set_flex_flow(right, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(right, UI_PAGE_GAP, 0);
+    lv_obj_remove_flag(right, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Card 1: Today Progress */
+    lv_obj_t *prog = lv_obj_create(right);
+    if (prog == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(prog);
+    lv_obj_set_width(prog, LV_PCT(100));
+    lv_obj_set_height(prog, LV_SIZE_CONTENT);
+    page_style_surface(prog, UI_CARD_RADIUS);
+    lv_obj_set_style_pad_hor(prog, 16, 0);
+    lv_obj_set_style_pad_ver(prog, 14, 0);
+    lv_obj_set_style_pad_row(prog, 10, 0);
+    lv_obj_set_flex_flow(prog, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(prog, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *prog_hdr = lv_obj_create(prog);
+    lv_obj_remove_style_all(prog_hdr);
+    lv_obj_set_width(prog_hdr, LV_PCT(100));
+    lv_obj_set_height(prog_hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(prog_hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(prog_hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_remove_flag(util, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(prog_hdr, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *u_speak = make_pill_btn(util, "朗读", UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT,
-                                      speak_clicked_cb, NULL, NULL);
-    lv_obj_t *u_star = make_pill_btn(util, "☆ 生词本", UI_COLOR_SURFACE_ALT, UI_COLOR_WARNING,
-                                     star_clicked_cb, NULL, &s_star_btn_label);
-    lv_obj_t *u_rst = make_pill_btn(util, "重头开始", UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB,
-                                    restart_clicked_cb, NULL, NULL);
-    lv_obj_set_height(u_speak, 34);
-    lv_obj_set_height(u_star, 34);
-    lv_obj_set_height(u_rst, 34);
+    lv_obj_t *prog_cap = lv_label_create(prog_hdr);
+    lv_label_set_text(prog_cap, "今日已学");
+    lv_obj_set_style_text_font(prog_cap, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(prog_cap, UI_COLOR_TEXT_MUTED, 0);
 
-    s_stats_label = lv_label_create(parent);
-    lv_obj_set_width(s_stats_label, LV_PCT(100));
-    lv_obj_set_style_text_align(s_stats_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(s_stats_label, ui_font(UI_FONT_SMALL), 0);
-    lv_obj_set_style_text_color(s_stats_label, UI_COLOR_TEXT_MUTED, 0);
+    s_streak_pill = lv_obj_create(prog_hdr);
+    lv_obj_remove_style_all(s_streak_pill);
+    lv_obj_set_size(s_streak_pill, LV_SIZE_CONTENT, 22);
+    lv_obj_set_style_bg_color(s_streak_pill, UI_COLOR_PILL_BG, 0);
+    lv_obj_set_style_bg_opa(s_streak_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_streak_pill, 1, 0);
+    lv_obj_set_style_border_color(s_streak_pill, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_opa(s_streak_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_streak_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(s_streak_pill, 8, 0);
+    lv_obj_set_flex_flow(s_streak_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_streak_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(s_streak_pill, LV_OBJ_FLAG_SCROLLABLE);
 
-    /*
-     * LOADED is a pure "the queue is ready, fetch the next card" repaint
-     * trigger: bind it to the page so a hidden page only gets it replayed on
-     * show (page_defer_repaint / page_replay_deferred) instead of advancing the
-     * cursor behind the user's back. The other ids keep the plain subscription
-     * they had through the old ANY_ID binding.
-     */
+    s_streak_label = lv_label_create(s_streak_pill);
+    lv_label_set_text(s_streak_label, "连续 0 天");
+    lv_obj_set_style_text_font(s_streak_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_streak_label, UI_COLOR_TEXT_MUTED, 0);
+
+    s_today_big = lv_label_create(prog);
+    lv_label_set_text(s_today_big, "0 / 15");
+    lv_obj_set_style_text_font(s_today_big, ui_font(UI_FONT_TITLE), 0);
+    lv_obj_set_style_text_color(s_today_big, UI_COLOR_TEXT, 0);
+
+    s_today_bar = lv_bar_create(prog);
+    lv_obj_set_size(s_today_bar, LV_PCT(100), 6);
+    lv_bar_set_range(s_today_bar, 0, 100);
+    lv_bar_set_value(s_today_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_today_bar, UI_COLOR_SURFACE_ALT, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_today_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_today_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_today_bar, UI_COLOR_PRIMARY, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_today_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_today_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+
+    /* Card 2: Stats & Queue Restart */
+    lv_obj_t *stats_card = lv_obj_create(right);
+    if (stats_card == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(stats_card);
+    lv_obj_set_width(stats_card, LV_PCT(100));
+    lv_obj_set_flex_grow(stats_card, 1);
+    page_style_surface(stats_card, UI_CARD_RADIUS);
+    lv_obj_set_style_pad_hor(stats_card, 16, 0);
+    lv_obj_set_style_pad_ver(stats_card, 14, 0);
+    lv_obj_set_style_pad_row(stats_card, 10, 0);
+    lv_obj_set_flex_flow(stats_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(stats_card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *st_cap = lv_label_create(stats_card);
+    lv_label_set_text(st_cap, "词库统计");
+    lv_obj_set_style_text_font(st_cap, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(st_cap, UI_COLOR_TEXT_MUTED, 0);
+
+    add_stat_row(stats_card, "待复习", &s_stat_due);
+    add_stat_row(stats_card, "已掌握", &s_stat_learned);
+    add_stat_row(stats_card, "生词本", &s_stat_nb);
+
+    lv_obj_t *spacer = lv_obj_create(stats_card);
+    lv_obj_remove_style_all(spacer);
+    lv_obj_set_width(spacer, LV_PCT(100));
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_remove_flag(spacer, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *rst_btn = lv_button_create(stats_card);
+    if (rst_btn != NULL) {
+        lv_obj_set_width(rst_btn, LV_PCT(100));
+        lv_obj_set_height(rst_btn, 40);
+        page_style_button(rst_btn, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB, true);
+        lv_obj_t *rl = lv_label_create(rst_btn);
+        lv_label_set_text(rl, "重头开始队列");
+        lv_obj_set_style_text_font(rl, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(rl, UI_COLOR_TEXT_SUB, 0);
+        lv_obj_center(rl);
+        lv_obj_add_event_cb(rst_btn, restart_clicked_cb, LV_EVENT_CLICKED, NULL);
+    }
+
     (void)ui_event_bind(WORD_EVENT, WORD_EVENT_LOADED, UI_PAGE_WORD, 0);
     (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_CARD_PUSHED, 0, on_word_event);
     (void)ui_event_subscribe(WORD_EVENT, WORD_EVENT_BOOK_LOADING, 0, on_word_event);
@@ -649,7 +1037,7 @@ static esp_err_t word_create(lv_obj_t *parent)
 
 static esp_err_t word_on_show(void)
 {
-    if (!content_create(s_parent)) {
+    if (!content_create()) {
         return ESP_ERR_NO_MEM;
     }
     if (apply_pushed_card_if_any()) {
@@ -674,16 +1062,20 @@ static esp_err_t word_on_hide(void)
 
 static esp_err_t word_destroy(void)
 {
-    s_parent = NULL;
-    s_book_btn = NULL;
+    content_destroy();
     s_book_btn_label = NULL;
-    s_progress_label = NULL;
-    s_card = NULL;
-    s_card_label = NULL;
-    s_hint_label = NULL;
-    s_grade_bar = NULL;
+    s_star_btn = NULL;
     s_star_btn_label = NULL;
-    s_stats_label = NULL;
+    s_card_slot = NULL;
+    s_reveal_btn = NULL;
+    s_grade_bar = NULL;
+    s_streak_pill = NULL;
+    s_streak_label = NULL;
+    s_today_big = NULL;
+    s_today_bar = NULL;
+    s_stat_due = NULL;
+    s_stat_learned = NULL;
+    s_stat_nb = NULL;
     return ESP_OK;
 }
 
