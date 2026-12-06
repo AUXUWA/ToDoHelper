@@ -55,8 +55,8 @@ typedef enum {
 
 /** Capture sample rate requested from the codec. */
 #define VOICE_SAMPLE_RATE 16000
-/** Hard cap on one recording, in milliseconds (protects PSRAM from a stuck mic). */
-#define VOICE_MAX_RECORD_MS 10000
+/** Hard cap on one recording, in milliseconds (60 s = 1.92 MB in PSRAM). */
+#define VOICE_MAX_RECORD_MS 60000
 /** Maximum length of a recognised or synthesised sentence. */
 #define VOICE_TEXT_MAX 512
 

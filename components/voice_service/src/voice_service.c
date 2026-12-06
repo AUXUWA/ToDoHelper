@@ -594,6 +594,7 @@ static void record_task(void *arg)
                 } else if (heard_speech) {
                     if (++silence_samples >= silence_limit) {
                         SYS_LOGI(TAG, "silence truncation after speech (2.5 s)");
+                        s_stop_requested = true;
                         break;
                     }
                 }
@@ -900,6 +901,106 @@ static esp_err_t voice_http_event(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
+/** DeepSeek native ASR tool endpoint (reuses SYS_KEY_AI_API_KEY). */
+#define VOICE_DEEPSEEK_ASR_URL "https://api.deepseek.com/v1/tools/asr"
+#define VOICE_MULTIPART_BOUNDARY "----ToDoHelperBoundary7MA4YWxkTrZu0gW"
+
+static bool deepseek_get_api_key(char *buf, size_t size)
+{
+    if (buf == NULL || size == 0) {
+        return false;
+    }
+    buf[0] = '\0';
+    (void)sys_config_get_str_or(SYS_KEY_AI_API_KEY, buf, size, "");
+    return buf[0] != '\0';
+}
+
+static bool deepseek_has_api_key(void)
+{
+    char key[128];
+    return deepseek_get_api_key(key, sizeof(key));
+}
+
+static bool url_is_deepseek_asr(const char *url)
+{
+    if (url == NULL || url[0] == '\0') {
+        return false;
+    }
+    if (strcmp(url, "deepseek") == 0) {
+        return true;
+    }
+    return strstr(url, "api.deepseek.com") != NULL && strstr(url, "/tools/asr") != NULL;
+}
+
+/**
+ * Decide whether ASR should use DeepSeek's native /v1/tools/asr API.
+ *
+ * Priority:
+ *   1. Explicit custom asr_url (non-DeepSeek) -> custom raw PCM protocol.
+ *   2. Explicit "deepseek" or api.deepseek.com/.../tools/asr -> DeepSeek ASR.
+ *   3. Empty asr_url + configured DeepSeek API key -> automatic DeepSeek ASR.
+ */
+static bool asr_uses_deepseek(const char **out_url)
+{
+    if (s_asr_url[0] == '\0') {
+        if (deepseek_has_api_key()) {
+            if (out_url != NULL) {
+                *out_url = VOICE_DEEPSEEK_ASR_URL;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (url_is_deepseek_asr(s_asr_url)) {
+        if (out_url != NULL) {
+            *out_url = (strcmp(s_asr_url, "deepseek") == 0) ? VOICE_DEEPSEEK_ASR_URL : s_asr_url;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void build_wav_header(uint8_t hdr[44], uint32_t sample_rate, uint16_t channels,
+                             uint16_t bits_per_sample, uint32_t data_bytes)
+{
+    const uint32_t riff_size = 36u + data_bytes;
+    const uint32_t byte_rate = sample_rate * channels * (bits_per_sample / 8u);
+    const uint16_t block_align = (uint16_t)(channels * (bits_per_sample / 8u));
+
+    memcpy(hdr + 0, "RIFF", 4);
+    hdr[4]  = (uint8_t)(riff_size & 0xFFu);
+    hdr[5]  = (uint8_t)((riff_size >> 8) & 0xFFu);
+    hdr[6]  = (uint8_t)((riff_size >> 16) & 0xFFu);
+    hdr[7]  = (uint8_t)((riff_size >> 24) & 0xFFu);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    hdr[16] = 16;
+    hdr[17] = 0;
+    hdr[18] = 0;
+    hdr[19] = 0;
+    hdr[20] = 1;
+    hdr[21] = 0;
+    hdr[22] = (uint8_t)(channels & 0xFFu);
+    hdr[23] = (uint8_t)((channels >> 8) & 0xFFu);
+    hdr[24] = (uint8_t)(sample_rate & 0xFFu);
+    hdr[25] = (uint8_t)((sample_rate >> 8) & 0xFFu);
+    hdr[26] = (uint8_t)((sample_rate >> 16) & 0xFFu);
+    hdr[27] = (uint8_t)((sample_rate >> 24) & 0xFFu);
+    hdr[28] = (uint8_t)(byte_rate & 0xFFu);
+    hdr[29] = (uint8_t)((byte_rate >> 8) & 0xFFu);
+    hdr[30] = (uint8_t)((byte_rate >> 16) & 0xFFu);
+    hdr[31] = (uint8_t)((byte_rate >> 24) & 0xFFu);
+    hdr[32] = (uint8_t)(block_align & 0xFFu);
+    hdr[33] = (uint8_t)((block_align >> 8) & 0xFFu);
+    hdr[34] = (uint8_t)(bits_per_sample & 0xFFu);
+    hdr[35] = (uint8_t)((bits_per_sample >> 8) & 0xFFu);
+    memcpy(hdr + 36, "data", 4);
+    hdr[40] = (uint8_t)(data_bytes & 0xFFu);
+    hdr[41] = (uint8_t)((data_bytes >> 8) & 0xFFu);
+    hdr[42] = (uint8_t)((data_bytes >> 16) & 0xFFu);
+    hdr[43] = (uint8_t)((data_bytes >> 24) & 0xFFu);
+}
+
 /**
  * POST @p body and hand the response back through @p response (heap, the
  * caller frees it) and its byte length through @p response_len.
@@ -907,8 +1008,9 @@ static esp_err_t voice_http_event(esp_http_client_event_t *evt)
  * The length matters for the TTS path: the answer is raw PCM, so it is not
  * text and must not be measured with strlen().
  */
-static esp_err_t http_post(const char *url, const char *content_type, const void *body,
-                          size_t body_len, char **response, size_t *response_len)
+static esp_err_t http_post(const char *url, const char *content_type, const char *auth_header,
+                           const void *body, size_t body_len, char **response,
+                           size_t *response_len)
 {
     *response = NULL;
     if (response_len != NULL) {
@@ -932,6 +1034,9 @@ static esp_err_t http_post(const char *url, const char *content_type, const void
     }
 
     esp_http_client_set_header(client, "Content-Type", content_type);
+    if (auth_header != NULL && auth_header[0] != '\0') {
+        esp_http_client_set_header(client, "Authorization", auth_header);
+    }
     esp_http_client_set_post_field(client, (const char *)body, (int)body_len);
 
     esp_err_t err = esp_http_client_perform(client);
@@ -943,7 +1048,11 @@ static esp_err_t http_post(const char *url, const char *content_type, const void
         return err;
     }
     if (status != 200) {
-        SYS_LOGW(TAG, "speech endpoint returned HTTP %d", status);
+        if (ctx.buf != NULL && ctx.len > 0) {
+            SYS_LOGW(TAG, "speech endpoint returned HTTP %d: %.160s", status, ctx.buf);
+        } else {
+            SYS_LOGW(TAG, "speech endpoint returned HTTP %d", status);
+        }
         free(ctx.buf);
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -959,9 +1068,65 @@ static esp_err_t http_post(const char *url, const char *content_type, const void
     return ESP_OK;
 }
 
+static esp_err_t post_deepseek_asr(const char *url, const int16_t *pcm, size_t sample_count,
+                                   char **response)
+{
+    char api_key[128];
+    if (!deepseek_get_api_key(api_key, sizeof(api_key))) {
+        SYS_LOGW(TAG, "DeepSeek ASR requires ai_api_key");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char auth[144];
+    snprintf(auth, sizeof(auth), "Bearer %s", api_key);
+
+    static const char part_hdr[] =
+        "--" VOICE_MULTIPART_BOUNDARY "\r\n"
+        "Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+        "Content-Type: audio/wav\r\n"
+        "\r\n";
+    static const char part_ftr[] =
+        "\r\n--" VOICE_MULTIPART_BOUNDARY "--\r\n";
+
+    const size_t hdr_len = sizeof(part_hdr) - 1;
+    const size_t ftr_len = sizeof(part_ftr) - 1;
+    const size_t pcm_bytes = sample_count * sizeof(int16_t);
+    const size_t total_len = hdr_len + 44u + pcm_bytes + ftr_len;
+
+    /* Allocate in PSRAM: up to ~1.92 MB for a 60 s recording. */
+    uint8_t *body = heap_caps_malloc(total_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (body == NULL) {
+        body = malloc(total_len);
+    }
+    if (body == NULL) {
+        SYS_LOGE(TAG, "DeepSeek ASR multipart buffer alloc failed (%u B)", (unsigned)total_len);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t pos = 0;
+    memcpy(body + pos, part_hdr, hdr_len);
+    pos += hdr_len;
+    build_wav_header(body + pos, VOICE_SAMPLE_RATE, 1, 16, (uint32_t)pcm_bytes);
+    pos += 44u;
+    memcpy(body + pos, pcm, pcm_bytes);
+    pos += pcm_bytes;
+    memcpy(body + pos, part_ftr, ftr_len);
+    pos += ftr_len;
+
+    const char *content_type = "multipart/form-data; boundary=" VOICE_MULTIPART_BOUNDARY;
+    SYS_LOGI(TAG, "DeepSeek ASR upload: %u ms (%u B wav)", (unsigned)s_pcm_ms,
+             (unsigned)(44u + pcm_bytes));
+    const esp_err_t err = http_post(url, content_type, auth, body, pos, response, NULL);
+    free(body);
+    return err;
+}
+
 bool voice_service_asr_configured(void)
 {
-    return s_asr_url[0] != '\0';
+    if (s_asr_url[0] != '\0') {
+        return url_is_deepseek_asr(s_asr_url) ? deepseek_has_api_key() : true;
+    }
+    return deepseek_has_api_key();
 }
 
 bool voice_service_tts_configured(void)
@@ -1011,8 +1176,14 @@ esp_err_t voice_service_transcribe_last(void)
     }
 
     char *response = NULL;
-    esp_err_t err = http_post(s_asr_url, "application/octet-stream", s_pcm,
-                             s_pcm_count * sizeof(int16_t), &response, NULL);
+    const char *ds_url = NULL;
+    esp_err_t err;
+    if (asr_uses_deepseek(&ds_url)) {
+        err = post_deepseek_asr(ds_url, s_pcm, s_pcm_count, &response);
+    } else {
+        err = http_post(s_asr_url, "application/octet-stream", NULL, s_pcm,
+                        s_pcm_count * sizeof(int16_t), &response, NULL);
+    }
     if (err != ESP_OK) {
         const char *empty = "";
         (void)sys_event_post_to(VOICE_EVENT, VOICE_EVENT_ASR_DONE, empty, 1);
@@ -1083,7 +1254,7 @@ static esp_err_t voice_service_speak_ex(const char *text, const char *extra_json
 
     char *response = NULL;
     size_t response_len = 0;
-    esp_err_t err = http_post(s_tts_url, "application/json", json, strlen(json),
+    esp_err_t err = http_post(s_tts_url, "application/json", NULL, json, strlen(json),
                               &response, &response_len);
     cJSON_free(json);
     if (err != ESP_OK) {
@@ -1313,6 +1484,13 @@ static esp_err_t voice_status_get_handler(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "audio_ready", voice_service_audio_ready());
     cJSON_AddBoolToObject(root, "recording", voice_service_is_recording());
     cJSON_AddBoolToObject(root, "asr_configured", voice_service_asr_configured());
+    const char *asr_prov = "none";
+    if (asr_uses_deepseek(NULL)) {
+        asr_prov = "deepseek";
+    } else if (s_asr_url[0] != '\0') {
+        asr_prov = "custom";
+    }
+    cJSON_AddStringToObject(root, "asr_provider", asr_prov);
     cJSON_AddBoolToObject(root, "tts_configured", voice_service_tts_configured());
     cJSON_AddStringToObject(root, "wake_mode",
                             voice_service_wake_mode_name(voice_service_get_wake_mode()));
@@ -1482,7 +1660,7 @@ esp_err_t voice_service_init(void)
     (void)sys_config_get_str_or(SYS_KEY_TTS_URL, s_tts_url, sizeof(s_tts_url), "");
     s_wake_mode = (voice_wake_mode_t)sys_config_get_i32_or(SYS_KEY_VOICE_WAKE, VOICE_WAKE_BUTTON);
 
-    /* Capture buffer lives in PSRAM: 10 s of 16 kHz mono is 320 KB. */
+    /* Capture buffer lives in PSRAM: 60 s of 16 kHz mono is 1.92 MB. */
     s_pcm = heap_caps_malloc(VOICE_MAX_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (s_pcm == NULL) {
         s_pcm = malloc(VOICE_MAX_SAMPLES * sizeof(int16_t));
