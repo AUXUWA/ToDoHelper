@@ -173,6 +173,8 @@ typedef struct {
 } slider_pending_t;
 
 static slider_pending_t s_pending;
+/** 非零的待机超时记忆值：关闭「永不休眠」时恢复到上一次的秒数。 */
+static int32_t s_last_idle_timeout = 30;
 
 /*
  * 亮度滑块的硬件应用去抖。
@@ -444,12 +446,18 @@ static lv_obj_t *s_slider_objs[SETTINGS_MAX_SLIDERS];
 static lv_obj_t *s_slider_values[SETTINGS_MAX_SLIDERS];
 static size_t s_slider_count;
 static lv_timer_t *s_slider_timer;
+static lv_obj_t *s_never_sleep_btn;
+static lv_obj_t *s_idle_timeout_slider;
+static lv_obj_t *s_idle_timeout_val;
 
 static void settings_tick(lv_timer_t *timer)
 {
     (void)timer;
     for (size_t i = 0; i < s_slider_count; i++) {
         if (s_slider_objs[i] == NULL || s_slider_values[i] == NULL) {
+            continue;
+        }
+        if (s_slider_objs[i] == s_idle_timeout_slider && s_pending.idle_timeout == 0) {
             continue;
         }
         /* Only touch the label when the value actually changed: writing the same
@@ -1420,6 +1428,9 @@ static void settings_state_reset(void)
     s_url_label = NULL;
     s_night_toggle_btn = NULL;
     s_night_brt_btn = NULL;
+    s_never_sleep_btn = NULL;
+    s_idle_timeout_slider = NULL;
+    s_idle_timeout_val = NULL;
 
     /* 滑块：控件没了，句柄也必须清掉，否则 settings_tick() 会去读野指针。 */
     s_slider_count = 0;
@@ -1546,6 +1557,74 @@ static void night_brt_cycle_cb(lv_event_t *e)
     ui_toast("夜间亮度已设为 %ld%%", (long)next);
 }
 
+static void never_sleep_ui_sync(void)
+{
+    const bool never_sleep = (s_pending.idle_timeout == 0);
+    if (s_never_sleep_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_never_sleep_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text(l, never_sleep ? "永不休眠：开" : "永不休眠：关");
+        }
+        page_style_button(s_never_sleep_btn,
+                          never_sleep ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT,
+                          never_sleep ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT,
+                          true);
+        if (l != NULL) {
+            lv_obj_set_style_text_color(l, never_sleep ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT, 0);
+        }
+    }
+    if (s_idle_timeout_slider != NULL) {
+        if (never_sleep) {
+            lv_obj_add_state(s_idle_timeout_slider, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(s_idle_timeout_slider, LV_OPA_40, 0);
+        } else {
+            lv_obj_remove_state(s_idle_timeout_slider, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(s_idle_timeout_slider, LV_OPA_COVER, 0);
+            int32_t slider_val = s_pending.idle_timeout;
+            if (slider_val < s_idle_timeout.min) {
+                slider_val = s_idle_timeout.min;
+            } else if (slider_val > s_idle_timeout.max) {
+                slider_val = s_idle_timeout.max;
+            }
+            lv_slider_set_value(s_idle_timeout_slider, slider_val, LV_ANIM_OFF);
+        }
+    }
+    if (s_idle_timeout_val != NULL) {
+        if (never_sleep) {
+            lv_obj_set_user_data(s_idle_timeout_val, (void *)(intptr_t)-1);
+            lv_label_set_text(s_idle_timeout_val, "永不");
+        } else {
+            const int32_t val = s_pending.idle_timeout;
+            lv_obj_set_user_data(s_idle_timeout_val, (void *)(intptr_t)val);
+            lv_label_set_text_fmt(s_idle_timeout_val, "%ld", (long)val);
+        }
+    }
+}
+
+static void never_sleep_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    th_bsp_report_activity();
+    if (s_pending.idle_timeout == 0) {
+        int32_t restore = s_last_idle_timeout;
+        if (restore < s_idle_timeout.min || restore > s_idle_timeout.max) {
+            restore = 30;
+        }
+        s_pending.idle_timeout = restore;
+        ui_toast("已关闭永不休眠（%ld 秒后待机）", (long)restore);
+    } else {
+        if (s_pending.idle_timeout >= s_idle_timeout.min &&
+            s_pending.idle_timeout <= s_idle_timeout.max) {
+            s_last_idle_timeout = s_pending.idle_timeout;
+        }
+        s_pending.idle_timeout = 0;
+        ui_toast("已开启永不休眠");
+    }
+    s_pending.idle_timeout_dirty = true;
+    never_sleep_ui_sync();
+    slider_save_arm();
+}
+
 static esp_err_t settings_content_build(lv_obj_t *parent)
 {
     /* 上一次建到一半失败时留下的卡片先清掉，免得叠出两套。 */
@@ -1566,7 +1645,7 @@ static esp_err_t settings_content_build(lv_obj_t *parent)
      */
     s_brightness.value = s_pending.brightness;
     s_idle_bright.value = s_pending.idle_brightness;
-    s_idle_timeout.value = s_pending.idle_timeout;
+    s_idle_timeout.value = (s_pending.idle_timeout > 0) ? s_pending.idle_timeout : s_last_idle_timeout;
 
     setting_slider_t *defs[] = { &s_brightness, &s_idle_bright, &s_idle_timeout };
     s_slider_count = 0;
@@ -1578,10 +1657,20 @@ static esp_err_t settings_content_build(lv_obj_t *parent)
         }
         /* add_slider stored the value label in the slider's user data. */
         lv_obj_t *slider = lv_obj_get_child(row, 1);
+        lv_obj_t *val_label = (slider != NULL) ? lv_obj_get_user_data(slider) : NULL;
         s_slider_objs[s_slider_count] = slider;
-        s_slider_values[s_slider_count] = (slider != NULL) ? lv_obj_get_user_data(slider) : NULL;
+        s_slider_values[s_slider_count] = val_label;
+        if (defs[i] == &s_idle_timeout) {
+            s_idle_timeout_slider = slider;
+            s_idle_timeout_val = val_label;
+        }
         s_slider_count++;
     }
+
+    lv_obj_t *never_sleep_row = add_row(display);
+    s_never_sleep_btn = add_button(never_sleep_row, "永不休眠：关", never_sleep_toggle_cb,
+                                   NULL, UI_COLOR_SURFACE_ALT);
+    never_sleep_ui_sync();
 
     lv_obj_t *night_row = add_row(display);
     s_night_toggle_btn = add_button(night_row, "夜间护眼 23-07：关", night_toggle_cb,
@@ -1800,6 +1889,13 @@ static esp_err_t settings_create(lv_obj_t *parent)
     s_pending.brightness = sys_config_get_i32_or(SYS_KEY_BRIGHTNESS, 100);
     s_pending.idle_brightness = sys_config_get_i32_or(SYS_KEY_IDLE_BRIGHT, 100);
     s_pending.idle_timeout = sys_config_get_i32_or(SYS_KEY_IDLE_TIMEOUT, 30);
+    if (s_pending.idle_timeout < 0) {
+        s_pending.idle_timeout = 0;
+    }
+    s_last_idle_timeout = (s_pending.idle_timeout >= s_idle_timeout.min &&
+                           s_pending.idle_timeout <= s_idle_timeout.max)
+                              ? s_pending.idle_timeout
+                              : 30;
     s_pending.brightness_dirty = false;
     s_pending.idle_brightness_dirty = false;
     s_pending.idle_timeout_dirty = false;
@@ -1871,6 +1967,18 @@ static void settings_scroll_restore(void)
 
 static esp_err_t settings_on_show(void)
 {
+    /* 网页/手机端可能改过 idle_timeout：没有未落盘的本页修改时同步一次（NVS 读在 RAM）。 */
+    if (!s_pending.idle_timeout_dirty) {
+        int32_t stored = sys_config_get_i32_or(SYS_KEY_IDLE_TIMEOUT, 30);
+        if (stored < 0) {
+            stored = 0;
+        }
+        s_pending.idle_timeout = stored;
+        if (stored >= s_idle_timeout.min && stored <= s_idle_timeout.max) {
+            s_last_idle_timeout = stored;
+        }
+    }
+
     /*
      * 内容在 on_hide 里被销毁了，这里按内存里的缓存重建。
      * 重建只碰 RAM：不写 NVS、不读盘（ROADMAP v1.8.3 §1）。
@@ -1879,6 +1987,8 @@ static esp_err_t settings_on_show(void)
         if (settings_content_build(s_page_parent) != ESP_OK) {
             SYS_LOGE(TAG, "the settings content could not be rebuilt");
         }
+    } else {
+        never_sleep_ui_sync();
     }
 
     refresh_info();
