@@ -70,7 +70,7 @@ dependencies:
       require: private
       version: '*'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32
@@ -459,6 +459,7 @@ direct_dependencies:
 - espressif/button
 - espressif/cjson
 - espressif/cmake_utilities
+- espressif/esp-dl
 - espressif/esp-sr
 - espressif/esp_cam_sensor
 - espressif/esp_codec_dev
@@ -472,6 +473,6 @@ direct_dependencies:
 - espressif/mdns
 - idf
 - joltwallet/littlefs
-manifest_hash: 95da765ec636f0b6eeeb7534e6c99fa159742538c3207b400510b40b3c3c58d8
+manifest_hash: 55776c71c5ec36d01513ca800e5c9ab2bbae7d8267d287d3c054c5ab7d8c3f21
 target: esp32s31
 version: 3.0.0

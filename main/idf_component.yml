@@ -16,3 +16,8 @@ dependencies:
     version: "==2.6.0"
     rules:
       - if: "target in [esp32s31]"
+  # esp-dl 3.3.16 移除了 compile_register.cmake，与 esp-sr 2.6.0 不兼容，锁定 3.3.15
+  espressif/esp-dl:
+    version: "==3.3.15"
+    rules:
+      - if: "target in [esp32s31]"
