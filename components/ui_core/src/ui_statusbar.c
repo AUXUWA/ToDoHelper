@@ -18,6 +18,9 @@
 #include <string.h>
 #include <time.h>
 
+#include "esp_heap_caps.h"
+#include "esp_lv_adapter.h"
+
 #include "ui_core.h"
 #include "ui_internal.h"
 #include "ui_theme.h"
@@ -25,6 +28,7 @@
 static lv_obj_t *s_wifi_dot;
 static lv_obj_t *s_wifi_label;
 static lv_obj_t *s_storage_label;
+static lv_obj_t *s_sys_label;
 static lv_obj_t *s_time_label;
 static lv_obj_t *s_weather_pill;
 static lv_obj_t *s_weather_label;
@@ -39,6 +43,11 @@ static bool s_wifi_init;
 static char s_storage_text[16];
 static lv_color_t s_storage_color;
 static bool s_storage_init;
+
+static char s_sys_text[32];
+static lv_color_t s_sys_color;
+static bool s_sys_init;
+static int64_t s_sys_last_ms;
 
 static char s_weather_text[64];
 static bool s_weather_visible;
@@ -153,13 +162,22 @@ lv_obj_t *ui_statusbar_create(lv_obj_t *parent)
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Left cluster: WiFi status pill + storage pill */
+    /* Left cluster: WiFi status pill + storage pill + system telemetry pill */
     lv_obj_t *left = make_cluster(bar);
     if (left != NULL) {
+        lv_obj_set_style_pad_column(left, 6, 0);
         (void)make_pill(left, true, &s_wifi_dot, &s_wifi_label);
         (void)make_pill(left, false, NULL, &s_storage_label);
+        lv_obj_t *sys_pill = make_pill(left, false, NULL, &s_sys_label);
+        if (sys_pill != NULL) {
+            lv_obj_set_style_pad_hor(sys_pill, 8, 0);
+        }
         lv_obj_align(left, LV_ALIGN_LEFT_MID, UI_PAGE_PAD, 0);
     }
+
+#if CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS
+    (void)esp_lv_adapter_fps_stats_enable(NULL, true);
+#endif
 
     /* True optical centre: digital clock */
     s_time_label = lv_label_create(bar);
@@ -250,6 +268,42 @@ esp_err_t ui_statusbar_refresh(void)
             lv_obj_set_style_text_color(s_storage_label, color, 0);
         }
         s_storage_init = true;
+    }
+
+    /* ---- System telemetry (internal RAM free / CPU load / FPS) ---- */
+    if (s_sys_label != NULL) {
+        const int64_t now_ms = sys_time_ms();
+        if (!s_sys_init || (now_ms - s_sys_last_ms) >= 1000) {
+            s_sys_last_ms = now_ms;
+
+            const size_t free_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u;
+            const uint32_t idle_pct = lv_timer_get_idle();
+            const uint32_t cpu_pct = (idle_pct <= 100u) ? (100u - idle_pct) : 0u;
+            uint32_t fps = 0;
+#if CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS
+            (void)esp_lv_adapter_get_fps(NULL, &fps);
+#endif
+            char text[32];
+            snprintf(text, sizeof(text), "%uK · %u%% · %ufps",
+                     (unsigned)free_kb, (unsigned)cpu_pct, (unsigned)fps);
+
+            lv_color_t color = UI_COLOR_TEXT_SUB;
+            if (free_kb < 20u) {
+                color = UI_COLOR_DANGER;
+            } else if (free_kb < 35u) {
+                color = UI_COLOR_WARNING;
+            }
+
+            if (!s_sys_init || strcmp(text, s_sys_text) != 0) {
+                strlcpy(s_sys_text, text, sizeof(s_sys_text));
+                lv_label_set_text(s_sys_label, s_sys_text);
+            }
+            if (!s_sys_init || !lv_color_eq(color, s_sys_color)) {
+                s_sys_color = color;
+                lv_obj_set_style_text_color(s_sys_label, color, 0);
+            }
+            s_sys_init = true;
+        }
     }
 
     /* ---- Clock ---- */
