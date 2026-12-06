@@ -540,7 +540,15 @@ static void todo_save_worker(void *arg)
     (void)arg;
 
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000)) == 0) {
+            xSemaphoreTake(s_save_lock, portMAX_DELAY);
+            if (s_saved_seq == s_change_seq && ulTaskNotifyTake(pdTRUE, 0) == 0) {
+                s_save_task = NULL;
+                xSemaphoreGive(s_save_lock);
+                vTaskDelete(NULL);
+            }
+            xSemaphoreGive(s_save_lock);
+        }
 
         for (;;) {
             vTaskDelay(pdMS_TO_TICKS(TODO_SAVE_DEBOUNCE_MS));

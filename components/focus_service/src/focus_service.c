@@ -91,32 +91,55 @@ static void stats_rollover_locked(void)
     s_snap.day_key = day;
 }
 
+static StaticSemaphore_t s_save_lock_buf;
+static SemaphoreHandle_t s_save_lock;
+static void focus_save_worker(void *arg);
+
 /**
- * @brief 唤醒落盘 worker（只发通知，不做任何 flash 操作）。
+ * @brief 唤醒落盘 worker（按需创建，空闲 10 s 后自动退出释放栈）。
  *
- * 可以在持锁或不持锁时调用：xTaskNotifyGive() 不阻塞。
+ * 可以在持 s_lock 或不持锁时调用：仅使用独立的 s_save_lock。
  */
 static void focus_save_request(void)
 {
-    if (s_save_task != NULL) {
-        xTaskNotifyGive(s_save_task);
+    if (s_save_lock == NULL) {
+        return;
     }
+    xSemaphoreTake(s_save_lock, portMAX_DELAY);
+    if (s_save_task == NULL) {
+        if (xTaskCreate(focus_save_worker, "th_focus_save", FOCUS_SAVE_TASK_STACK,
+                        NULL, FOCUS_SAVE_TASK_PRIO, &s_save_task) != pdPASS) {
+            s_save_task = NULL;
+            xSemaphoreGive(s_save_lock);
+            SYS_LOGW(TAG, "no task for the stats writer; daily stats stay in memory only");
+            return;
+        }
+    }
+    TaskHandle_t task = s_save_task;
+    xSemaphoreGive(s_save_lock);
+    xTaskNotifyGive(task);
 }
 
 /**
  * @brief 低优先级统计落盘任务（R07）。
  *
  * 不持 s_lock 写 NVS：sys_config_set_i32() 会拿 sys_config 自己的锁并
- * nvs_commit()，那是 flash 操作。sys_config 没有批量写接口；如果以后加了
- * （例如一个 set_i32_multi / commit 合并），把下面 4 次 set 换成一次事务即可，
- * 字段名与语义保持不变。
+ * nvs_commit()，那是 flash 操作。写完后空闲 10 s 自动退出释放内部 RAM 栈。
  */
 static void focus_save_worker(void *arg)
 {
     (void)arg;
 
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000)) == 0) {
+            xSemaphoreTake(s_save_lock, portMAX_DELAY);
+            if (!s_stats_dirty && ulTaskNotifyTake(pdTRUE, 0) == 0) {
+                s_save_task = NULL;
+                xSemaphoreGive(s_save_lock);
+                vTaskDelete(NULL);
+            }
+            xSemaphoreGive(s_save_lock);
+        }
 
         /* 合并紧跟其后的多次触发。 */
         vTaskDelay(pdMS_TO_TICKS(FOCUS_SAVE_DEBOUNCE_MS));
@@ -679,17 +702,9 @@ esp_err_t focus_service_init(void)
         return err;
     }
 
-    /*
-     * 统计落盘 worker。建不出来不阻断 focus 服务本身（计时/UI 都在内存里），
-     * 只是跨天归零后写不回 NVS —— 绝对不能在热路径上退化成同步写，
-     * 所以这里只告警。任务只在 init 建一次。
-     */
-    if (xTaskCreate(focus_save_worker, "th_focus_save", FOCUS_SAVE_TASK_STACK,
-                    NULL, FOCUS_SAVE_TASK_PRIO, &s_save_task) != pdPASS) {
-        s_save_task = NULL;
-        SYS_LOGW(TAG, "no task for the stats writer; daily stats stay in memory only");
-    } else if (s_stats_dirty) {
-        /* 开机时已经完成了一次日切：把归零后的值尽快写回 NVS。 */
+    s_save_lock = xSemaphoreCreateMutexStatic(&s_save_lock_buf);
+    if (s_stats_dirty) {
+        /* 开机时已经完成了一次日切：按需拉起 worker 写回 NVS，写完自动退出。 */
         focus_save_request();
     }
 

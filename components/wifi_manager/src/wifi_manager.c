@@ -66,6 +66,8 @@ static esp_netif_t *s_netif;
 static SemaphoreHandle_t s_scan_done;      /* scan worker -> whoever waited */
 static QueueHandle_t s_scan_cmd;           /* commands for the scan worker */
 static TaskHandle_t s_scan_task;
+static StaticSemaphore_t s_scan_lock_buf;
+static SemaphoreHandle_t s_scan_lock;
 static esp_timer_handle_t s_prescan_timer;
 static esp_timer_handle_t s_reconnect_timer;
 static esp_timer_handle_t s_health_timer;
@@ -182,12 +184,30 @@ static void scan_collect(void)
  * never produced SCAN_DONE - the radio was not up yet - which is why the
  * boot-time pre-scan goes through a short timer instead.
  */
+static void scan_worker_enqueue(scan_cmd_t cmd)
+{
+    if (s_scan_cmd == NULL) {
+        return;
+    }
+    (void)xQueueSend(s_scan_cmd, &cmd, 0);
+    if (s_scan_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+    if (s_scan_task == NULL) {
+        if (xTaskCreate(scan_worker, "th_wifi_scan",
+                        WIFI_SCAN_TASK_STACK, NULL,
+                        WIFI_SCAN_TASK_PRIO, &s_scan_task) != pdPASS) {
+            s_scan_task = NULL;
+            SYS_LOGW(TAG, "cannot create the scan worker");
+        }
+    }
+    xSemaphoreGive(s_scan_lock);
+}
+
 static void scan_request(void)
 {
-    const scan_cmd_t cmd = SCAN_CMD_START;
-    if (s_scan_cmd != NULL) {
-        (void)xQueueSend(s_scan_cmd, &cmd, 0);
-    }
+    scan_worker_enqueue(SCAN_CMD_START);
 }
 
 static void prescan_timer_cb(void *arg)
@@ -233,8 +253,14 @@ static void scan_worker(void *arg)
 
     scan_cmd_t cmd;
     for (;;) {
-        if (xQueueReceive(s_scan_cmd, &cmd, portMAX_DELAY) != pdTRUE) {
-            continue;
+        if (xQueueReceive(s_scan_cmd, &cmd, pdMS_TO_TICKS(15000)) != pdTRUE) {
+            xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+            if (xQueueReceive(s_scan_cmd, &cmd, 0) != pdTRUE) {
+                s_scan_task = NULL;
+                xSemaphoreGive(s_scan_lock);
+                vTaskDelete(NULL);
+            }
+            xSemaphoreGive(s_scan_lock);
         }
 
         if (cmd == SCAN_CMD_START) {
@@ -633,10 +659,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
          * shared ~2.8 KB `sys_evt` stack, so it must not copy scan records or
          * call anything that walks the WiFi logging path - doing that used to
          * overflow the stack and reset the device. */
-        const scan_cmd_t cmd = SCAN_CMD_COLLECT;
-        if (s_scan_cmd != NULL) {
-            (void)xQueueSend(s_scan_cmd, &cmd, 0);
-        }
+        scan_worker_enqueue(SCAN_CMD_COLLECT);
         break;
     }
 
@@ -712,18 +735,8 @@ esp_err_t wifi_manager_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    if (s_scan_task == NULL) {
-        /* Internal RAM on purpose: a task whose stack lives in PSRAM must never
-         * perform a flash operation (the cache is disabled then, see th_bsp.c),
-         * and the Wi-Fi driver may touch NVS during a scan. It is only 4 KB. */
-        const BaseType_t ok = xTaskCreate(scan_worker, "th_wifi_scan",
-                                         WIFI_SCAN_TASK_STACK, NULL,
-                                         WIFI_SCAN_TASK_PRIO, &s_scan_task);
-        if (ok != pdPASS) {
-            SYS_LOGE(TAG, "cannot create the scan worker");
-            return ESP_ERR_NO_MEM;
-        }
-        SYS_LOGD(TAG, "scan worker started (%d B stack)", WIFI_SCAN_TASK_STACK);
+    if (s_scan_lock == NULL) {
+        s_scan_lock = xSemaphoreCreateMutexStatic(&s_scan_lock_buf);
     }
 
     s_netif = esp_netif_create_default_wifi_sta();

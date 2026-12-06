@@ -58,35 +58,32 @@ static void render_card(void);
  * clicks so the cursor advances exactly once per visible card.
  */
 static EXT_RAM_BSS_ATTR word_item_t s_pending_card;
-static bool s_next_busy;
+static volatile bool s_next_busy;
 static TaskHandle_t s_next_task;
+static StaticSemaphore_t s_next_lock_buf;
+static SemaphoreHandle_t s_next_lock;
 
 static void apply_pending_card(void *arg);
 static void show_load_error(void *arg);
 
-/** Resident worker: no LVGL call, SD I/O stays here. */
+/** On-demand worker: no LVGL call, SD I/O stays here; exits after 15 s idle. */
 static void word_next_worker(void *arg)
 {
     (void)arg;
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000)) == 0) {
+            xSemaphoreTake(s_next_lock, portMAX_DELAY);
+            if (!s_next_busy && ulTaskNotifyTake(pdTRUE, 0) == 0) {
+                s_next_task = NULL;
+                xSemaphoreGive(s_next_lock);
+                vTaskDelete(NULL);
+            }
+            xSemaphoreGive(s_next_lock);
+            continue;
+        }
         const bool ok = (word_next(&s_pending_card) == ESP_OK);
         (void)ui_run_async(ok ? apply_pending_card : show_load_error, NULL);
     }
-}
-
-/** Create the worker exactly once (page rebuilds must not spawn a second one). */
-static bool next_task_ensure(void)
-{
-    if (s_next_task != NULL) {
-        return true;
-    }
-    if (xTaskCreate(word_next_worker, "th_word_next", 4096, NULL, 3, &s_next_task) != pdPASS) {
-        s_next_task = NULL;
-        SYS_LOGE(TAG, "word_next worker create failed");
-        return false;
-    }
-    return true;
 }
 
 /** Runs in the LVGL task (button callback / event handler): only a notify. */
@@ -95,12 +92,23 @@ static void request_next_card(void)
     if (s_next_busy) {
         return;
     }
-    if (!next_task_ensure()) {
-        ui_toast("读取词卡失败，请检查存储");
-        return;
+    if (s_next_lock == NULL) {
+        s_next_lock = xSemaphoreCreateMutexStatic(&s_next_lock_buf);
+    }
+    xSemaphoreTake(s_next_lock, portMAX_DELAY);
+    if (s_next_task == NULL) {
+        if (xTaskCreate(word_next_worker, "th_word_next", 4096, NULL, 3, &s_next_task) != pdPASS) {
+            s_next_task = NULL;
+            xSemaphoreGive(s_next_lock);
+            SYS_LOGE(TAG, "word_next worker create failed");
+            ui_toast("读取词卡失败，请检查存储");
+            return;
+        }
     }
     s_next_busy = true;
-    (void)xTaskNotifyGive(s_next_task);
+    TaskHandle_t task = s_next_task;
+    xSemaphoreGive(s_next_lock);
+    (void)xTaskNotifyGive(task);
 }
 
 /** Runs in the LVGL task: adopt the card the worker fetched. */

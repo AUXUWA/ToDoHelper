@@ -73,6 +73,14 @@ static void sync_worker(void *arg)
         s_sync_pending = false;
         (void)sys_event_post_to(CALENDAR_EVENT, CALENDAR_EVENT_SYNC_RESULT,
                                 &err, sizeof(err));
+
+        xSemaphoreTake(s_sync_lock, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, 0) == 0) {
+            s_sync_task = NULL;
+            xSemaphoreGive(s_sync_lock);
+            vTaskDelete(NULL);
+        }
+        xSemaphoreGive(s_sync_lock);
     }
 }
 

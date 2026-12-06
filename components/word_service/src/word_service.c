@@ -1396,7 +1396,15 @@ static void word_save_worker(void *arg)
 {
     (void)arg;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000)) == 0) {
+            xSemaphoreTake(s_save_lock, portMAX_DELAY);
+            if (ulTaskNotifyTake(pdTRUE, 0) == 0) {
+                s_save_task = NULL;
+                xSemaphoreGive(s_save_lock);
+                vTaskDelete(NULL);
+            }
+            xSemaphoreGive(s_save_lock);
+        }
         vTaskDelay(pdMS_TO_TICKS(WORD_SAVE_DEBOUNCE_MS));
         flush_history_pending();
         esp_err_t err = word_save_progress();
