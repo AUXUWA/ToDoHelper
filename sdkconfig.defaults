@@ -6,7 +6,7 @@ CONFIG_IDF_TARGET="esp32s31"
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
@@ -88,16 +88,14 @@ CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
 
 # ToDoHelper: Chinese UI text.
 #
-# Primary path is FreeType rendering the CJK subset embedded by ui_core
-# (components/ui_core/fonts/ui_cjk.ttf, produced by tools/gen_cjk_font.py).
-# The built-in Source Han Sans SC 16 px font is kept as the safety net that
-# ui_fonts.c falls back to when FreeType or the TTF is unavailable, so Chinese
-# never degrades into empty boxes. The 14 px built-in is disabled because
-# FreeType covers every size and the built-in costs ~1 MB of rodata.
-CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_16_CJK=y
-CONFIG_LV_FONT_DEFAULT_SOURCE_HAN_SANS_SC_16_CJK=y
+# Primary path is FreeType rendering the CJK subset packed into the `assets`
+# partition (zero-copy mmap `ui_cjk.ttf`, ~1.2 MB). The built-in LVGL CJK
+# bitmap fallback (~300 KB rodata) is disabled to reclaim OTA slot headroom;
+# ui_fonts.c falls back cleanly to Montserrat 14 if FreeType is unavailable.
+# CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_16_CJK is not set
+# CONFIG_LV_FONT_DEFAULT_SOURCE_HAN_SANS_SC_16_CJK is not set
 # CONFIG_LV_FONT_SOURCE_HAN_SANS_SC_14_CJK is not set
-# CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14 is not set
+CONFIG_LV_FONT_DEFAULT_MONTSERRAT_14=y
 
 # FreeType: scalable text at every role (16/20/28/48 px) from one subset font.
 # SMALL_RENDER_POOL keeps FreeType's render pool at 4 KB (instead of 16 KB) and

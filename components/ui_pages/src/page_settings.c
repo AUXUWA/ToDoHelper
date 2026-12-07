@@ -618,10 +618,25 @@ static void never_sleep_toggle_cb(lv_event_t *e)
     slider_save_arm();
 }
 
+static bool s_night_en_cache;
+static int32_t s_night_brt_cache = 20;
+static volatile bool s_night_write_pending;
+
+typedef struct {
+    bool set_en;
+    bool en;
+    bool set_brt;
+    int32_t brt;
+} night_write_req_t;
+
 static void night_buttons_sync(void)
 {
-    const bool en = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
-    const int32_t brt = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    if (!s_night_write_pending) {
+        s_night_en_cache = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
+        s_night_brt_cache = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    }
+    const bool en = s_night_en_cache;
+    const int32_t brt = s_night_brt_cache;
     if (s_night_toggle_btn != NULL) {
         lv_obj_t *l = lv_obj_get_child(s_night_toggle_btn, 0);
         if (l != NULL) {
@@ -637,13 +652,57 @@ static void night_buttons_sync(void)
     }
 }
 
+static void night_write_done_async(void *arg)
+{
+    (void)arg;
+    s_night_write_pending = false;
+    ui_night_mode_refresh();
+    night_buttons_sync();
+}
+
+static void night_write_task(void *arg)
+{
+    night_write_req_t *req = (night_write_req_t *)arg;
+    if (req != NULL) {
+        if (req->set_en) {
+            (void)sys_config_set_bool(SYS_KEY_NIGHT_EN, req->en);
+        }
+        if (req->set_brt) {
+            (void)sys_config_set_i32(SYS_KEY_NIGHT_BRT, req->brt);
+        }
+        free(req);
+    }
+    (void)ui_run_async(night_write_done_async, NULL);
+    vTaskDelete(NULL);
+}
+
+static void night_write_submit(bool set_en, bool en, bool set_brt, int32_t brt)
+{
+    s_night_write_pending = true;
+    night_write_req_t *req = calloc(1, sizeof(*req));
+    if (req == NULL) {
+        s_night_write_pending = false;
+        ui_toast("设置失败：内存不足");
+        return;
+    }
+    req->set_en = set_en;
+    req->en = en;
+    req->set_brt = set_brt;
+    req->brt = brt;
+    if (xTaskCreate(night_write_task, "th_night_set", 3072, req, 3, NULL) != pdPASS) {
+        free(req);
+        s_night_write_pending = false;
+        ui_toast("设置失败：无法创建任务");
+    }
+}
+
 static void night_toggle_cb(lv_event_t *e)
 {
     (void)e;
-    const bool next = !sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
-    (void)sys_config_set_bool(SYS_KEY_NIGHT_EN, next);
-    ui_night_mode_refresh();
+    const bool next = !s_night_en_cache;
+    s_night_en_cache = next;
     night_buttons_sync();
+    night_write_submit(true, next, false, 0);
     ui_toast(next ? "已开启夜间自动护眼 (23:00-07:00)" : "已关闭夜间自动护眼");
 }
 
@@ -651,7 +710,7 @@ static void night_brt_cycle_cb(lv_event_t *e)
 {
     (void)e;
     static const int32_t steps[] = { 10, 20, 35, 50 };
-    const int32_t cur = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    const int32_t cur = s_night_brt_cache;
     int32_t next = steps[0];
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
         if (steps[i] > cur) {
@@ -659,9 +718,9 @@ static void night_brt_cycle_cb(lv_event_t *e)
             break;
         }
     }
-    (void)sys_config_set_i32(SYS_KEY_NIGHT_BRT, next);
-    ui_night_mode_refresh();
+    s_night_brt_cache = next;
     night_buttons_sync();
+    night_write_submit(false, false, true, next);
     ui_toast("夜间亮度已设为 %ld%%", (long)next);
 }
 
@@ -988,9 +1047,10 @@ typedef struct {
 static void auth_apply_task(void *arg)
 {
     auth_request_t *req = (auth_request_t *)arg;
-    const esp_err_t err = sync_server_set_auth_token(req->token);
+    const char *tok = (req != NULL && req->token[0] != '\0') ? req->token : NULL;
+    const esp_err_t err = sync_server_set_auth_token(tok);
     if (err != ESP_OK) {
-        SYS_LOGW(TAG, "enabling HTTP auth failed: %s", esp_err_to_name(err));
+        SYS_LOGW(TAG, "updating HTTP auth failed: %s", esp_err_to_name(err));
     }
     free(req);
     (void)ui_run_async(settings_refresh_async, NULL);
@@ -1036,6 +1096,13 @@ static void auth_enable_cb(lv_event_t *e)
 static void auth_disable_cb(lv_event_t *e)
 {
     (void)e;
+    auth_request_t *req = calloc(1, sizeof(*req));
+    if (req != NULL &&
+        xTaskCreate(auth_apply_task, "th_auth", 3072, req, 3, NULL) == pdPASS) {
+        ui_toast("HTTP 鉴权已关闭");
+        return;
+    }
+    free(req);
     (void)sync_server_set_auth_token(NULL);
     ui_toast("HTTP 鉴权已关闭");
     refresh_security_card();

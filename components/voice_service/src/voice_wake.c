@@ -134,7 +134,6 @@ static size_t wake_decimate(const int16_t *chunk, size_t frames,
 static void wake_task(void *arg)
 {
     (void)arg;
-    const size_t feed_bytes = (size_t)s_feed_chunk * sizeof(int16_t);
 
     /* Scratch buffers: bulk audio data lives in PSRAM (AGENT.md 9.0.5), the
      * only exception is the small per-chunk read buffer the codec DMA fills. */

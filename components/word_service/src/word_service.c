@@ -2191,7 +2191,7 @@ esp_err_t word_list_books(word_book_info_t *out, size_t max, size_t *count)
         }
 
         char full[256];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, fn);
+        snprintf(full, sizeof(full), "%s/%s.%s", dir_path, slug, is_jsonl ? "jsonl" : "json");
         struct stat st;
         if (stat(full, &st) != 0) {
             continue;
