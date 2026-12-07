@@ -1,100 +1,125 @@
 # ToDoHelper
 
-**ESP32-S31-Korvo 上的局域网待办助手**：待办清单 / 天气 / 日历 / 单词书 / 待机小眼睛 / AI 对话，
-一块 800×480 触摸屏 + 一个内嵌浏览器上位机，数据落在 SD 卡（或片内 LittleFS）。
+**基于 ESP32-S31-Korvo 的智能桌面待办与学习助手**：集待办清单、番茄专注、天气、双栏日历、单词记忆（SSP-MMC）、AI 语音对话与待机小眼睛于一体，配备 800×480 暗黑画廊 Bento 触屏界面、内嵌浏览器控制台、公网 WSS 中继与配套移动端 App。
 
-> **当前版本：`1.8.4`**（工程根目录 `version.txt`，同时出现在设备「设置」页、开机页、
-> `GET /api/v1/device/info` 的 `version` 与 `build/todohelper.bin` 的 app descriptor 里）。
-> 版本规则与发布步骤见 `AGENT.md §8.1`，变更历史见 `CHANGELOG.md`。
+> **当前版本：`2.3.0`**（唯一版本来源为根目录 [`version.txt`](version.txt)，同时显示于开机页、「设置 → 设备信息」页、`GET /api/v1/device/info` 及固件 App Descriptor）。
+> 架构约束与开发速查见 [`AGENTS.md`](AGENTS.md)，版本演进见 [`CHANGELOG.md`](CHANGELOG.md)，HTTP 与组件接口见 [`docs/API.md`](docs/API.md)。
 
-> 本工程最初由乐鑫 `esp-dev-kits` 的 Korvo 产测固件（factory_demo）重构而来；
-> 那份 README 已被本文取代，上游代码保留在 git 历史与 `components/esp_cam_sensor` 等本地覆盖组件里。
+---
 
-## 功能
+## 核心特性
 
-| 功能 | 状态 |
+### 暗黑画廊 Bento 触屏 UI（800×480，LVGL 9.5 + FreeType 矢量中文字库）
+
+| 模块 | 当前能力 |
 |---|---|
-| WiFi 扫描/连接/NVS 保存/开机自动重连 | ✅ |
-| 待办清单：设备端**看得到截止日与优先级**、可按「未完成 / 今天到期 / 已完成」筛选、勾选/删除带二次确认；网页端增删改查 + 批量操作 + 排序 + 导出导入；`cache/todos.json` 持久化（**固定存片内**，插拔 SD 卡不丢） | ✅ |
-| 首页仪表盘：**今日待办**大卡 + **AI 对话 / 单词 / 日历**三张等宽状态卡（同级别、可点进对应页）+ 四个功能磁贴 | ✅ |
-| 日历页：一行三段头部（大时间 + 日期 + 回到今天/校时）+ 月网格（带到期圆点）+ 选中日待办详情 | ✅ |
-| 局域网 HTTP Server + mDNS（`todohelper.local`）+ 内嵌上位机 + SSE 实时推送 | ✅ |
-| 天气（Open-Meteo，免 Key）+ IP 定位 + 定时刷新 + 缓存降级 | ✅ |
-| 日历：SNTP 校时 + POSIX 时区 + 月历（无 RTC，断电不保持） | ✅ |
-| 单词：CET-6 词库（833 词，放 SD 卡）+ 翻卡 + 三档评分 + 间隔复习 | ✅ |
-| 单词云端同步：墨墨背单词（开放 API）今日队列 / 真实进度 / 助记例句缓存 / 反向推词 | ✅ 未上机 |
-| 待机小眼睛：纯程序化绘制，11 种表情（眨眼/半眯/慢眨/二连看/呼吸 + 自发小表情/困倦度/瞳孔缩放/整脸漂移） | ✅ |
-| 设置页：固件版本/亮度/待机/时区/单词数/HTTP token/设备信息 | ✅ |
-| AI 对话（DeepSeek，流式）+ 小眼睛联动 | ✅ |
-| 语音：录音回放真实可用；ASR/TTS 走可配置 HTTP 端点（选型未定） | ⚠️ 半成品 |
-| 落盘可靠性：双槽写入 + 启动恢复（掉电不丢数据）、JSON 限深解析（坏文件不再让设备开机就崩） | ✅ |
+| **顶部状态栏** | Wi-Fi 状态、存储图标、实时系统遥测胶囊（内部 RAM / CPU / FPS）、居中时钟、天气摘要与云同步状态 |
+| **首页仪表盘** | 今日待办主卡 + AI 对话 / 单词 / 日历 / 番茄专注快捷状态卡与导航磁贴 |
+| **待办清单** | 双栏常显看板，支持优先级/截止日展示、「未完成 / 今天到期 / 已完成」筛选、勾选与二次确认删除；网页端与移动端支持增删改查、批量操作与导入导出；落盘双槽原子写 + 断电恢复 |
+| **番茄专注** | 独立专注/休息计时器、今日完成统计、支持通过 AI 语音/Function Calling 启动与控制 |
+| **单词背诵** | 暗黑双栏 Bento 闪卡界面，内置 **SSP-MMC 间隔重复记忆引擎**，支持多词书（`.jsonl` / `.json`）与生词本、国际音标显示、助记与例句；可选对接墨墨背单词开放 API 云端队列与反向推词 |
+| **AI 语音与对话** | 双栏 Bento 流式对话工作台，接入 **DeepSeek**（支持 `deepseek-chat` Function Calling 控制待办、番茄钟、生词本与设备设置，可切换 `deepseek-reasoner`）与待机小眼睛表情联动 |
+| **离线唤醒与语音链路** | 本地离线唤醒词 **「你好小智」**（`esp-sr` WakeNet10，可在设置页随时开关以释放内存）；**DeepSeek 原生 ASR 直连**（最长 60 s 录音 + 2.5 s 静音自动截断，兼容自定义 `asr_url`）；可配置 HTTP TTS 播报端点 |
+| **天气与双栏日历** | Open-Meteo 免 Key 实时天气 + 预报 + IP 定位 + 缓存降级；SNTP 自动校时（支持 POSIX 时区）+ 月历网格（含待办到期圆点与选中日详情） |
+| **Wi-Fi 网络管理** | 双栏 Bento 布局：左侧实时连接状态、信号评级、IP/MAC/主机名、固定 IP 逃生「改回 DHCP」与断开操作；右侧 PSRAM 窗口化虚拟热点列表 + 按需弹出密码键盘浮层 |
+| **双栏设置中心** | 按分类按需构建（显示与待机 / AI 与语音 / 时间与单词 / 网络与安全 / 设备信息），支持**永不休眠**（`idle_timeout=0`）、夜间护眼调光、唤醒词开关、HTTP 鉴权令牌与远程 OTA 升级 |
+| **待机程序化小眼睛** | 11 种纯矢量程序化表情与自发微动作（眨眼、半眯、呼吸、瞳孔缩放、视线漂移与系统事件响应） |
 
-> **墨墨背单词是可选功能**：令牌存 NVS（`mm_token`），从网页上位机的「墨墨背单词」面板录入，
-> **只写不读、不记日志**（与 AI Key 同规则）。**不配令牌就静默降级**：云端模式关闭，
-> 本地 CET-6 词库照常工作。云端队列用 NVS `mm_mode` 切换，反向推词（把「不认识」的词推回
-> 墨墨学习计划）默认关闭，因为那会**改动账号数据**，需要显式用 NVS `mm_push` 开启。
+### 互联与远程管理
+
+- **局域网 Web 控制台**：内置 HTTP Server + mDNS（`http://todohelper.local/`）+ SSE 实时推送，支持配置管理、词书/待办管理、日志查看与固件 OTA（带 `esp_ota_mark_app_valid_cancel_rollback()` 开机回滚保护）。
+- **公网中继与移动端**：支持 `cloud_relay` WSS 隧道远程访问；[`mobile_app/`](mobile_app/README.md) 提供独立前端与 Android（Capacitor）配套客户端。
+- **存储与可靠性**：优先挂载 FAT32 SD 卡（`/sdcard/todohelper/`），无卡自动回退至片内 2 MB LittleFS；外部 JSON 统一限深解析并在 PSRAM 分配。
+
+---
+
+## 硬件与软件环境
+
+| 项 | 说明 |
+|---|---|
+| **开发板** | **ESP32-S31-Korvo**（RISC-V 双核 320 MHz，800×480 RGB 触屏 + GT1151 触摸 + ES8389 音频 + SDMMC 4-bit） |
+| **内存与闪存** | ~310 KB 内部 RAM / 16 MB PSRAM（~13 MB 可用堆）/ 16 MB Flash |
+| **开发框架** | **ESP-IDF v6.1.0** + **LVGL 9.5.0** + `espressif__esp_lvgl_adapter 0.5.3` + `espressif/esp-sr 2.6.0` |
+| **外部 BSP** | `..\common_components\esp32_s31_korvo`（**只读，禁止修改**） |
+| **复用约束** | `GPIO20~25` 与 SPI NAND 复用，使用 SD 卡时不可启用 SPI NAND；无硬件 RTC 与背光 PWM（软件调光） |
+
+### 16 MB Flash 分区布局（[`partitions.csv`](partitions.csv)）
+
+| 分区 | 偏移 | 大小 | 用途 |
+|---|---|---|---|
+| `ota_0` / `ota_1` | `0x20000` / `0x400000` | `0x3E0000` / `0x410000` | 双 OTA 固件槽位（`-Os` 优化后当前固件 ~3.28 MB，余量 ~15%） |
+| `storage` | `0x810000` | `0x200000` (2 MB) | 片内 LittleFS 回退存储 |
+| `model` | `0xA10000` | `0x400000` (4 MB) | `esp-sr` 离线唤醒词模型分区（`srmodels.bin`） |
+| `assets` | `0xE10000` | `0x1F0000` (~1.9 MB) | `esp_mmap_assets` 打包的 PNG 图标与零拷贝中文字库 `ui_cjk.ttf` |
+
+---
 
 ## 快速开始
 
+### 1. 构建固件
+
+推荐使用仓库自带的封装脚本（自动隔离 MSYS 环境并保留完整日志与准确退出码）：
+
 ```powershell
-# 1) 加载 IDF 环境（工程用 ESP-IDF v6.1，目标 esp32s31，串口 COM34）
-. C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1
-cd D:\project\ESP-IDFv6.1\ToDoHelper
+# Windows PowerShell（推荐）
+.\tools\build.ps1 build
 
-# 2) 构建 + 快速烧录（tools/flash.ps1 用 921600 + stub 压缩，比 idf.py flash 快约 4 倍）
-idf.py build
-pwsh tools\flash.ps1 -NoBuild
-
-# 3) 抓开机日志（idf.py monitor 不能脚本化）
-python tools\monitor_capture.py --port COM34 --seconds 20 --out build\boot.log
+# 改动 assets/ui/、增删组件或修改 idf_component.yml 后：
+.\tools\build.ps1 reconfigure
 ```
-
-**在 Git-Bash / 自动化里构建**（MSYS 下 `idf.py` 会直接拒绝运行）：
 
 ```bash
-# 1.3.0 新增：bash 入口包装器，把活交给原生 powershell 并原样回传退出码
-bash tools/build.sh build          # 等价于 idf.py build
-bash tools/build.sh flash          # 等价于 idf.py flash
-bash tools/build.sh -v build       # 详细构建
+# Git Bash
+bash tools/build.sh build
 ```
 
-输出同时重定向到 `build_last.log`（已 gitignore）。三个会**静默产出空日志 + 退出码 0** 的坑
-（profile 把 `idf.py` 定义成函数、原生 exe 接不进 cmdlet 管道、`env -i` 清空环境）
-记录在 `AGENT.md §4.2`。
+> 若 `managed_components/espressif__esp_lvgl_adapter` 被重新拉取，需重新应用 IDF 6.1 兼容补丁：
+> `git apply -p1 patches/esp_lvgl_adapter_idf61_support.patch`
 
-开机后浏览器打开 **`http://todohelper.local/`**，或打开设备「设置」页里显示的 IP
-（地址由 DHCP 分配，换网络就会变，所以以设备自己报出的为准）。
-SD 卡只需 FAT32 可挂载：`<卡根>/todohelper/` 下的词库、字体、待办缓存由固件首次启动自动创建
-（目录结构见 `AGENT.md §9.5`）。**拔卡也能跑**：回退片内 LittleFS。
+### 2. 烧录固件
 
-## 硬件与前置
+> **请勿直接使用 `idf.py flash`**：当前 ESP-IDF v6.1 对 `esp32s31` 硬编码了 `--no-stub`，在 esptool v5.4 下会误报芯片型号失败。请始终使用 `tools/flash.ps1`（921600 波特率 + stub 压缩烧录）。
 
-- 板卡：**ESP32-S31-Korvo**（800×480 RGB + GT1151 触摸 + ES8389 音频 + SDMMC 4-bit）
-- 芯片目标：`esp32s31`（RISC-V，preview 目标），UI 为 LVGL 9.5.0
-- 工程外依赖：`..\common_components\esp32_s31_korvo`（Korvo BSP，**只读，勿改**）
-- `GPIO20~25` 与 SPI NAND 复用：**用 SD 卡就不能用 SPI NAND**
+```powershell
+# 加载 ESP-IDF v6.1 PowerShell 环境后烧录（端口按实际修改，默认读取 scripts 配置）
+. 'C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1' | Out-Null
+.\tools\flash.ps1 -NoBuild        # 仅烧录已构建产物
+.\tools\flash.ps1 -Monitor        # 构建 + 烧录 + 监视串口
+```
 
-## 文档地图
+### 3. 抓取串口日志与生成字库
 
-| 文档 | 什么时候看 |
+```powershell
+# 脚本化复位并抓取开机串口日志
+python tools\monitor_capture.py --port <COMx> --seconds 30 --out build\boot.log
+
+# 重新生成 CJK 子集字库（GB2312 一级常用字 + 国际音标 IPA，自带完整性校验）
+python tools\gen_cjk_font.py
+```
+
+### 4. 访问上位机
+
+设备连网后，在局域网浏览器访问 **`http://todohelper.local/`**，或使用设备「WiFi 网络 / 设置 → 设备信息」页展示的 IPv4 地址。
+
+> **隐私与可选凭据**：DeepSeek API Key、墨墨背单词令牌、云中继令牌与 HTTP 鉴权密码均仅保存在设备 NVS 中（API 只写不回显、不记日志）；未配置时相关云端功能自动静默降级，本地待办/日历/天气/词书均可离线或免 Key 运行。
+
+---
+
+## 文档导航
+
+| 文档 | 说明 |
 |---|---|
-| **`AGENT.md`** | 动手前必读：本机环境/命令、**§9.0 起全部实测坑**（内部 RAM、字库、HTTP handler、启动崩溃）、验证基线、**版本号判据（§8.1）** |
-| **`docs/ROADMAP_v1.8.3.md`** | 本轮（v1.8.3，页面控件不再常驻）的实测与**下一轮清单** |
-| **`docs/ROADMAP_v1.8.2.md`** | 本轮（v1.8.2，字形缓存与 SD 挂载）的实测与**下一轮清单** |
-| **`docs/ROADMAP_v1.8.1.md`** | 上一轮（v1.8.1，内部堆的**最大连续块**）真机基线、施工规格与验收结果 |
-| **`docs/ROADMAP_v1.8.0.md`** | 上一轮（v1.8.0，内部 RAM / 开机时间 / 回调里不许做重活）的施工规格、**实测结果**与审计复核记录 |
-| **`docs/ROADMAP_v1.7.0.md`** | v1.7.0（开机时间 / 内部 RAM / 无谓网络往返）的施工规格与验收基线 |
-| **`docs/ROADMAP_v1.6.0.md`** | v1.6.0（首页/日历/设置三页 UI 改造）的施工规格、真机实测结果 |
-| **`docs/ROADMAP_v1.5.0.md`** | v1.5.0（待办主线补强 + 24 项整改）的施工规格与接口契约 |
-| **`docs/HANDOVER.md`** | 接手交接：当前真实状态、已修/待修、只有人能做的验证、踩坑清单、建议顺序 |
-| `CHANGELOG.md` | 每个版本改了什么（含两处曾经误判的根因更正） |
-| `docs/TODOHELPER_REQUIREMENTS.md` | 需求书（含实现偏差记录） |
-| `docs/TODOHELPER_FRAMEWORK.md` | 分层设计（L0~L5、表驱动注册点） |
-| `docs/API.md` | 组件接口与全部 HTTP 路由 |
-| `components/*/README.md` | 单个组件的契约与坑 |
+| [`AGENTS.md`](AGENTS.md) | 开发者与 AI 工作手册：分层架构（L0–L5）、构建/烧录命令、必留补丁、内存与 LVGL 红线、排错速查 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 各版本详细变更记录 |
+| [`docs/API.md`](docs/API.md) | 组件接口与全部 HTTP / SSE 路由规范 |
+| [`docs/TODOHELPER_FRAMEWORK.md`](docs/TODOHELPER_FRAMEWORK.md) | 系统分层架构与事件/注册点设计 |
+| [`docs/TODOHELPER_REQUIREMENTS.md`](docs/TODOHELPER_REQUIREMENTS.md) | 功能需求基线与实现说明 |
+| [`docs/LOCAL_VOICE_PLAN.md`](docs/LOCAL_VOICE_PLAN.md) | 本地离线唤醒与语音链路设计 |
+| [`docs/PERF_AUDIT_2.2.3.md`](docs/PERF_AUDIT_2.2.3.md) | 内存与性能实测审计记录 |
+| [`mobile_app/README.md`](mobile_app/README.md) | 配套移动端工程构建说明 |
+
+---
 
 ## 许可
 
-应用层代码 SPDX `Apache-2.0`（见各源文件头）。随工程分发的第三方组件
-（`managed_components/`、`components/esp_cam_sensor`、Korvo BSP）遵循各自许可证；
-内嵌中文字体由 `tools/gen_cjk_font.py` 从 NotoSansSC（OFL）生成。
+应用层代码采用 SPDX `Apache-2.0` 许可（详见各源文件头）。第三方托管组件（`managed_components/`、`components/esp_cam_sensor`、外部 Korvo BSP）遵循其各自许可证；内嵌中文字库由 [`tools/gen_cjk_font.py`](tools/gen_cjk_font.py) 基于 NotoSansSC（OFL）构建。
