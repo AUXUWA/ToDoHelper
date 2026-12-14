@@ -34,6 +34,7 @@
 
 #include "ai_service.h"
 #include "idle_face.h"
+#include "schedule_service.h"
 #include "calendar_service.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -96,6 +97,8 @@ static lv_obj_t *s_idle_mood_btn;
 static lv_obj_t *s_idle_touch_btn;
 static lv_obj_t *s_idle_voice_btn;
 static lv_obj_t *s_idle_hide_time_btn;
+static lv_obj_t *s_sched_wknd_btn;
+static bool s_sched_wknd_cache;
 
 /* ---- AI & Voice card ---- */
 static const char *const s_ai_models[2] = { "deepseek-chat", "deepseek-reasoner" };
@@ -658,6 +661,36 @@ static void night_buttons_sync(void)
             lv_label_set_text_fmt(l, "夜间亮度：%ld%%", (long)brt);
         }
     }
+}
+
+static void sched_wknd_btn_sync(void)
+{
+    if (s_sched_wknd_btn == NULL) {
+        return;
+    }
+    const bool en = s_sched_wknd_cache;
+    lv_obj_t *l = lv_obj_get_child(s_sched_wknd_btn, 0);
+    if (l != NULL) {
+        lv_label_set_text(l, en ? "课表周末：显示 (7天)" : "课表周末：隐藏 (5天)");
+    }
+    set_button_color(s_sched_wknd_btn, en ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+}
+
+static void sched_wknd_save_task(void *arg)
+{
+    const bool next = (bool)(intptr_t)arg;
+    (void)schedule_set_show_weekend(next);
+    vTaskDelete(NULL);
+}
+
+static void sched_wknd_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_sched_wknd_cache = !s_sched_wknd_cache;
+    sched_wknd_btn_sync();
+    (void)xTaskCreate(sched_wknd_save_task, "th_sch_wk", 4096,
+                      (void *)(intptr_t)s_sched_wknd_cache, 4, NULL);
+    ui_toast(s_sched_wknd_cache ? "课表已开启周末显示（7天）" : "课表已隐藏周末（仅工作日）");
 }
 
 static void night_write_done_async(void *arg)
@@ -1381,6 +1414,7 @@ static void settings_state_reset(void)
     s_idle_touch_btn = NULL;
     s_idle_voice_btn = NULL;
     s_idle_hide_time_btn = NULL;
+    s_sched_wknd_btn = NULL;
 
     s_wake_btn = NULL;
     s_wake_btn_state = -1;
@@ -1707,6 +1741,12 @@ static void build_tab_display(lv_obj_t *pane)
     (void)add_button(preview_row, "预览待机界面", preview_idle_cb,
                      NULL, UI_COLOR_SURFACE_ALT);
     idle_cfg_buttons_sync();
+
+    lv_obj_t *sched_row = add_row(display);
+    s_sched_wknd_cache = schedule_get_show_weekend();
+    s_sched_wknd_btn = add_button(sched_row, "课表周末：隐藏 (5天)", sched_wknd_toggle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+    sched_wknd_btn_sync();
 }
 
 static void build_tab_ai_voice(lv_obj_t *pane)

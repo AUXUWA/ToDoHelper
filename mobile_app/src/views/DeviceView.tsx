@@ -8,7 +8,15 @@ import {
   RefreshCw,
   ExternalLink,
   Moon,
+  Sun,
+  Palette,
+  Sparkles,
 } from 'lucide-react';
+import {
+  ACCENT_PRESETS,
+  ThemeMode,
+  ThemePrefs,
+} from '../lib/theme';
 import {
   DeviceControlState,
   DeviceInfo,
@@ -25,6 +33,8 @@ interface Props {
   info: DeviceInfo | null;
   status: DeviceStatus | null;
   control: DeviceControlState;
+  themePrefs: ThemePrefs;
+  onThemeChange: (next: ThemePrefs) => void;
   onControlChange: (next: DeviceControlState) => void;
   onRefresh: () => Promise<void>;
   notify: (msg: string, kind?: 'ok' | 'err') => void;
@@ -37,6 +47,8 @@ export const DeviceView: React.FC<Props> = ({
   info,
   status,
   control,
+  themePrefs,
+  onThemeChange,
   onControlChange,
   onRefresh,
   notify,
@@ -49,8 +61,15 @@ export const DeviceView: React.FC<Props> = ({
   const [armedReboot, setArmedReboot] = useState(false);
 
   const telemetrySpot = useSpotlight<HTMLElement>();
+  const appearSpot = useSpotlight<HTMLElement>();
   const opsSpot = useSpotlight<HTMLElement>();
   const wifiSpot = useSpotlight<HTMLElement>();
+
+  const THEME_MODES: { id: ThemeMode; label: string; icon: React.ReactNode }[] = [
+    { id: 'liquid-dark', label: '深色玻璃', icon: <Sparkles size={15} /> },
+    { id: 'liquid-light', label: '浅色玻璃', icon: <Sun size={15} /> },
+    { id: 'oled', label: '纯黑 OLED', icon: <Moon size={15} /> },
+  ];
 
   const syncNtp = async () => {
     try {
@@ -115,10 +134,68 @@ export const DeviceView: React.FC<Props> = ({
 
   return (
     <>
-      {/* Hardware Telemetry Bento */}
+      {/* Liquid Glass & Dynamic Color Appearance Bento (FlClash + RikkaHub inspired) */}
       <section
         className="bento spotlight stagger-item"
         style={{ '--i': 0 } as React.CSSProperties}
+        {...appearSpot}
+      >
+        <div className="bento-head">
+          <div className="bento-title">
+            <Palette size={15} color="var(--accent)" /> 外观与液态玻璃
+          </div>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() =>
+              onThemeChange({
+                ...themePrefs,
+                glass: themePrefs.glass === 'rich' ? 'lite' : 'rich',
+              })
+            }
+          >
+            {themePrefs.glass === 'rich' ? '标准折射' : '轻量磨砂'}
+          </button>
+        </div>
+
+        <div className="eyebrow">玻璃材质</div>
+        <div className="appearance-grid">
+          {THEME_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`theme-card-btn ${themePrefs.mode === m.id ? 'active' : ''}`}
+              onClick={() => onThemeChange({ ...themePrefs, mode: m.id })}
+            >
+              {m.icon}
+              <span>{m.label}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="eyebrow" style={{ marginTop: 12 }}>
+          动态主题色
+        </div>
+        <div className="accent-swatch-row">
+          {ACCENT_PRESETS.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className={`accent-swatch ${themePrefs.accent === a.id ? 'active' : ''}`}
+              onClick={() => onThemeChange({ ...themePrefs, accent: a.id })}
+              aria-label={a.label}
+            >
+              <span className="accent-dot" style={{ background: a.swatch }} />
+              <span>{a.label}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Hardware Telemetry Bento */}
+      <section
+        className="bento spotlight stagger-item"
+        style={{ '--i': 1 } as React.CSSProperties}
         {...telemetrySpot}
       >
         <div className="bento-head">

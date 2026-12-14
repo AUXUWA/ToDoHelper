@@ -89,12 +89,23 @@ static void ota_http_worker(void *arg)
     (void)arg;
     ota_job_t *job = NULL;
 
-    while (xQueueReceive(s_jobs, &job, portMAX_DELAY) == pdTRUE) {
-        ota_job_run(job);
-        free(job);
-        job = NULL;
+    for (;;) {
+        if (xQueueReceive(s_jobs, &job, pdMS_TO_TICKS(15000)) == pdTRUE) {
+            ota_job_run(job);
+            free(job);
+            job = NULL;
+            continue;
+        }
+        if (s_worker_lock != NULL && xSemaphoreTake(s_worker_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (uxQueueMessagesWaiting(s_jobs) == 0) {
+                s_worker = NULL;
+                xSemaphoreGive(s_worker_lock);
+                vTaskDelete(NULL);
+                return;
+            }
+            xSemaphoreGive(s_worker_lock);
+        }
     }
-    vTaskDelete(NULL);
 }
 
 static esp_err_t ota_http_ensure_worker(void)

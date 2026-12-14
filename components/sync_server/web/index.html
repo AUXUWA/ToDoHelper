@@ -260,10 +260,18 @@
   .site-cfg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
   .site-cfg input{flex:1 1 200px;min-width:0;min-height:32px;padding:4px 10px;font-size:12.5px}
 
+  /* ---------- 课程表（WakeUp 兼容） ---------- */
+  .sched-list{list-style:none;margin:8px 0 0;padding:0;max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+  .sched-item{display:flex;align-items:center;gap:6px;padding:5px 8px;background:var(--surface-alt);border:1px solid var(--line);border-radius:8px;font-size:12px}
+  .sched-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto}
+  .sched-main{flex:1;min-width:0}
+  .sched-ttl{font-weight:550;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sched-meta{font-size:11px;color:var(--text-sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
   /* ---------- 表单控件 ---------- */
   .field{display:block;margin-bottom:10px}
   .field>span{display:block;font-size:12px;color:var(--text-sub);margin-bottom:5px}
-  input[type=text],input[type=password],input[type=datetime-local],input[type=url],input[type=number],textarea,select{
+  input[type=text],input[type=password],input[type=datetime-local],input[type=date],input[type=url],input[type=number],textarea,select{
     width:100%;min-height:var(--touch);padding:9px 12px;border-radius:var(--radius-sm);
     border:1px solid var(--line);background:var(--surface-alt);color:var(--text);font:inherit;
     transition:border-color .16s var(--ease),background .16s var(--ease);
@@ -861,6 +869,85 @@
       </div>
     </details>
 
+    <!-- 课程表（支持 WakeUp） -->
+    <details class="card" id="schedule">
+      <summary class="card-head" style="cursor:pointer;list-style:none;margin:0">
+        <h2>课程表（支持 WakeUp）</h2>
+        <span class="spacer"></span>
+        <span class="stamp" id="sched-state">未导入</span>
+      </summary>
+      <div class="fields" style="padding-top:10px">
+        <div class="row-actions">
+          <button class="btn small primary" type="button" id="sched-file-btn">导入 WakeUp / ICS</button>
+          <input type="file" id="sched-file-input" accept=".wakeup_schedule,.ics,.json,.txt,text/calendar,application/json,text/plain" hidden>
+          <button class="btn small" type="button" id="sched-paste-toggle">粘贴导入</button>
+          <button class="btn small" type="button" id="sched-cast-btn">上屏</button>
+          <button class="btn small" type="button" id="sched-refresh-btn">刷新</button>
+        </div>
+        <div id="sched-paste-box" hidden style="margin-top:8px">
+          <textarea id="sched-paste-input" rows="3" placeholder="粘贴 .wakeup_schedule 5 行文本或 JSON…"></textarea>
+          <div class="row-actions" style="margin-top:6px">
+            <button class="btn small" type="button" id="sched-paste-parse">解析预览</button>
+          </div>
+        </div>
+        <div class="row-actions" id="sched-preview-bar" hidden style="margin-top:6px">
+          <span class="small muted" id="sched-preview-note" style="flex:1;min-width:0"></span>
+          <button class="btn small primary" type="button" id="sched-import-apply">写入设备</button>
+        </div>
+
+        <div class="grid2" style="margin-top:8px">
+          <label class="field" style="margin-bottom:0"><span>学期名称</span>
+            <input type="text" id="sched-term" maxlength="47" placeholder="例如 2026春"></label>
+          <label class="field" style="margin-bottom:0"><span>开学周一</span>
+            <input type="date" id="sched-start-date"></label>
+        </div>
+        <div class="row-actions" style="margin-top:6px">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-sub)">
+            <span>总周数</span>
+            <input type="number" id="sched-max-week" min="1" max="30" value="20" style="width:62px;min-height:30px;padding:3px 6px;font-size:12.5px">
+          </label>
+          <label class="inline-check" style="min-height:30px;font-size:12px">
+            <input type="checkbox" id="sched-weekend"><span>显示周末</span>
+          </label>
+          <span class="spacer" style="flex:1"></span>
+          <button class="btn small primary" type="button" id="sched-save-meta">保存</button>
+          <button class="btn small" type="button" id="sched-export-btn">导出 JSON</button>
+          <button class="btn small danger" type="button" id="sched-clear-btn">清空</button>
+        </div>
+
+        <details class="more" id="sched-add-box" style="margin-top:8px">
+          <summary>手动新增课程</summary>
+          <div class="fields" style="padding-top:6px">
+            <div class="grid2">
+              <input type="text" id="sched-add-name" maxlength="47" placeholder="课程名称（必填）">
+              <input type="text" id="sched-add-room" maxlength="31" placeholder="教室（可选）">
+            </div>
+            <div class="grid2" style="margin-top:6px">
+              <input type="text" id="sched-add-teacher" maxlength="23" placeholder="教师（可选）">
+              <select id="sched-add-day">
+                <option value="1">周一</option><option value="2">周二</option>
+                <option value="3">周三</option><option value="4">周四</option>
+                <option value="5">周五</option><option value="6">周六</option>
+                <option value="7">周日</option>
+              </select>
+            </div>
+            <div class="row-actions" style="margin-top:6px">
+              <input type="number" id="sched-add-node" min="1" max="14" value="1" placeholder="开始节" title="开始节次" style="width:62px;min-height:32px;padding:4px 6px">
+              <input type="number" id="sched-add-step" min="1" max="6" value="2" placeholder="连上" title="连上几节" style="width:56px;min-height:32px;padding:4px 6px">
+              <input type="number" id="sched-add-sw" min="1" max="30" value="1" placeholder="起周" title="起始周" style="width:56px;min-height:32px;padding:4px 6px">
+              <input type="number" id="sched-add-ew" min="1" max="30" value="16" placeholder="止周" title="结束周" style="width:56px;min-height:32px;padding:4px 6px">
+              <select id="sched-add-wt" style="width:auto;min-width:72px;min-height:32px;padding:0 6px;font-size:12px">
+                <option value="0">每周</option><option value="1">单周</option><option value="2">双周</option>
+              </select>
+              <button class="btn small primary" type="button" id="sched-add-btn">添加</button>
+            </div>
+          </div>
+        </details>
+
+        <ul class="sched-list" id="sched-list"></ul>
+      </div>
+    </details>
+
     <!-- 固件升级 -->
     <details class="card" id="ota">
       <summary class="card-head" style="cursor:pointer;list-style:none;margin:0">
@@ -1138,7 +1225,7 @@ var PUSH_TODO = { todo_changed: 1, todo_done: 1, sync_started: 1, sync_done: 1 }
 var PUSH_NET = { net_online: 1, net_offline: 1, wifi_connected: 1, wifi_failed: 1 };
 var PUSH_ALL = ["todo_changed", "todo_done", "todo_due", "sync_started", "sync_done",
                 "net_online", "net_offline", "wifi_connected", "wifi_failed",
-                "weather_changed", "word_reviewed", "word_updated", "focus_changed", "focus_done"];
+                "weather_changed", "word_reviewed", "word_updated", "focus_changed", "focus_done", "schedule_changed"];
 var REPEAT_TEXT = { none: "", daily: "每日", weekdays: "工作日", weekly: "每周" };
 /* 推送看门狗：设备每 15 s 发一次 ": keepalive" 注释（见 sync_server.c），
    所以超过 30 s 一个字节都没收到，就说明连接已经半开或断了 —— 必须重连并恢复轮询兜底，
@@ -3693,6 +3780,7 @@ function sseHandle(name) {
   if (name === "focus_done") { toast("番茄专注阶段已完成！", "ok"); loadFocus(); return; }
   if (name === "focus_changed") { loadFocus(); return; }
   if (name === "word_updated" || name === "word_reviewed") { if ($("wordbook") && $("wordbook").open) { loadWordbook(); } return; }
+  if (name === "schedule_changed") { loadSchedule(); return; }
   if (PUSH_TODO[name]) { scheduleRefresh(); return; }
   if (PUSH_NET[name]) { scheduleDeviceRefresh(); return; }
 }
@@ -4204,6 +4292,593 @@ if ($("site-url-save")) {
   });
 }
 
+/* ========================================================================
+   13.7 课程表（WakeUp .wakeup_schedule + 原生 JSON 导入与管理）
+   ======================================================================== */
+
+var SCHED_COLORS = ["#60a5fa", "#34d399", "#fbbf24", "#a78bfa", "#f87171", "#22d3ee", "#818cf8", "#f472b6"];
+var SCHED_DAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+var SCHED_WTYPES = ["每周", "单周", "双周"];
+var SCHED_DEF_NODES = [
+  { node: 1, start: "08:00", end: "08:45" }, { node: 2, start: "08:55", end: "09:40" },
+  { node: 3, start: "10:00", end: "10:45" }, { node: 4, start: "10:55", end: "11:40" },
+  { node: 5, start: "14:00", end: "14:45" }, { node: 6, start: "14:55", end: "15:40" },
+  { node: 7, start: "16:00", end: "16:45" }, { node: 8, start: "16:55", end: "17:40" },
+  { node: 9, start: "19:00", end: "19:45" }, { node: 10, start: "19:55", end: "20:40" },
+  { node: 11, start: "20:50", end: "21:35" }, { node: 12, start: "21:40", end: "22:25" },
+  { node: 13, start: "22:30", end: "23:15" }, { node: 14, start: "23:20", end: "23:59" }
+];
+var schedData = null;
+var schedPendingImport = null;
+var schedClearArmedAt = 0;
+
+function schedClamp(v, lo, hi) {
+  var n = Number(v);
+  if (!isFinite(n)) { return lo; }
+  return Math.max(lo, Math.min(hi, Math.round(n)));
+}
+function schedNormDate(raw) {
+  if (!raw || typeof raw !== "string") { return ""; }
+  var m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(raw.trim());
+  if (!m) { return ""; }
+  return m[1] + "-" + pad2(parseInt(m[2], 10)) + "-" + pad2(parseInt(m[3], 10));
+}
+function schedNormHm(raw) {
+  if (!raw || typeof raw !== "string") { return ""; }
+  var m = /^(\d{1,2}):(\d{1,2})/.exec(raw.trim());
+  if (!m) { return ""; }
+  var hh = parseInt(m[1], 10), mm = parseInt(m[2], 10);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) { return ""; }
+  var s = pad2(hh) + ":" + pad2(mm);
+  return s === "00:00" ? "" : s;
+}
+function schedHexColorIdx(hex, fallbackIdx) {
+  if (!hex || typeof hex !== "string") { return fallbackIdx % 8; }
+  var m = /^#?(?:[0-9a-fA-F]{2})?([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!m) { return fallbackIdx % 8; }
+  var n = parseInt(m[1], 16);
+  var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  var pal = [[96,165,250],[52,211,153],[251,191,36],[167,139,250],[248,113,113],[34,211,238],[129,140,248],[244,114,182]];
+  var best = fallbackIdx % 8, bestD = 1e9;
+  for (var i = 0; i < pal.length; i++) {
+    var d = (r - pal[i][0]) * (r - pal[i][0]) + (g - pal[i][1]) * (g - pal[i][1]) + (b - pal[i][2]) * (b - pal[i][2]);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+function schedFindNodeByTime(nodes, hm) {
+  if (!hm) { return 1; }
+  var p = hm.split(":"), target = parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
+  var best = 1, bestDiff = 1e9;
+  for (var i = 0; i < nodes.length; i++) {
+    var sp = String(nodes[i].start || "").split(":");
+    if (sp.length < 2) { continue; }
+    var diff = Math.abs(parseInt(sp[0], 10) * 60 + parseInt(sp[1], 10) - target);
+    if (diff < bestDiff) { bestDiff = diff; best = i + 1; }
+  }
+  return best;
+}
+function schedUnescapeIcs(s) {
+  return String(s || "").replace(/\\n/gi, "\n").replace(/\\,/g, ",").replace(/\\;/g, ";").replace(/\\\\/g, "\\");
+}
+function schedParseIcsDt(val) {
+  var m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/.exec(String(val || "").trim());
+  if (!m) { return null; }
+  var y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+  var hh = m[4] ? parseInt(m[4], 10) : 0, mm = m[5] ? parseInt(m[5], 10) : 0, ss = m[6] ? parseInt(m[6], 10) : 0;
+  var isUtc = !!m[7];
+  var ms = Date.UTC(y, mo - 1, d, hh, mm, ss) + (isUtc ? 8 * 3600 * 1000 : 0);
+  var dt = new Date(ms);
+  return {
+    y: dt.getUTCFullYear(), mo: dt.getUTCMonth() + 1, d: dt.getUTCDate(),
+    hh: dt.getUTCHours(), mm: dt.getUTCMinutes(), ms: ms,
+    dayMs: Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate())
+  };
+}
+function parseIcsSchedule(text) {
+  var unfolded = text.replace(/\r?\n[ \t]/g, "");
+  var rawLines = unfolded.split(/\r?\n/);
+  var events = [], cur = null, inAlarm = false;
+  for (var i = 0; i < rawLines.length; i++) {
+    var line = rawLines[i].trim();
+    if (!line) { continue; }
+    if (line === "BEGIN:VEVENT") { cur = {}; inAlarm = false; continue; }
+    if (line === "END:VEVENT") { if (cur && cur.summary && cur.dtstart) { events.push(cur); } cur = null; inAlarm = false; continue; }
+    if (!cur) { continue; }
+    if (line === "BEGIN:VALARM") { inAlarm = true; continue; }
+    if (line === "END:VALARM") { inAlarm = false; continue; }
+    if (inAlarm) { continue; }
+    var ci = line.indexOf(":");
+    if (ci < 0) { continue; }
+    var key = line.slice(0, ci).split(";")[0].toUpperCase();
+    var val = line.slice(ci + 1);
+    if (key === "SUMMARY") { cur.summary = schedUnescapeIcs(val).trim(); }
+    else if (key === "DTSTART") { cur.dtstart = schedParseIcsDt(val); }
+    else if (key === "DTEND") { cur.dtend = schedParseIcsDt(val); }
+    else if (key === "RRULE") { cur.rrule = val; }
+    else if (key === "LOCATION") { cur.location = schedUnescapeIcs(val).trim(); }
+    else if (key === "DESCRIPTION") { cur.description = schedUnescapeIcs(val); }
+  }
+  if (events.length === 0) { throw new Error("ICS 文件中未找到有效课程事件"); }
+
+  var minDayMs = events[0].dtstart.dayMs;
+  for (var j = 1; j < events.length; j++) {
+    if (events[j].dtstart.dayMs < minDayMs) { minDayMs = events[j].dtstart.dayMs; }
+  }
+  var minDt = new Date(minDayMs);
+  var minDow = minDt.getUTCDay() === 0 ? 7 : minDt.getUTCDay();
+  var termMonMs = minDayMs - (minDow - 1) * 86400000;
+  var monDt = new Date(termMonMs);
+  var startDate = monDt.getUTCFullYear() + "-" + pad2(monDt.getUTCMonth() + 1) + "-" + pad2(monDt.getUTCDate());
+
+  var colorMap = {}, colorNext = 0, outItems = [], maxEndW = 16, maxEndNode = 10;
+  for (var k = 0; k < events.length && outItems.length < 96; k++) {
+    var ev = events[k], ds = ev.dtstart, de = ev.dtend;
+    var dow = new Date(ds.dayMs).getUTCDay();
+    var day = dow === 0 ? 7 : dow;
+    var sw = schedClamp(Math.floor((ds.dayMs - termMonMs) / (7 * 86400000)) + 1, 1, 30);
+    var ew = sw, interval = 1;
+    if (ev.rrule) {
+      var im = /INTERVAL=(\d+)/i.exec(ev.rrule);
+      if (im) { interval = Math.max(1, parseInt(im[1], 10)); }
+      var um = /UNTIL=([0-9TZ]+)/i.exec(ev.rrule);
+      var cm = /COUNT=(\d+)/i.exec(ev.rrule);
+      if (um) {
+        var udt = schedParseIcsDt(um[1]);
+        if (udt && udt.ms >= ds.ms) {
+          var lastMs = ds.ms;
+          var stepMs = interval * 7 * 86400000;
+          while (lastMs + stepMs <= udt.ms) { lastMs += stepMs; }
+          var lastDayMs = Date.UTC(new Date(lastMs).getUTCFullYear(), new Date(lastMs).getUTCMonth(), new Date(lastMs).getUTCDate());
+          ew = schedClamp(Math.floor((lastDayMs - termMonMs) / (7 * 86400000)) + 1, sw, 30);
+        }
+      } else if (cm) {
+        ew = schedClamp(sw + (Math.max(1, parseInt(cm[1], 10)) - 1) * interval, sw, 30);
+      }
+    }
+    var wt = interval === 2 ? ((sw % 2 === 1) ? 1 : 2) : 0;
+    var snode = 1, step = 2, room = "", teacher = "";
+    var dlines = ev.description ? ev.description.split(/\r?\n/) : [];
+    var nm = dlines.length > 0 ? /第\s*(\d+)\s*(?:[-~到至]\s*(\d+))?\s*节/.exec(dlines[0]) : null;
+    if (nm) {
+      snode = schedClamp(parseInt(nm[1], 10), 1, 14);
+      var enode = nm[2] ? schedClamp(parseInt(nm[2], 10), snode, 14) : snode;
+      step = schedClamp(enode - snode + 1, 1, 6);
+      room = (dlines[1] || "").trim();
+      teacher = (dlines[2] || "").trim();
+    } else {
+      var hmS = pad2(ds.hh) + ":" + pad2(ds.mm);
+      snode = schedFindNodeByTime(SCHED_DEF_NODES, hmS);
+      if (de) {
+        var dur = (de.hh * 60 + de.mm) - (ds.hh * 60 + ds.mm);
+        step = schedClamp(Math.round(dur / 50) || 1, 1, 6);
+      }
+      room = ev.location || "";
+    }
+    if (ew > maxEndW) { maxEndW = ew; }
+    if (snode + step - 1 > maxEndNode) { maxEndNode = snode + step - 1; }
+    if (colorMap[ev.summary] === undefined) { colorMap[ev.summary] = (colorNext++) % 8; }
+    outItems.push({
+      id: outItems.length + 1,
+      name: ev.summary,
+      room: room,
+      teacher: teacher,
+      day: day,
+      start_node: snode,
+      step: step,
+      start_week: sw,
+      end_week: ew,
+      week_type: wt,
+      color_idx: colorMap[ev.summary],
+      custom_start: "",
+      custom_end: ""
+    });
+  }
+  var nc = schedClamp(Math.max(12, maxEndNode), 1, 14);
+  return {
+    term_name: "导入课表",
+    start_date: startDate,
+    max_week: schedClamp(maxEndW, 1, 30),
+    node_count: nc,
+    show_weekend: outItems.some(function (x) { return x.day >= 6; }),
+    nodes: SCHED_DEF_NODES.slice(0, nc),
+    items: outItems
+  };
+}
+function parseScheduleText(rawText) {
+  var text = String(rawText || "").replace(/^\uFEFF/, "").trim();
+  if (!text) { throw new Error("导入内容为空"); }
+  if (/BEGIN:VCALENDAR/i.test(text)) { return parseIcsSchedule(text); }
+  var lines = text.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(function (l) { return l.length > 0; });
+
+  /* 1. WakeUp 5-line format */
+  if (lines.length >= 5 && lines[0][0] === "{" && lines[1][0] === "[") {
+    var l2 = JSON.parse(lines[1]);
+    var l3 = JSON.parse(lines[2]);
+    var l4 = JSON.parse(lines[3]);
+    var l5 = JSON.parse(lines[4]);
+    if (Array.isArray(l2) && l3 && typeof l3 === "object" && !Array.isArray(l3) && Array.isArray(l4) && Array.isArray(l5)) {
+      var nodes = SCHED_DEF_NODES.map(function (x) { return { node: x.node, start: x.start, end: x.end }; });
+      for (var ni = 0; ni < l2.length; ni++) {
+        var nd = l2[ni];
+        if (!nd || typeof nd.node !== "number" || nd.node < 1 || nd.node > 14) { continue; }
+        var st = schedNormHm(nd.startTime || nd.start), et = schedNormHm(nd.endTime || nd.end);
+        if (st && et && et > st) {
+          nodes[nd.node - 1] = { node: nd.node, start: st, end: et };
+        }
+      }
+      var maxW = schedClamp(l3.maxWeek || 20, 1, 30);
+      var nc = schedClamp(l3.nodes || 12, 1, 14);
+      var courseMap = {};
+      for (var ci = 0; ci < l4.length; ci++) {
+        var c = l4[ci];
+        if (!c || c.id === undefined) { continue; }
+        courseMap[String(c.id)] = {
+          name: String(c.courseName || c.name || "").trim(),
+          colorIdx: schedHexColorIdx(c.color, ci)
+        };
+      }
+      var outItems = [];
+      for (var ii = 0; ii < l5.length && outItems.length < 96; ii++) {
+        var row = l5[ii];
+        if (!row) { continue; }
+        var meta = courseMap[String(row.id)] || null;
+        var cname = (meta && meta.name) || String(row.courseName || row.name || "").trim();
+        var day = schedClamp(row.day || 1, 1, 7);
+        if (!cname || row.day < 1 || row.day > 7) { continue; }
+        var sw = schedClamp(row.startWeek || 1, 1, 30);
+        var ew = schedClamp(row.endWeek || maxW, sw, 30);
+        var own = !!row.ownTime;
+        var cs = own ? schedNormHm(row.startTime) : "";
+        var ce = own ? schedNormHm(row.endTime) : "";
+        outItems.push({
+          id: outItems.length + 1,
+          name: cname,
+          room: String(row.room || "").trim(),
+          teacher: String(row.teacher || "").trim(),
+          day: day,
+          start_node: schedClamp(row.startNode || 1, 1, 14),
+          step: schedClamp(row.step || 1, 1, 6),
+          start_week: sw,
+          end_week: ew,
+          week_type: schedClamp(row.type || 0, 0, 2),
+          color_idx: meta ? meta.colorIdx : (outItems.length % 8),
+          custom_start: (cs && ce && ce > cs) ? cs : "",
+          custom_end: (cs && ce && ce > cs) ? ce : ""
+        });
+      }
+      if (outItems.length === 0) { throw new Error("未识别到有效课程条目"); }
+      return {
+        term_name: String(l3.tableName || "导入课表").trim() || "导入课表",
+        start_date: schedNormDate(l3.startDate || ""),
+        max_week: maxW,
+        node_count: nc,
+        show_weekend: Boolean(l3.showSat || l3.showSun || outItems.some(function (x) { return x.day >= 6; })),
+        nodes: nodes.slice(0, nc),
+        items: outItems
+      };
+    }
+  }
+
+  var parsed = JSON.parse(text);
+  /* 2. Native schedule.json */
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.items)) {
+    var nMaxW = schedClamp(parsed.max_week || 20, 1, 30);
+    var nNc = schedClamp(parsed.node_count || (Array.isArray(parsed.nodes) ? parsed.nodes.length : 12), 1, 14);
+    var nNodes = Array.isArray(parsed.nodes) && parsed.nodes.length > 0
+      ? parsed.nodes.slice(0, 14).map(function (n, idx) {
+          return { node: schedClamp(n.node || (idx + 1), 1, 14), start: schedNormHm(n.start) || SCHED_DEF_NODES[idx % 14].start, end: schedNormHm(n.end) || SCHED_DEF_NODES[idx % 14].end };
+        })
+      : SCHED_DEF_NODES.slice(0, nNc);
+    var nItems = [];
+    for (var j = 0; j < parsed.items.length && nItems.length < 96; j++) {
+      var it = parsed.items[j];
+      if (!it || !it.name) { continue; }
+      var isw = schedClamp(it.start_week || 1, 1, 30);
+      nItems.push({
+        id: it.id || (nItems.length + 1),
+        name: String(it.name).trim(),
+        room: String(it.room || "").trim(),
+        teacher: String(it.teacher || "").trim(),
+        day: schedClamp(it.day || 1, 1, 7),
+        start_node: schedClamp(it.start_node || 1, 1, 14),
+        step: schedClamp(it.step || 1, 1, 6),
+        start_week: isw,
+        end_week: schedClamp(it.end_week || nMaxW, isw, 30),
+        week_type: schedClamp(it.week_type || 0, 0, 2),
+        color_idx: schedClamp(it.color_idx !== undefined ? it.color_idx : (nItems.length % 8), 0, 7),
+        custom_start: schedNormHm(it.custom_start || ""),
+        custom_end: schedNormHm(it.custom_end || "")
+      });
+    }
+    return {
+      term_name: String(parsed.term_name || "当前学期").trim() || "当前学期",
+      start_date: schedNormDate(parsed.start_date || ""),
+      max_week: nMaxW,
+      node_count: nNc,
+      show_weekend: !!parsed.show_weekend,
+      nodes: nNodes,
+      items: nItems
+    };
+  }
+
+  /* 3. Flat JSON array */
+  if (Array.isArray(parsed)) {
+    var fNodes = SCHED_DEF_NODES.slice(0, 12);
+    var fItems = [];
+    for (var k = 0; k < parsed.length && fItems.length < 96; k++) {
+      var f = parsed[k];
+      if (!f) { continue; }
+      var fn = String(f.courseName || f.name || "").trim();
+      if (!fn) { continue; }
+      var fcs = schedNormHm(f.startTime || f.custom_start || "");
+      var fce = schedNormHm(f.endTime || f.custom_end || "");
+      var fsn = f.startNode || f.start_node || (fcs ? schedFindNodeByTime(fNodes, fcs) : 1);
+      var fsw = schedClamp(f.startWeek || f.start_week || 1, 1, 30);
+      fItems.push({
+        id: fItems.length + 1,
+        name: fn,
+        room: String(f.room || "").trim(),
+        teacher: String(f.teacher || "").trim(),
+        day: schedClamp(f.day || 1, 1, 7),
+        start_node: schedClamp(fsn, 1, 14),
+        step: schedClamp(f.step || 2, 1, 6),
+        start_week: fsw,
+        end_week: schedClamp(f.endWeek || f.end_week || 20, fsw, 30),
+        week_type: schedClamp(f.type !== undefined ? f.type : (f.week_type || 0), 0, 2),
+        color_idx: schedHexColorIdx(f.color, fItems.length),
+        custom_start: (fcs && fce && fce > fcs) ? fcs : "",
+        custom_end: (fcs && fce && fce > fcs) ? fce : ""
+      });
+    }
+    if (fItems.length === 0) { throw new Error("数组内无有效课程"); }
+    return {
+      term_name: "导入课表",
+      start_date: "",
+      max_week: 20,
+      node_count: 12,
+      show_weekend: fItems.some(function (x) { return x.day >= 6; }),
+      nodes: fNodes,
+      items: fItems
+    };
+  }
+  throw new Error("不支持的文件格式（需 WakeUp 5行文本或 JSON）");
+}
+
+function renderSchedule() {
+  var stEl = $("sched-state"), listEl = $("sched-list");
+  if (!stEl || !listEl) { return; }
+  listEl.textContent = "";
+
+  if (!schedData) {
+    setText(stEl, "未读取");
+    return;
+  }
+
+  var list = Array.isArray(schedData.items) ? schedData.items : [];
+  if (schedData.valid && list.length > 0) {
+    var wkTxt = (schedData.current_week > 0) ? ("第 " + schedData.current_week + " 周 · ") : "";
+    setText(stEl, wkTxt + list.length + " 门课");
+  } else {
+    setText(stEl, "未导入");
+  }
+
+  if ($("sched-term") && document.activeElement !== $("sched-term")) { $("sched-term").value = schedData.term_name || ""; }
+  if ($("sched-start-date") && document.activeElement !== $("sched-start-date")) { $("sched-start-date").value = schedData.start_date || ""; }
+  if ($("sched-max-week") && document.activeElement !== $("sched-max-week")) { $("sched-max-week").value = String(schedData.max_week || 20); }
+  if ($("sched-weekend")) { $("sched-weekend").checked = !!schedData.show_weekend; }
+
+  if (list.length === 0) {
+    listEl.append(el("li", "muted small", "暂无课程，可导入 WakeUp 或手动添加"));
+    return;
+  }
+
+  var sorted = list.map(function (it, idx) { return { it: it, idx: idx }; });
+  sorted.sort(function (a, b) {
+    return (a.it.day - b.it.day) || (a.it.start_node - b.it.start_node);
+  });
+
+  for (var i = 0; i < sorted.length; i++) {
+    var item = sorted[i].it;
+    var origIdx = sorted[i].idx;
+    var li = el("li", "sched-item");
+    var dot = el("span", "sched-dot");
+    dot.style.background = SCHED_COLORS[(item.color_idx || 0) % 8];
+    var main = el("div", "sched-main");
+    var en = item.start_node + (item.step || 1) - 1;
+    var period = (item.step > 1) ? (item.start_node + "-" + en + "节") : (item.start_node + "节");
+    main.append(el("div", "sched-ttl", (SCHED_DAYS[(item.day || 1) - 1] || "周一") + " " + period + " · " + item.name));
+    var metaParts = [item.start_week + "-" + item.end_week + "周(" + (SCHED_WTYPES[item.week_type || 0] || "每周") + ")"];
+    if (item.room) { metaParts.push(item.room); }
+    if (item.teacher) { metaParts.push(item.teacher); }
+    main.append(el("div", "sched-meta", metaParts.join(" · ")));
+
+    var del = el("button", "btn small danger", "删");
+    del.type = "button";
+    del.style.minHeight = "26px";
+    del.style.padding = "0 8px";
+    (function (idxToRemove) {
+      del.addEventListener("click", async function () {
+        if (!schedData || !Array.isArray(schedData.items)) { return; }
+        var next = JSON.parse(JSON.stringify(schedData));
+        next.items.splice(idxToRemove, 1);
+        await saveSchedulePayload(next, "已删除课程");
+      });
+    })(origIdx);
+    li.append(dot, main, del);
+    listEl.append(li);
+  }
+}
+
+async function loadSchedule() {
+  try {
+    var data = await api("/api/v1/schedule", { timeoutMs: 8000 });
+    schedData = data || null;
+    renderSchedule();
+  } catch (err) {
+    if (err && (err.status === 404 || err.kind === "notimpl")) {
+      if ($("sched-state")) { setText($("sched-state"), "不支持"); }
+    }
+  }
+}
+
+async function saveSchedulePayload(payload, okMsg) {
+  try {
+    var data = await api("/api/v1/schedule", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+      timeoutMs: 12000
+    });
+    schedData = data || payload;
+    schedPendingImport = null;
+    if ($("sched-preview-bar")) { $("sched-preview-bar").hidden = true; }
+    if ($("sched-paste-box")) { $("sched-paste-box").hidden = true; }
+    renderSchedule();
+    if (okMsg) { toast(okMsg, "ok"); }
+  } catch (err) {
+    reportError(err, "保存课表");
+  }
+}
+
+function previewParsedSchedule(txt) {
+  try {
+    var parsed = parseScheduleText(txt);
+    schedPendingImport = parsed;
+    if ($("sched-preview-note")) {
+      setText($("sched-preview-note"),
+              "已解析《" + parsed.term_name + "》· " +
+              (parsed.start_date ? ("开学 " + parsed.start_date + " · ") : "") +
+              parsed.items.length + " 条课程");
+    }
+    if ($("sched-preview-bar")) { $("sched-preview-bar").hidden = false; }
+  } catch (err) {
+    schedPendingImport = null;
+    if ($("sched-preview-bar")) { $("sched-preview-bar").hidden = true; }
+    toast("解析失败：" + (err && err.message ? err.message : err), "err");
+  }
+}
+
+if ($("sched-file-btn") && $("sched-file-input")) {
+  $("sched-file-btn").addEventListener("click", function () { $("sched-file-input").click(); });
+  $("sched-file-input").addEventListener("change", function () {
+    var file = this.files && this.files[0];
+    this.value = "";
+    if (!file) { return; }
+    var reader = new FileReader();
+    reader.onload = function () { previewParsedSchedule(String(reader.result || "")); };
+    reader.readAsText(file, "utf-8");
+  });
+}
+if ($("sched-paste-toggle") && $("sched-paste-box")) {
+  $("sched-paste-toggle").addEventListener("click", function () {
+    $("sched-paste-box").hidden = !$("sched-paste-box").hidden;
+  });
+}
+if ($("sched-paste-parse") && $("sched-paste-input")) {
+  $("sched-paste-parse").addEventListener("click", function () {
+    previewParsedSchedule($("sched-paste-input").value);
+  });
+}
+if ($("sched-import-apply")) {
+  $("sched-import-apply").addEventListener("click", async function () {
+    if (!schedPendingImport) { return; }
+    await saveSchedulePayload(schedPendingImport, "课表已导入设备");
+  });
+}
+if ($("sched-cast-btn")) {
+  $("sched-cast-btn").addEventListener("click", function () {
+    postControl({ page: "calendar" }, "桌面已切至日历/课表");
+  });
+}
+if ($("sched-refresh-btn")) {
+  $("sched-refresh-btn").addEventListener("click", function () { loadSchedule(); });
+}
+if ($("sched-save-meta")) {
+  $("sched-save-meta").addEventListener("click", async function () {
+    var base = schedData ? JSON.parse(JSON.stringify(schedData)) : { nodes: SCHED_DEF_NODES, items: [] };
+    base.term_name = ($("sched-term") && $("sched-term").value.trim()) || "当前学期";
+    base.start_date = ($("sched-start-date") && $("sched-start-date").value.trim()) || "";
+    base.max_week = schedClamp(($("sched-max-week") && $("sched-max-week").value) || 20, 1, 30);
+    base.show_weekend = !!($("sched-weekend") && $("sched-weekend").checked);
+    await saveSchedulePayload(base, "学期参数已保存");
+  });
+}
+if ($("sched-export-btn")) {
+  $("sched-export-btn").addEventListener("click", function () {
+    if (!schedData) { toast("暂无可导出的课表", "warn"); return; }
+    var blob = new Blob([JSON.stringify(schedData, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "schedule.json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  });
+}
+if ($("sched-clear-btn")) {
+  $("sched-clear-btn").addEventListener("click", async function () {
+    var btn = $("sched-clear-btn");
+    if (Date.now() > schedClearArmedAt) {
+      schedClearArmedAt = Date.now() + 3000;
+      btn.textContent = "确认清空?";
+      btn.classList.add("armed");
+      setTimeout(function () {
+        if (Date.now() >= schedClearArmedAt) {
+          btn.textContent = "清空";
+          btn.classList.remove("armed");
+        }
+      }, 3100);
+      return;
+    }
+    schedClearArmedAt = 0;
+    btn.textContent = "清空";
+    btn.classList.remove("armed");
+    try {
+      await api("/api/v1/schedule", { method: "DELETE" });
+      toast("已清空课表", "ok");
+      loadSchedule();
+    } catch (err) {
+      reportError(err, "清空课表");
+    }
+  });
+}
+if ($("sched-add-btn")) {
+  $("sched-add-btn").addEventListener("click", async function () {
+    var name = ($("sched-add-name") && $("sched-add-name").value.trim()) || "";
+    if (!name) { toast("请填写课程名称", "warn"); return; }
+    var base = schedData ? JSON.parse(JSON.stringify(schedData)) : {
+      term_name: ($("sched-term") && $("sched-term").value.trim()) || "当前学期",
+      start_date: ($("sched-start-date") && $("sched-start-date").value.trim()) || "",
+      max_week: schedClamp(($("sched-max-week") && $("sched-max-week").value) || 20, 1, 30),
+      node_count: 12,
+      show_weekend: !!($("sched-weekend") && $("sched-weekend").checked),
+      nodes: SCHED_DEF_NODES,
+      items: []
+    };
+    if (!Array.isArray(base.items)) { base.items = []; }
+    if (base.items.length >= 96) { toast("已达最大课程条数 (96)", "warn"); return; }
+    var sw = schedClamp(($("sched-add-sw") && $("sched-add-sw").value) || 1, 1, 30);
+    base.items.push({
+      id: base.items.length + 1,
+      name: name,
+      room: ($("sched-add-room") && $("sched-add-room").value.trim()) || "",
+      teacher: ($("sched-add-teacher") && $("sched-add-teacher").value.trim()) || "",
+      day: schedClamp(($("sched-add-day") && $("sched-add-day").value) || 1, 1, 7),
+      start_node: schedClamp(($("sched-add-node") && $("sched-add-node").value) || 1, 1, 14),
+      step: schedClamp(($("sched-add-step") && $("sched-add-step").value) || 2, 1, 6),
+      start_week: sw,
+      end_week: schedClamp(($("sched-add-ew") && $("sched-add-ew").value) || 16, sw, 30),
+      week_type: schedClamp(($("sched-add-wt") && $("sched-add-wt").value) || 0, 0, 2),
+      color_idx: base.items.length % 8,
+      custom_start: "",
+      custom_end: ""
+    });
+    if ($("sched-add-name")) { $("sched-add-name").value = ""; }
+    if ($("sched-add-room")) { $("sched-add-room").value = ""; }
+    if ($("sched-add-teacher")) { $("sched-add-teacher").value = ""; }
+    await saveSchedulePayload(base, "已添加课程");
+  });
+}
+
 /* 首屏：先渲染“正在读取…”，再取数据，最后连推送。
    墨墨面板是折叠的，等用户展开或点刷新时再问设备，避免首屏多占一个 socket。 */
 renderList();
@@ -4215,6 +4890,7 @@ loadDevice();
 loadControl();
 loadFocus();
 loadSite();
+loadSchedule();
 sseStart();
 </script>
 </body>

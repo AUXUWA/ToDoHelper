@@ -29,6 +29,7 @@
 
 #include "ai_service.h"
 #include "focus_service.h"
+#include "schedule_service.h"
 #include "site_service.h"
 #include "todo_manager.h"
 #include "word_service.h"
@@ -124,7 +125,9 @@ static word_fingerprint_t s_word_fp;
 
 /* Calendar card fingerprint */
 static uint32_t s_cal_version;
+static uint32_t s_cal_sched_ver;
 static int s_cal_day = -1;
+static int s_cal_min = -1;
 static bool s_cal_synced;
 static bool s_cal_valid;
 
@@ -526,6 +529,7 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
 {
     bool synced = sys_time_synced() && st->now_ts > 0;
     int day = -1;
+    int now_min = -1;
     char main_text[32] = "";
 
     if (synced) {
@@ -533,6 +537,7 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
         struct tm tm_local;
         if (localtime_r(&now, &tm_local) != NULL) {
             day = (tm_local.tm_year + 1900) * 400 + tm_local.tm_yday;
+            now_min = tm_local.tm_hour * 60 + tm_local.tm_min;
             snprintf(main_text, sizeof(main_text), "%d 月 %d 日",
                      tm_local.tm_mon + 1, tm_local.tm_mday);
         } else {
@@ -541,13 +546,17 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
     }
 
     const uint32_t version = todo_version();
-    if (!force && s_cal_valid && version == s_cal_version && day == s_cal_day &&
-        synced == s_cal_synced) {
+    const uint32_t sched_ver = schedule_version();
+    if (!force && s_cal_valid && version == s_cal_version &&
+        sched_ver == s_cal_sched_ver && day == s_cal_day &&
+        now_min == s_cal_min && synced == s_cal_synced) {
         return;
     }
     s_cal_valid = true;
     s_cal_version = version;
+    s_cal_sched_ver = sched_ver;
     s_cal_day = day;
+    s_cal_min = now_min;
     s_cal_synced = synced;
 
     if (!synced) {
@@ -560,8 +569,26 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
     label_set_text_cached(s_cal_card.main, main_text);
     label_set_color_cached(s_cal_card.main, UI_COLOR_TEXT);
 
+    schedule_today_summary_t ss;
+    char sub_text[80];
+    if (schedule_get_today_summary(&ss) == ESP_OK && ss.current_week > 0 && ss.today_count > 0) {
+        if (ss.has_current) {
+            snprintf(sub_text, sizeof(sub_text), "上课中 · %s", ss.current_name);
+        } else if (ss.has_next) {
+            snprintf(sub_text, sizeof(sub_text), "今日 %u 节 · %02u:%02u %s",
+                     (unsigned)ss.today_count,
+                     (unsigned)(ss.next_start_min / 60u),
+                     (unsigned)(ss.next_start_min % 60u),
+                     ss.next_name);
+        } else {
+            snprintf(sub_text, sizeof(sub_text), "今日 %u 节课已结束",
+                     (unsigned)ss.today_count);
+        }
+        label_set_text_cached(s_cal_card.sub, sub_text);
+        return;
+    }
+
     home_snap_ensure_due(snap);
-    char sub_text[32];
     if (snap->due_err != ESP_OK) {
         snprintf(sub_text, sizeof(sub_text), "日程暂不可用");
     } else if (snap->due_item_count == 0) {
@@ -1410,6 +1437,7 @@ static esp_err_t home_create(lv_obj_t *parent)
 
     (void)ui_event_subscribe(WORD_EVENT, ESP_EVENT_ANY_ID, 0, word_event_cb);
     (void)ui_event_subscribe(SITE_EVENT, ESP_EVENT_ANY_ID, 0, site_event_cb);
+    (void)ui_event_subscribe(SCHEDULE_EVENT, ESP_EVENT_ANY_ID, 0, word_event_cb);
 
     SYS_LOGD(TAG, "home Bento dashboard built (772x412 zero-scroll)");
     return ESP_OK;

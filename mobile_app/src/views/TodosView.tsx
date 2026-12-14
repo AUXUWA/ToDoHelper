@@ -13,11 +13,14 @@ import {
   Calendar as CalendarIcon,
   Monitor,
 } from 'lucide-react';
-import { TodoItem, TodoRepeat, deviceClient } from '../api/device';
+import { TodoItem, TodoRepeat, ScheduleData, deviceClient } from '../api/device';
+import { ScheduleSection } from '../components/ScheduleSection';
 import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
   todos: TodoItem[];
+  schedule: ScheduleData | null;
+  onScheduleChange: (next: ScheduleData | null) => void;
   onReload: () => Promise<void>;
   onStartFocus?: (todo: TodoItem) => void;
   onPushCalendar?: () => void;
@@ -53,11 +56,14 @@ function dateKeyToUnixNoon(key: string): number {
 
 export const TodosView: React.FC<Props> = ({
   todos,
+  schedule,
+  onScheduleChange,
   onReload,
   onStartFocus,
   onPushCalendar,
   notify,
 }) => {
+  const [subTab, setSubTab] = useState<'todo' | 'schedule'>('todo');
   const now = new Date();
   const todayKey = toDateKey(now.getFullYear(), now.getMonth() + 1, now.getDate());
 
@@ -273,12 +279,47 @@ export const TodosView: React.FC<Props> = ({
 
   return (
     <>
-      {/* Editorial Interactive Calendar Bento */}
-      <section
-        className="bento calendar-hero stagger-item"
-        style={{ '--i': 0 } as React.CSSProperties}
-        {...calendarSpot}
+      <div
+        className="seg"
+        style={
+          {
+            '--seg-count': 2,
+            '--seg-idx': subTab === 'todo' ? 0 : 1,
+            marginBottom: 12,
+          } as React.CSSProperties
+        }
       >
+        <button
+          type="button"
+          className={subTab === 'todo' ? 'active' : ''}
+          onClick={() => setSubTab('todo')}
+        >
+          待办日历
+        </button>
+        <button
+          type="button"
+          className={subTab === 'schedule' ? 'active' : ''}
+          onClick={() => setSubTab('schedule')}
+        >
+          课程表{schedule && schedule.items.length > 0 ? ` (${schedule.items.length})` : ''}
+        </button>
+      </div>
+
+      {subTab === 'schedule' ? (
+        <ScheduleSection
+          schedule={schedule}
+          onScheduleChange={onScheduleChange}
+          onPushCalendar={onPushCalendar}
+          notify={notify}
+        />
+      ) : (
+        <>
+          {/* Editorial Interactive Calendar Bento */}
+          <section
+            className="bento calendar-hero stagger-item"
+            style={{ '--i': 0 } as React.CSSProperties}
+            {...calendarSpot}
+          >
         <div className="bento-head cal-toolbar" style={{ marginBottom: 10 }}>
           <div className="cal-nav">
             <button
@@ -675,6 +716,8 @@ export const TodosView: React.FC<Props> = ({
           </div>,
           document.body,
         )}
+        </>
+      )}
     </>
   );
 };

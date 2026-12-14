@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Volume2, Send, Trash2, Sparkles } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Volume2, Send, Trash2, Sparkles, Copy, Check, RefreshCw } from 'lucide-react';
 import { AiMessage, deviceClient } from '../api/device';
 import { PrismSpinner } from '../components/PrismSpinner';
 import { useSpotlight } from '../hooks/useSpotlight';
@@ -26,10 +26,30 @@ const LANGS = [
   { id: 'auto', label: '自动' },
 ];
 
-/** Prompt-only shortcuts: they never trigger a request, they just prefill the composer. */
-const QUICK_PROMPTS = ['今天有什么安排？', '给我讲个冷笑话', '现在几点了？', '用一句话夸夸我'];
+const QUICK_PROMPTS = [
+  '今天有什么课？',
+  '今天有哪些待办？',
+  '帮我开启 25 分钟专注',
+  '给我讲个冷笑话',
+];
+
+function renderFormattedText(content: string): React.ReactNode {
+  const parts = content.split(/(```[\s\S]*?```)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('```') && part.endsWith('```')) {
+      const inner = part.replace(/^```[^\n]*\n?/, '').replace(/```$/, '');
+      return (
+        <code key={idx} className="msg-code">
+          {inner}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
 
 export const AiVoiceView: React.FC<Props> = ({ notify }) => {
+  const [subMode, setSubMode] = useState<'chat' | 'tts'>('chat');
   const [tone, setTone] = useState('calm');
   const [lang, setLang] = useState('zh');
   const [speakText, setSpeakText] = useState('');
@@ -38,7 +58,9 @@ export const AiVoiceView: React.FC<Props> = ({ notify }) => {
   const [messages, setMessages] = useState<AiMessage[]>([]);
   const [prompt, setPrompt] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
+  const logEndRef = useRef<HTMLDivElement | null>(null);
   const speakSpot = useSpotlight<HTMLFormElement>();
   const chatSpot = useSpotlight<HTMLElement>();
 
@@ -55,6 +77,12 @@ export const AiVoiceView: React.FC<Props> = ({ notify }) => {
   useEffect(() => {
     void loadHistory();
   }, []);
+
+  useEffect(() => {
+    if (subMode === 'chat') {
+      logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages, chatBusy, subMode]);
 
   const handleSpeak = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -77,10 +105,9 @@ export const AiVoiceView: React.FC<Props> = ({ notify }) => {
     }
   };
 
-  const handleChat = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitChat = async () => {
     const clean = prompt.trim();
-    if (!clean) return;
+    if (!clean || chatBusy) return;
     setPrompt('');
     setMessages((prev) => [...prev, { role: 'user', content: clean }]);
     setChatBusy(true);
@@ -95,6 +122,11 @@ export const AiVoiceView: React.FC<Props> = ({ notify }) => {
     }
   };
 
+  const handleChat = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitChat();
+  };
+
   const handleClear = async () => {
     try {
       await deviceClient.clearAiHistory();
@@ -105,163 +137,235 @@ export const AiVoiceView: React.FC<Props> = ({ notify }) => {
     }
   };
 
+  const handleCopy = async (text: string, idx: number) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIdx(idx);
+      window.setTimeout(() => setCopiedIdx(null), 1500);
+    } catch {
+      notify('复制失败', 'err');
+    }
+  };
+
+  const visibleMessages = messages.filter((m) => m.role !== 'system');
+
   return (
-    <>
-      {/* Remote TTS Speak Studio Bento */}
-      <form
-        className="bento spotlight stagger-item"
-        style={{ '--i': 0 } as React.CSSProperties}
-        onSubmit={handleSpeak}
-        {...speakSpot}
+    <div className="ai-workspace">
+      {/* RikkaHub-style Mode Switcher */}
+      <div
+        className="seg"
+        style={
+          {
+            '--seg-count': 2,
+            '--seg-idx': subMode === 'chat' ? 0 : 1,
+          } as React.CSSProperties
+        }
       >
-        <div className="bento-head">
-          <div className="bento-title">
-            <Volume2 size={15} /> 远程语音播报
-          </div>
-          <span className="hint">设备喇叭实时发声</span>
-        </div>
+        <button
+          type="button"
+          className={subMode === 'chat' ? 'active' : ''}
+          onClick={() => setSubMode('chat')}
+        >
+          AI 对话{visibleMessages.length > 0 ? ` (${visibleMessages.length})` : ''}
+        </button>
+        <button
+          type="button"
+          className={subMode === 'tts' ? 'active' : ''}
+          onClick={() => setSubMode('tts')}
+        >
+          远程语音播报
+        </button>
+      </div>
 
-        <div className="stagger-item" style={{ '--i': 1 } as React.CSSProperties}>
-          <div className="eyebrow">情绪语气</div>
-          <div className="grid-4 ai-pad-grid">
-            {TONES.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                className={`pad-btn compact ${tone === t.id ? 'active' : ''}`}
-                onClick={() => setTone(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="stagger-item" style={{ '--i': 2 } as React.CSSProperties}>
-          <div className="eyebrow" style={{ marginTop: 12 }}>
-            语言
-          </div>
-          <div className="grid-4 ai-pad-grid">
-            {LANGS.map((l) => (
-              <button
-                key={l.id}
-                type="button"
-                className={`pad-btn compact ${lang === l.id ? 'active' : ''}`}
-                onClick={() => setLang(l.id)}
-              >
-                {l.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="ai-speak-row">
-          <input
-            className="input"
-            value={speakText}
-            onChange={(e) => setSpeakText(e.target.value)}
-            maxLength={511}
-            placeholder="输入想让桌面助手念出的话…"
-          />
-          <button
-            type="submit"
-            className="btn primary"
-            disabled={speaking || !speakText.trim()}
-          >
-            {speaking ? (
-              <>
-                <PrismSpinner size={13} /> 合成中…
-              </>
-            ) : (
-              '播报'
-            )}
-          </button>
-        </div>
-      </form>
-
-      {/* AI Chat Bento */}
-      <section
-        className="bento spotlight stagger-item"
-        style={{ '--i': 1 } as React.CSSProperties}
-        {...chatSpot}
-      >
-        <div className="bento-head">
-          <div className="bento-title">
-            <Sparkles size={15} /> 设备 AI 对话
-          </div>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => void handleClear()}
-            disabled={messages.length === 0}
-          >
-            <Trash2 size={13} /> 清空
-          </button>
-        </div>
-
-        <div className="chat-log">
-          {messages.length === 0 && !chatBusy ? (
-            <div className="chat-empty">
-              <div className="chat-empty-mark" aria-hidden="true">
-                <Sparkles size={16} />
-              </div>
-              <div className="chat-empty-title">与设备上的 DeepSeek 对话</div>
-              <div className="hint">消息会同步显示到桌面屏幕上</div>
+      {subMode === 'chat' ? (
+        <section
+          className="bento spotlight ai-chat-shell stagger-item"
+          style={{ '--i': 0 } as React.CSSProperties}
+          {...chatSpot}
+        >
+          <div className="bento-head" style={{ marginBottom: 8 }}>
+            <div className="bento-title">
+              <Sparkles size={15} color="var(--accent)" /> DeepSeek 助手
             </div>
-          ) : (
-            messages
-              .filter((m) => m.role !== 'system')
-              .map((m, i) => (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void loadHistory()}
+                aria-label="刷新对话"
+              >
+                <RefreshCw size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void handleClear()}
+                disabled={visibleMessages.length === 0}
+              >
+                <Trash2 size={13} /> 清空
+              </button>
+            </div>
+          </div>
+
+          <div className="chat-log">
+            {visibleMessages.length === 0 && !chatBusy ? (
+              <div className="chat-empty" style={{ margin: 'auto 0' }}>
+                <div className="chat-empty-mark" aria-hidden="true">
+                  <Sparkles size={18} color="var(--accent)" />
+                </div>
+                <div className="chat-empty-title">与桌面 DeepSeek 对话</div>
+                <div className="hint">支持查询课表、管理待办、开启番茄专注与生词本</div>
+              </div>
+            ) : (
+              visibleMessages.map((m, i) => (
                 <div
                   key={i}
-                  className={`bubble ${m.role}`}
+                  className={`msg-row ${m.role}`}
                   style={{ '--i': Math.min(i, 6) } as React.CSSProperties}
                 >
-                  {m.content}
+                  {m.role === 'assistant' && (
+                    <div className="msg-meta">
+                      <span className="msg-avatar" aria-hidden="true">
+                        <Sparkles size={10} />
+                      </span>
+                      <span>DeepSeek</span>
+                      <button
+                        type="button"
+                        className="msg-copy-btn"
+                        onClick={() => void handleCopy(m.content, i)}
+                        aria-label="复制回复"
+                      >
+                        {copiedIdx === i ? <Check size={11} /> : <Copy size={11} />}
+                        {copiedIdx === i ? '已复制' : '复制'}
+                      </button>
+                    </div>
+                  )}
+                  <div className="msg-bubble">{renderFormattedText(m.content)}</div>
                 </div>
               ))
-          )}
-          {chatBusy && (
-            <div className="bubble assistant typing" role="status" aria-live="polite">
-              <PrismSpinner size={13} />
-              <span>正在思考</span>
-              <span className="caret" aria-hidden="true" />
-            </div>
-          )}
-        </div>
+            )}
 
-        <div className="quick-row" role="group" aria-label="快捷指令">
-          {QUICK_PROMPTS.map((q) => (
-            <button
-              key={q}
-              type="button"
-              className="quick-pill sheen"
+            {chatBusy && (
+              <div className="msg-row assistant">
+                <div className="msg-bubble typing" role="status" aria-live="polite" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <PrismSpinner size={13} />
+                  <span>正在思考…</span>
+                </div>
+              </div>
+            )}
+            <div ref={logEndRef} />
+          </div>
+
+          <div className="quick-row" role="group" aria-label="快捷指令">
+            {QUICK_PROMPTS.map((q) => (
+              <button
+                key={q}
+                type="button"
+                className="quick-pill"
+                disabled={chatBusy}
+                onClick={() => setPrompt(q)}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+
+          <form className="ai-pill-composer" onSubmit={handleChat}>
+            <textarea
+              rows={1}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void submitChat();
+                }
+              }}
+              placeholder="发消息给设备 AI…"
               disabled={chatBusy}
-              onClick={() => setPrompt(q)}
+            />
+            <button
+              type="submit"
+              className="btn primary ai-pill-send"
+              disabled={chatBusy || !prompt.trim()}
+              aria-label={chatBusy ? '等待回复' : '发送'}
             >
-              {q}
+              {chatBusy ? <PrismSpinner size={15} /> : <Send size={15} />}
             </button>
-          ))}
-        </div>
+          </form>
+        </section>
+      ) : (
+        <form
+          className="bento spotlight stagger-item"
+          style={{ '--i': 0 } as React.CSSProperties}
+          onSubmit={handleSpeak}
+          {...speakSpot}
+        >
+          <div className="bento-head">
+            <div className="bento-title">
+              <Volume2 size={15} color="var(--accent)" /> 远程语音播报
+            </div>
+            <span className="hint">设备喇叭实时发声</span>
+          </div>
 
-        <form className="ai-composer" onSubmit={handleChat}>
-          <input
-            className="input"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="发消息给设备 AI…"
-            disabled={chatBusy}
-          />
-          <button
-            type="submit"
-            className="btn primary send-btn"
-            disabled={chatBusy || !prompt.trim()}
-            aria-label={chatBusy ? '等待回复' : '发送'}
-          >
-            {chatBusy ? <PrismSpinner size={15} /> : <Send size={15} />}
-          </button>
+          <div className="stagger-item" style={{ '--i': 1 } as React.CSSProperties}>
+            <div className="eyebrow">情绪语气</div>
+            <div className="grid-4 ai-pad-grid">
+              {TONES.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`pad-btn compact ${tone === t.id ? 'active' : ''}`}
+                  onClick={() => setTone(t.id)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="stagger-item" style={{ '--i': 2 } as React.CSSProperties}>
+            <div className="eyebrow" style={{ marginTop: 14 }}>
+              语言
+            </div>
+            <div className="grid-4 ai-pad-grid">
+              {LANGS.map((l) => (
+                <button
+                  key={l.id}
+                  type="button"
+                  className={`pad-btn compact ${lang === l.id ? 'active' : ''}`}
+                  onClick={() => setLang(l.id)}
+                >
+                  {l.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="ai-speak-row" style={{ marginTop: 16 }}>
+            <input
+              className="input"
+              value={speakText}
+              onChange={(e) => setSpeakText(e.target.value)}
+              maxLength={511}
+              placeholder="输入想让桌面助手念出的话…"
+            />
+            <button
+              type="submit"
+              className="btn primary"
+              disabled={speaking || !speakText.trim()}
+            >
+              {speaking ? (
+                <>
+                  <PrismSpinner size={13} /> 合成中…
+                </>
+              ) : (
+                '播报'
+              )}
+            </button>
+          </div>
         </form>
-      </section>
-    </>
+      )}
+    </div>
   );
 };

@@ -7,7 +7,14 @@ import {
   Mic,
   Cpu,
   ChevronDown,
+  Sun,
+  Moon,
 } from 'lucide-react';
+import {
+  ThemePrefs,
+  loadThemePrefs,
+  saveThemePrefs,
+} from './lib/theme';
 import {
   ApiError,
   DeviceControlState,
@@ -16,6 +23,7 @@ import {
   DeviceStatus,
   FocusState,
   SiteSummary,
+  ScheduleData,
   TodoItem,
   WeatherData,
   deviceClient,
@@ -54,6 +62,23 @@ export default function App() {
 
   const [tab, setTab] = useState<TabId>('remote');
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [themePrefs, setThemePrefs] = useState<ThemePrefs>(() => loadThemePrefs());
+
+  const updateTheme = useCallback((next: ThemePrefs) => {
+    setThemePrefs(next);
+    saveThemePrefs(next);
+  }, []);
+
+  const toggleLightDark = useCallback(() => {
+    setThemePrefs((prev) => {
+      const next: ThemePrefs = {
+        ...prev,
+        mode: prev.mode === 'liquid-light' ? 'liquid-dark' : 'liquid-light',
+      };
+      saveThemePrefs(next);
+      return next;
+    });
+  }, []);
 
   const [linkState, setLinkState] = useState<'connecting' | 'ok' | 'auth' | 'err'>(
     'connecting',
@@ -86,6 +111,7 @@ export default function App() {
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [weather, setWeather] = useState<WeatherData | null>(null);
   const [siteSummary, setSiteSummary] = useState<SiteSummary | null>(null);
+  const [schedule, setSchedule] = useState<ScheduleData | null>(null);
   const [wordSyncTick, setWordSyncTick] = useState(0);
 
   const [toast, setToast] = useState<{ msg: string; kind?: 'ok' | 'err' } | null>(
@@ -217,6 +243,12 @@ export default function App() {
       } catch {
         setSiteSummary(null);
       }
+      try {
+        const sched = await deviceClient.getSchedule();
+        setSchedule(sched);
+      } catch {
+        setSchedule(null);
+      }
     } catch (e) {
       if (e instanceof ApiError && e.kind === 'auth') {
         setLinkState('auth');
@@ -245,6 +277,8 @@ export default function App() {
           void reloadTodos();
         } else if (name === 'weather_changed') {
           void deviceClient.getWeather().then(setWeather).catch(() => {});
+        } else if (name === 'schedule_changed') {
+          void deviceClient.getSchedule().then(setSchedule).catch(() => setSchedule(null));
         } else if (name === 'word_updated' || name === 'word_reviewed') {
           setWordSyncTick((n) => n + 1);
         }
@@ -320,8 +354,15 @@ export default function App() {
 
   return (
     <div className={`app-shell ${sheetOpen ? 'sheet-open' : ''}`}>
+      {/* Dynamic Liquid Glass Ambient Aurora Mesh */}
+      <div className="lg-ambient" aria-hidden="true">
+        <span className="lg-orb lg-orb-a" />
+        <span className="lg-orb lg-orb-b" />
+        <span className="lg-orb lg-orb-c" />
+      </div>
+
       <div className="app-shell-content">
-        {/* Seamless Edge-to-Edge Frosted Header */}
+        {/* Seamless Edge-to-Edge Liquid Glass Header */}
       <header className="app-header">
         <button
           type="button"
@@ -341,18 +382,30 @@ export default function App() {
           </div>
         </button>
 
-        <button
-          type="button"
-          className={`status-pill ${statusMeta.cls}`}
-          onClick={() => (linkState === 'ok' ? void syncAll() : setSheetOpen(true))}
-        >
-          {linkState === 'connecting' ? (
-            <PrismSpinner size={12} strokeWidth={2} />
-          ) : (
-            <span className="dot" />
-          )}
-          <span>{statusMeta.text}</span>
-        </button>
+        <div className="header-right">
+          <button
+            type="button"
+            className="icon-glass-btn"
+            onClick={toggleLightDark}
+            aria-label={themePrefs.mode === 'liquid-light' ? '切至深色液态玻璃' : '切至浅色液态玻璃'}
+            title={themePrefs.mode === 'liquid-light' ? '切至深色液态玻璃' : '切至浅色液态玻璃'}
+          >
+            {themePrefs.mode === 'liquid-light' ? <Moon size={15} /> : <Sun size={15} />}
+          </button>
+
+          <button
+            type="button"
+            className={`status-pill ${statusMeta.cls}`}
+            onClick={() => (linkState === 'ok' ? void syncAll() : setSheetOpen(true))}
+          >
+            {linkState === 'connecting' ? (
+              <PrismSpinner size={12} strokeWidth={2} />
+            ) : (
+              <span className="dot" />
+            )}
+            <span>{statusMeta.text}</span>
+          </button>
+        </div>
       </header>
 
       {/* Main Content */}
@@ -429,6 +482,8 @@ export default function App() {
         {tab === 'todo' && (
           <TodosView
             todos={todos}
+            schedule={schedule}
+            onScheduleChange={setSchedule}
             onReload={reloadTodos}
             onPushCalendar={async () => {
               try {
@@ -473,6 +528,8 @@ export default function App() {
             info={info}
             status={status}
             control={control}
+            themePrefs={themePrefs}
+            onThemeChange={updateTheme}
             onControlChange={setControl}
             onRefresh={syncAll}
             notify={notify}

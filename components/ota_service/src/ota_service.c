@@ -28,8 +28,10 @@
 
 static const char *TAG = "ota";
 
-/** How much of the image is read at a time (32 KB fits in any task stack). */
-#define OTA_CHUNK_SIZE (32 * 1024)
+/** Preferred OTA receive chunk size (8 KB internal RAM, fallback 4 KB / PSRAM). */
+#define OTA_CHUNK_SIZE     (8 * 1024)
+#define OTA_CHUNK_FALLBACK (4 * 1024)
+#define OTA_RECV_MAX_TIMEOUTS 6
 
 /* ------------------------------------------------------------------ */
 /* State                                                                */
@@ -219,21 +221,43 @@ esp_err_t ota_service_receive(httpd_req_t *req, size_t content_length, const cha
     s_total = (uint32_t)content_length;
     s_error[0] = '\0';
 
-    char *buf = heap_caps_malloc(OTA_CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t chunk_size = OTA_CHUNK_SIZE;
+    char *buf = heap_caps_malloc(chunk_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        chunk_size = OTA_CHUNK_FALLBACK;
+        buf = heap_caps_malloc(chunk_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (buf == NULL) {
+        chunk_size = OTA_CHUNK_SIZE;
+        buf = heap_caps_malloc(chunk_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (buf == NULL) {
         (void)esp_ota_abort(handle);
         s_busy = false;
-        (void)ota_fail(OTA_STATE_FAILED, err, "内存不够（32 KB 的缓冲都没了）");
+        (void)ota_fail(OTA_STATE_FAILED, err, "内存不够（无法分配 OTA 缓冲）");
         return ESP_ERR_NO_MEM;
     }
 
     size_t remaining = content_length;
     bool truncated = false;
+    int timeouts = 0;
     for (;;) {
-        const int want = (remaining > 0 && remaining < OTA_CHUNK_SIZE)
-                             ? (int)remaining
-                             : OTA_CHUNK_SIZE;
-        const int got = (int)httpd_req_recv(req, buf, (size_t)want);
+        const size_t want = (remaining > 0 && remaining < chunk_size)
+                                ? remaining
+                                : chunk_size;
+        const int got = (int)httpd_req_recv(req, buf, want);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts <= OTA_RECV_MAX_TIMEOUTS) {
+                continue;
+            }
+            SYS_LOGE(TAG, "recv timed out after %d retries", timeouts);
+            (void)esp_ota_abort(handle);
+            free(buf);
+            s_busy = false;
+            (void)ota_fail(OTA_STATE_FAILED, err, "读取上传内容超时");
+            return ESP_ERR_TIMEOUT;
+        }
+        timeouts = 0;
         if (got == 0) {
             /* The body ended. If the client announced more than it sent, the
              * image is cut short - that is a different problem from "this file

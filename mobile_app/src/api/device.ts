@@ -250,6 +250,41 @@ export interface SiteSummary {
   blog: SiteBlogData;
 }
 
+export interface ScheduleNode {
+  node: number;
+  start: string;
+  end: string;
+}
+
+export interface ScheduleItem {
+  id: number;
+  name: string;
+  room: string;
+  teacher: string;
+  day: number; // 1=Mon .. 7=Sun
+  start_node: number;
+  step: number;
+  start_week: number;
+  end_week: number;
+  week_type: number; // 0=all, 1=odd, 2=even
+  color_idx: number; // 0..7
+  custom_start?: string;
+  custom_end?: string;
+}
+
+export interface ScheduleData {
+  term_name: string;
+  start_date: string; // YYYY-MM-DD
+  max_week: number;
+  node_count: number;
+  show_weekend: boolean;
+  current_week?: number;
+  version?: number;
+  valid?: boolean;
+  nodes: ScheduleNode[];
+  items: ScheduleItem[];
+}
+
 export class ApiError extends Error {
   kind: 'auth' | 'offline' | 'timeout' | 'http' | 'parse';
   status: number;
@@ -806,6 +841,22 @@ class DeviceClient {
     return this.request<{ site_url: string }>('/api/v1/site/config', {
       method: 'PUT',
       body: { site_url: siteUrl },
+    });
+  }
+
+  /* ---- Schedule / Course Timetable ---- */
+  getSchedule() {
+    return this.request<ScheduleData>('/api/v1/schedule');
+  }
+  saveSchedule(data: ScheduleData) {
+    return this.request<ScheduleData>('/api/v1/schedule', {
+      method: 'PUT',
+      body: data,
+    });
+  }
+  clearSchedule() {
+    return this.request<{ ok?: boolean }>('/api/v1/schedule', {
+      method: 'DELETE',
     });
   }
 

@@ -12,6 +12,36 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.5.0] — 2026-12-14
+
+**功能：日历双页课程表（兼容 WakeUp `.wakeup_schedule` / `.ics` / JSON）、手机端液态玻璃 + Material 3 Expressive 重构、Wi-Fi OTA 缓冲防碎片化加固。**
+（MINOR：新增 L3 `schedule_service` 组件与 `/api/v1/schedule` API、`page_calendar` 左右滑双页课表、设备设置周末显示开关、AI `query_schedule` 工具与手机端液态玻璃主题引擎）
+
+### 课程表全链路联动（ESP32 / 网页上位机 / 手机 App）
+
+- **L3 数据服务 `components/schedule_service/`**：
+  - 数据结构体驻留 PSRAM（`EXT_RAM_BSS_ATTR`，最多 14 节作息 / 96 条课程，0 常驻后台任务、内部 DIRAM 静态仅占 9 B），持久化于片内 LittleFS Pinned 缓存 `schedule.json`；
+  - 自动按开学日期计算当前周与单双周过滤，提供 `GET / PUT / DELETE /api/v1/schedule`、`SCHEDULE_EVENT_CHANGED` 与 `schedule_changed` SSE 广播，并暴露 `schedule_get_show_weekend()` / `schedule_set_show_weekend()` 接口。
+- **ESP32 端 UI 与 AI 联动**：
+  - `page_calendar.c` 重构为 `lv_tileview` 左右滑双页（`[月历 | 课表]`），课表页支持 **`[周览 | 今日]` 双视图**、`< 第 X 周 >` 步进、单控件自定义绘制周网格、当前/下节课高亮与点击详情弹窗（全量使用 `LV_EVENT_SHORT_CLICKED` 防滑屏误触）；
+  - `page_settings.c` 在「显示与待机」新增 **课表周末：显示 (7天) / 隐藏 (5天)** 异步持久化开关；
+  - `page_home.c` 日历卡联动显示今日上课中/下一节课程；`ai_tools.c` 注入今日课表上下文并新增 `query_schedule` Function Calling 工具。
+- **WakeUp 兼容与双端导入**：
+  - 内嵌网页上位机（`index.html`）与手机 App（`wakeupParser.ts` + `ScheduleSection.tsx`）同步支持 **WakeUp 5 行 `.wakeup_schedule`**（兼容 `#AARRGGBB` 8 位色值与 `00:00` 占位节次）、**WakeUp `.ics`（iCalendar）** 及原生 JSON 导入/导出/增删改。
+
+### 手机 App 液态玻璃与 Material 3 Expressive 重构（`mobile_app/`）
+
+- 借鉴 FlClash（`prism_ui`）与 RikkaHub 设计语言，新增动态主题引擎（`src/lib/theme.ts` + `src/styles/liquid-glass.css`）：
+  - 动态极光环境光场 + 3 套玻璃材质（深色玻璃 / 浅色玻璃 / 纯黑 OLED）+ 6 套动态主题色 + 折射强度（标准/轻量）切换；
+  - 悬浮液态玻璃胶囊 Dock、透光透镜滑块与弹性微交互，顶栏支持深/浅玻璃一键切换；
+  - `AiVoiceView.tsx` 重构为 `[AI 对话 | 远程语音播报]` 双模式工作台，支持全屏 M3 对话流、代码块展示、一键复制与悬浮胶囊输入栏。
+
+### OTA 稳定性修复
+
+- `ota_service.c` 接收缓冲由强制 32 KB 内部 RAM 改为 **8 KB 内部 RAM → 4 KB 内部 RAM → 8 KB PSRAM** 分级降级分配，并补齐 `HTTPD_SOCK_ERR_TIMEOUT` 重试；`ota_service_http.c` 工作线程改为 15 s 空闲自删，彻底解决 Wi-Fi + 公网隧道运行期间内部堆碎片化导致的 OTA 失败。
+
+---
+
 ## [2.4.0] — 2026-12-14
 
 **功能：个人站点与 GitHub 热力图多端联动、待机小眼睛全面升级、内嵌网页上位机 V2 单屏高密度 Bento 重构。**

@@ -16,6 +16,7 @@ idf_component_register(
         todo_manager
         focus_service
         calendar_service
+        schedule_service
         weather_service
         word_service
         site_service

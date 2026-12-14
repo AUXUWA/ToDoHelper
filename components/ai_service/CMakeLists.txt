@@ -13,6 +13,7 @@ idf_component_register(
         ui_core
         todo_manager
         focus_service
+        schedule_service
         weather_service
         word_service
         idle_face

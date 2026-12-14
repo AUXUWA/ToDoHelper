@@ -1808,6 +1808,308 @@ html.sheet-lock body {
   color: var(--text-sub);
 }
 
+/* ---------- Schedule / WakeUp Timetable ---------- */
+.sched-week-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  color: var(--accent);
+}
+
+.sched-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sched-stepper {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sched-week-pill {
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sched-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.sched-preview-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sched-grid-card {
+  padding: 12px 10px;
+  overflow-x: auto;
+}
+
+.sched-grid-header {
+  display: grid;
+  gap: 3px;
+  margin-bottom: 6px;
+}
+
+.sched-axis-corner,
+.sched-day-hdr {
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-sub);
+  padding: 4px 0;
+  border-radius: 8px;
+}
+
+.sched-day-hdr.today {
+  background: rgba(96, 165, 250, 0.16);
+  color: var(--accent);
+}
+
+.sched-grid-body {
+  display: grid;
+  gap: 3px;
+  position: relative;
+}
+
+.sched-axis-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.sched-axis-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1.1;
+  color: var(--muted);
+  border-top: 1px dashed var(--line);
+}
+
+.sched-axis-cell small {
+  font-size: 8.5px;
+  opacity: 0.72;
+}
+
+.sched-day-col {
+  position: relative;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.sched-slot-line {
+  border-top: 1px dashed rgba(255, 255, 255, 0.045);
+}
+
+.sched-course-block {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  border: 0;
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 3px 4px;
+  text-align: left;
+  color: var(--text);
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 1px;
+}
+
+.sched-course-name {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.18;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.sched-course-room {
+  font-size: 9px;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sched-empty-hint {
+  text-align: center;
+  padding: 20px 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.sched-day-pills {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.sched-day-pill {
+  position: relative;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-sub);
+  border-radius: 10px;
+  padding: 7px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sched-day-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.sched-today-dot {
+  position: absolute;
+  bottom: 3px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+.sched-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sched-timeline-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.sched-tl-time {
+  display: flex;
+  flex-direction: column;
+  min-width: 46px;
+  font-size: 11.5px;
+  line-height: 1.25;
+}
+
+.sched-tl-time span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.sched-tl-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.sched-tl-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sched-tl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+
+.sched-status-badge {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.sched-status-badge.live {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--success);
+}
+
+.sched-status-badge.next {
+  background: rgba(96, 165, 250, 0.16);
+  color: var(--accent);
+}
+
+.sched-status-badge.done {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+}
+
+.sched-status-badge.pending {
+  background: rgba(251, 191, 36, 0.12);
+  color: var(--warning);
+}
+
+.sched-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-sub);
+}
+
+.sched-detail-list > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sched-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
 /* ---- Reduced motion: keep layout & final states, drop the choreography ---- */
 @media (prefers-reduced-motion: reduce) {
   *,

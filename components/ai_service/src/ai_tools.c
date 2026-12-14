@@ -11,8 +11,10 @@
 #include <string.h>
 #include <time.h>
 
+#include "esp_heap_caps.h"
 #include "focus_service.h"
 #include "idle_face.h"
+#include "schedule_service.h"
 #include "sys_utils.h"
 #include "th_bsp.h"
 #include "todo_manager.h"
@@ -97,6 +99,29 @@ void ai_tools_build_context(char *out, size_t len)
 
     /* 5. Brightness */
     appendf(out, len, &pos, "屏幕亮度: %u%%\n", (unsigned)th_bsp_get_brightness());
+
+    /* 5.5 Today's timetable summary */
+    schedule_today_summary_t ss;
+    if (schedule_get_today_summary(&ss) == ESP_OK && ss.current_week > 0) {
+        if (ss.today_count > 0) {
+            if (ss.has_current) {
+                appendf(out, len, &pos, "课表: 第%d周 今日%u节课(当前:%s 至%02u:%02u)\n",
+                        ss.current_week, (unsigned)ss.today_count, ss.current_name,
+                        (unsigned)(ss.current_end_min / 60u),
+                        (unsigned)(ss.current_end_min % 60u));
+            } else if (ss.has_next) {
+                appendf(out, len, &pos, "课表: 第%d周 今日%u节课(下节:%02u:%02u %s)\n",
+                        ss.current_week, (unsigned)ss.today_count,
+                        (unsigned)(ss.next_start_min / 60u),
+                        (unsigned)(ss.next_start_min % 60u), ss.next_name);
+            } else {
+                appendf(out, len, &pos, "课表: 第%d周 今日%u节课(已结束)\n",
+                        ss.current_week, (unsigned)ss.today_count);
+            }
+        } else {
+            appendf(out, len, &pos, "课表: 第%d周 今日无课\n", ss.current_week);
+        }
+    }
 
     /* 6. Open todos (up to 8) */
     todo_item_t *items = NULL;
@@ -220,6 +245,14 @@ cJSON *ai_tools_schema(void)
         add_prop(props, "note", "string", "可选助记或词根笔记");
         const char *req[] = { "spelling", "meaning" };
         cJSON_AddItemToArray(arr, make_tool("add_vocab_word", "将单词及其音标、释义与例句保存到设备的个人生词本", props, req, 2));
+    }
+
+    /* 7. query_schedule */
+    {
+        cJSON *props = cJSON_CreateObject();
+        add_prop(props, "day", "integer", "星期几 1=周一 .. 7=周日，省略则为今天");
+        add_prop(props, "week", "integer", "查询周次 1..30，省略则为本周");
+        cJSON_AddItemToArray(arr, make_tool("query_schedule", "查询指定星期和周次的课程表安排（课程名称、节次、上下课时间、教室、教师）", props, NULL, 0));
     }
 
     return arr;
@@ -410,6 +443,92 @@ void ai_tools_execute(const char *name, const char *args_json,
                              esp_err_to_name(err));
                 }
                 free(item);
+            }
+        }
+    } else if (strcmp(name, "query_schedule") == 0) {
+        schedule_data_t *sd = heap_caps_malloc_prefer(sizeof(schedule_data_t), 2,
+                                                      MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+        if (sd == NULL) {
+            snprintf(result_out, result_len, "{\"ok\":false,\"error\":\"no mem\"}");
+        } else if (schedule_get(sd) != ESP_OK || !sd->valid) {
+            heap_caps_free(sd);
+            snprintf(result_out, result_len,
+                     "{\"ok\":true,\"valid\":false,\"message\":\"尚未导入课程表\"}");
+        } else {
+            int qweek = schedule_current_week();
+            const cJSON *j_wk = cJSON_GetObjectItemCaseSensitive(args, "week");
+            if (cJSON_IsNumber(j_wk) && j_wk->valueint >= 1 && j_wk->valueint <= 30) {
+                qweek = j_wk->valueint;
+            } else if (qweek <= 0) {
+                qweek = 1;
+            }
+
+            int qday = 1;
+            if (sys_time_synced()) {
+                const time_t now_ts = (time_t)sys_time_ts();
+                struct tm lt;
+                if (localtime_r(&now_ts, &lt) != NULL) {
+                    qday = (lt.tm_wday == 0) ? 7 : lt.tm_wday;
+                }
+            }
+            const cJSON *j_day = cJSON_GetObjectItemCaseSensitive(args, "day");
+            if (cJSON_IsNumber(j_day) && j_day->valueint >= 1 && j_day->valueint <= 7) {
+                qday = j_day->valueint;
+            }
+
+            uint16_t matched[SCHEDULE_MAX_ITEMS];
+            size_t mcount = 0;
+            for (uint16_t i = 0; i < sd->item_count && i < SCHEDULE_MAX_ITEMS; i++) {
+                const schedule_item_t *it = &sd->items[i];
+                if (it->day == (uint8_t)qday && schedule_item_active_in_week(it, qweek)) {
+                    matched[mcount++] = i;
+                }
+            }
+            for (size_t i = 1; i < mcount; i++) {
+                const uint16_t key = matched[i];
+                size_t j = i;
+                while (j > 0 && sd->items[matched[j - 1]].start_node >
+                                    sd->items[key].start_node) {
+                    matched[j] = matched[j - 1];
+                    j--;
+                }
+                matched[j] = key;
+            }
+
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", true);
+            cJSON_AddStringToObject(res, "term_name", sd->term_name);
+            cJSON_AddNumberToObject(res, "week", qweek);
+            cJSON_AddNumberToObject(res, "day", qday);
+            cJSON_AddNumberToObject(res, "count", (double)mcount);
+            cJSON *cls = cJSON_AddArrayToObject(res, "classes");
+            if (cls != NULL) {
+                char tbuf[16];
+                for (size_t i = 0; i < mcount; i++) {
+                    const schedule_item_t *it = &sd->items[matched[i]];
+                    uint16_t sm = 0, em = 0;
+                    schedule_item_time_range(sd, it, &sm, &em);
+                    snprintf(tbuf, sizeof(tbuf), "%02u:%02u-%02u:%02u",
+                             (unsigned)(sm / 60u), (unsigned)(sm % 60u),
+                             (unsigned)(em / 60u), (unsigned)(em % 60u));
+                    cJSON *obj = cJSON_CreateObject();
+                    cJSON_AddStringToObject(obj, "name", it->name);
+                    cJSON_AddStringToObject(obj, "time", tbuf);
+                    cJSON_AddNumberToObject(obj, "start_node", it->start_node);
+                    cJSON_AddNumberToObject(obj, "step", it->step);
+                    if (it->room[0]) cJSON_AddStringToObject(obj, "room", it->room);
+                    if (it->teacher[0]) cJSON_AddStringToObject(obj, "teacher", it->teacher);
+                    cJSON_AddItemToArray(cls, obj);
+                }
+            }
+            char *out_json = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            heap_caps_free(sd);
+            if (out_json != NULL) {
+                strlcpy(result_out, out_json, result_len);
+                cJSON_free(out_json);
+            } else {
+                snprintf(result_out, result_len, "{\"ok\":false,\"error\":\"no mem\"}");
             }
         }
     } else {
