@@ -1717,7 +1717,14 @@ curl.exe "http://todohelper.local/api/v1/words/history?limit=20"
 | `SYS_KEY_WEATHER_INT` | `weather_int` | i32 | 刷新周期秒；缺省 `CONFIG_TODOHELPER_WEATHER_INTERVAL_S` = 900（夹到 300–86400） | `weather_service` |
 | `SYS_KEY_BRIGHTNESS` | `brightness` | i32 | 正常亮度百分比；缺省 100 | `bsp`、`ui_core`、`page_settings` |
 | `SYS_KEY_IDLE_TIMEOUT` | `idle_timeout` | i32 | 待机超时秒；缺省 30 | `bsp`、`page_settings` |
-| `SYS_KEY_IDLE_BRIGHT` | `idle_bright` | i32 | 待机亮度百分比；缺省 20 | `ui_core`、`page_settings` |
+| `SYS_KEY_IDLE_BRIGHT` | `idle_bright` | i32 | 待机亮度百分比；缺省 100 | `ui_core`、`page_settings` |
+| `SYS_KEY_IDLE_STYLE` | `idle_style` | i32 | 待机眼型风格（0=经典线框, 1=胶囊眼, 2=像素风, 3=猫眼）；缺省 0 | `idle_face`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_THEME` | `idle_theme` | i32 | 待机配色（0=纯白, 1=冰蓝, 2=暖琥珀, 3=薄荷绿, 4=智能随动）；缺省 0 | `idle_face`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_INFO` | `idle_info` | i32 | 待机信息层（0=纯净眼睛, 1=时钟专注, 2=极简仪表）；缺省 1 | `idle_face`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_TOUCH` | `idle_touch` | bool | 待机触控互动模式（`true`=可逗弄+双击/上滑唤醒）；缺省 `true` | `idle_face`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_MOOD` | `idle_mood` | i32 | 待机活跃性格（0=安静, 1=灵动, 2=整活）；缺省 1 | `idle_face`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_VOICE` | `idle_voice` | bool | 待机原位语音浮层开关；缺省 `true` | `idle_face`、`page_ai_chat`、`ai_service`、`page_settings`、`sync_server` |
+| `SYS_KEY_IDLE_HIDE_TIME` | `idle_notime` | bool | 待机界面隐藏时间开关（`true`=隐藏时间但保留番茄/仪表其他信息）；缺省 `false` | `idle_face`、`page_settings`、`sync_server` |
 | `SYS_KEY_FIRST_BOOT` | `first_boot` | i32 | 首次启动标志（引导流程用） | ⚠️ 已登记，**当前无组件读写** |
 | `SYS_KEY_LANGUAGE` | `language` | str | 界面语言 | ⚠️ 已登记，**当前无组件读写** |
 | `SYS_KEY_WORD_DAILY` | `word_daily` | i32 | 每日单词数；缺省 `CONFIG_TODOHELPER_WORD_DAILY_COUNT` = 10（夹到 1–100） | `word_service` |
@@ -1736,6 +1743,15 @@ curl.exe "http://todohelper.local/api/v1/words/history?limit=20"
 | `SYS_KEY_MAIMEMO_TOKEN` | `mm_token` | str | 墨墨开放 API 令牌 🔒（≤191 字符；空/缺省 = 云端模式关闭）。**与 `ai_api_key` 同规则：不写日志、任何接口都不回读（只回掩码）** | `maimemo_client` |
 | `SYS_KEY_MAIMEMO_MODE` | `mm_mode` | str | 单词队列来源：`"cloud"` / `"local"`；缺省 `"local"`。`word_cloud_mode()` 要求**它等于 `cloud` 且有令牌** | `maimemo_client`、`word_service` |
 | `SYS_KEY_MAIMEMO_PUSH` | `mm_push` | str | 方案 C 反向推词开关：`"1"` / `"0"`；缺省关（`"1"` 才开启）。**会改动用户在云端的学习计划，所以刻意默认关闭** | `maimemo_client` |
+| `SYS_KEY_SITE_URL` | `site_url` | str | 个人博客与 GitHub 热力图站点基址（如 `https://blog.example.com`，空表示未配置） | `site_service` |
+
+#### 个人站点与 GitHub 热力图路由（`site_service`）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/site/summary` | 返回 `site_url`、同步状态、`github`（统计指标与 `levels[]`）及 `blog`（文章列表与 `from_rss_fallback`） |
+| `POST /api/v1/site/refresh` | 异步调度一次按需 worker 刷新（不阻塞 httpd），拉取 `/data/github-contributions.json`、`/data/blog-feed.json`（404 回退 `/rss.xml`）及头像 |
+| `PUT /api/v1/site/config` | 写入 `{"site_url":"https://blog.example.com"}` 到 NVS 并触发异步刷新（受鉴权保护） |
 
 验证命令：
 

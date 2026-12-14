@@ -71,6 +71,15 @@ extern "C" {
 #define SYS_KEY_FIRST_BOOT     "first_boot"
 #define SYS_KEY_LANGUAGE       "language"
 
+/* ---- Idle Face (FR6 upgrade) ---- */
+#define SYS_KEY_IDLE_STYLE     "idle_style"
+#define SYS_KEY_IDLE_THEME     "idle_theme"
+#define SYS_KEY_IDLE_INFO      "idle_info"
+#define SYS_KEY_IDLE_TOUCH     "idle_touch"
+#define SYS_KEY_IDLE_MOOD      "idle_mood"
+#define SYS_KEY_IDLE_VOICE     "idle_voice"
+#define SYS_KEY_IDLE_HIDE_TIME "idle_notime"
+
 /* ---- Night mode (auto-dim & quiet hours) ---- */
 #define SYS_KEY_NIGHT_EN       "night_en"
 #define SYS_KEY_NIGHT_START    "night_start"
@@ -112,6 +121,9 @@ extern "C" {
 #define SYS_KEY_TTS_ENABLED    "tts_enabled"
 #define SYS_KEY_ASR_URL        "asr_url"
 #define SYS_KEY_TTS_URL        "tts_url"
+
+/* ---- Personal Site / Blog + GitHub ---- */
+#define SYS_KEY_SITE_URL       "site_url"
 
 #ifdef __cplusplus
 }

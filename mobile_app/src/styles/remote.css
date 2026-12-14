@@ -289,3 +289,173 @@
   letter-spacing: 0.14em;
   color: rgba(255, 255, 255, 0.22);
 }
+
+/* ==========================================================================
+   8. SiteCard — GitHub 52x7 heatmap & blog posts
+   ========================================================================== */
+.site-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.chip.site-chip-ok {
+  color: #d1fae5;
+  border-color: rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.chip.site-cat-tech {
+  color: var(--accent);
+  border-color: rgba(96, 165, 250, 0.32);
+  background: rgba(96, 165, 250, 0.1);
+}
+
+.chip.site-cat-life {
+  color: var(--success);
+  border-color: rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.site-hm-wrap {
+  overflow-x: auto;
+  padding: 2px 0 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.site-hm-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 10px);
+  grid-auto-flow: column;
+  grid-auto-columns: 10px;
+  gap: 2px;
+  width: max-content;
+}
+
+.site-hm-cell {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  padding: 0;
+  background: #1c1c21;
+  cursor: pointer;
+  display: block;
+}
+
+.site-hm-cell.l1 { background: #0e4429; }
+.site-hm-cell.l2 { background: #006d32; }
+.site-hm-cell.l3 { background: #26a641; }
+.site-hm-cell.l4 { background: #34d399; }
+.site-hm-cell.sel { border-color: var(--primary); }
+.site-hm-cell.empty { opacity: 0.3; cursor: default; }
+
+.site-hm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--text-sub);
+}
+
+.site-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.site-hm-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: #1c1c21;
+}
+
+.site-hm-legend i.l1 { background: #0e4429; }
+.site-hm-legend i.l2 { background: #006d32; }
+.site-hm-legend i.l3 { background: #26a641; }
+.site-hm-legend i.l4 { background: #34d399; }
+
+.site-blog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.site-cfg-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.site-post-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.site-post-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.028);
+  border: 1px solid var(--line);
+}
+
+.site-post-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.site-post-toggle {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 4px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.site-post-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text);
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.site-post-link:hover {
+  color: var(--accent);
+}
+
+.site-post-title {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.site-post-desc {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-sub);
+  word-break: break-word;
+}

@@ -5,6 +5,7 @@
  */
 
 #include "idle_face.h"
+#include "idle_face_priv.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -204,21 +205,6 @@ static const face_params_t s_effects[IDLE_FACE_MAX] = {
 /* Playful mini-skits (internal choreographer)                               */
 /* ------------------------------------------------------------------------ */
 
-typedef enum {
-    SKIT_NONE = 0,
-    SKIT_WINK,          /**< playful single-eye wink + twinkling star */
-    SKIT_CURIOUS_TILT,  /**< head-tilt + one raised brow o_O + curiosity dots */
-    SKIT_CHASE_FLY,     /**< glowing firefly w/ comet tail + stereo cross-eyed tracking */
-    SKIT_GIGGLE,        /**< happy bouncing ^ ^ arcs + joyful stars */
-    SKIT_PEEK_SCAN,     /**< sneaky lean left -> double-take -> lean right */
-    SKIT_SNEEZE,        /**< trembling anticipation -> ACHOO! pop -> startled */
-    SKIT_EYE_ROLL,      /**< playful circular eye-roll + dizzy head shake */
-    SKIT_STARRY_JOY,    /**< wide shiny eyes + twinkling 4-point corner stars */
-    SKIT_EUREKA,        /**< pondering tilt + dots -> AHA! flash -> proud smile */
-    SKIT_DOZE_JOLT,     /**< nodding off with floating Zzz -> startled snap awake */
-    SKIT_MAX,
-} idle_skit_t;
-
 typedef struct {
     float x;
     float y;
@@ -270,6 +256,8 @@ typedef struct {
     lv_obj_t *container;
     lv_obj_t *eye[2];
     lv_obj_t *pupil[2];
+    lv_obj_t *lid_top[2];
+    lv_obj_t *lid_bot[2];
     lv_obj_t *cross[2][2];
     lv_obj_t *brow[2];
     lv_obj_t *sparkle[IDLE_FACE_SPARKLE_CNT][2];
@@ -282,6 +270,7 @@ typedef struct {
     bool valid;
     int32_t eye_w;
     int32_t eye_h;
+    lv_opa_t bg_opa;
     int32_t border_width;
     lv_opa_t border_opa;
     lv_border_side_t border_side;
@@ -289,10 +278,17 @@ typedef struct {
     bool cross_hidden[2];
     lv_opa_t line_opa[2];
     int32_t line_width[2];
-    int32_t pupil_size;
+    int32_t pupil_w;
+    int32_t pupil_h;
     int32_t pupil_radius;
     lv_opa_t pupil_bg_opa;
     bool pupil_hidden;
+    bool lid_top_hidden;
+    int32_t lid_top_y;
+    int32_t lid_top_rot;
+    bool lid_bot_hidden;
+    int32_t lid_bot_y;
+    int32_t lid_bot_rot;
     int32_t eye_ax;
     int32_t eye_ay;
     int32_t pupil_ax;
@@ -443,6 +439,23 @@ static bool s_wake_active;
 static const uint32_t s_eye_base_w = CONFIG_TODOHELPER_IDLE_EYE_WIDTH;
 static const uint32_t s_eye_base_h = CONFIG_TODOHELPER_IDLE_EYE_HEIGHT;
 static const uint32_t s_eye_gap = CONFIG_TODOHELPER_IDLE_EYE_GAP;
+
+/* Runtime configuration cache (reloaded via idle_face_reload_config()) */
+static idle_face_cfg_t s_cfg = {
+    .style = IDLE_STYLE_CLASSIC,
+    .theme = IDLE_THEME_WHITE,
+    .info_mode = IDLE_INFO_CLOCK,
+    .touch_interactive = true,
+    .mood = IDLE_MOOD_NORMAL,
+    .voice_in_place = true,
+    .hide_time = false,
+};
+static volatile bool s_cfg_dirty = true;
+static uint32_t s_timer_period_ms = IDLE_FACE_TICK_MS;
+static bool s_fg_valid;
+static lv_color_t s_fg_color;
+static bool s_wake_confirm_active;
+static uint32_t s_wake_confirm_from_ms;
 
 /* ------------------------------------------------------------------------ */
 /* Math & random helpers                                                     */
@@ -1180,32 +1193,217 @@ static void eye_size_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t w, i
     cache->eye_h = h;
 }
 
-static void eye_outline_apply(lv_obj_t *eye, eye_style_cache_t *cache, int32_t border,
-                              lv_opa_t border_opa, lv_border_side_t border_side)
+static int32_t quant4(int32_t v)
+{
+    return (v >= 0) ? (((v + 2) / 4) * 4) : (((v - 2) / 4) * 4);
+}
+
+static void load_config_if_dirty(void)
+{
+    if (!s_cfg_dirty) {
+        return;
+    }
+    s_cfg_dirty = false;
+
+    int32_t style = sys_config_get_i32_or(SYS_KEY_IDLE_STYLE, IDLE_STYLE_CLASSIC);
+    int32_t theme = sys_config_get_i32_or(SYS_KEY_IDLE_THEME, IDLE_THEME_WHITE);
+    int32_t info = sys_config_get_i32_or(SYS_KEY_IDLE_INFO, IDLE_INFO_CLOCK);
+    bool touch = sys_config_get_bool_or(SYS_KEY_IDLE_TOUCH, true);
+    int32_t mood = sys_config_get_i32_or(SYS_KEY_IDLE_MOOD, IDLE_MOOD_NORMAL);
+    bool voice = sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true);
+    bool hide_time = sys_config_get_bool_or(SYS_KEY_IDLE_HIDE_TIME, false);
+
+    if (style < 0 || style >= IDLE_STYLE_MAX) style = IDLE_STYLE_CLASSIC;
+    if (theme < 0 || theme >= IDLE_THEME_MAX) theme = IDLE_THEME_WHITE;
+    if (info < 0 || info >= IDLE_INFO_MAX) info = IDLE_INFO_CLOCK;
+    if (mood < 0 || mood >= IDLE_MOOD_MAX) mood = IDLE_MOOD_NORMAL;
+
+    const bool visual_changed = (s_cfg.style != (idle_style_t)style) ||
+                                (s_cfg.theme != (idle_theme_t)theme);
+    const bool ambient_changed = (s_cfg.info_mode != (idle_info_mode_t)info) ||
+                                 (s_cfg.hide_time != hide_time);
+
+    s_cfg.style = (idle_style_t)style;
+    s_cfg.theme = (idle_theme_t)theme;
+    s_cfg.info_mode = (idle_info_mode_t)info;
+    s_cfg.touch_interactive = touch;
+    s_cfg.mood = (idle_mood_t)mood;
+    s_cfg.voice_in_place = voice;
+    s_cfg.hide_time = hide_time;
+
+    if (visual_changed) {
+        memset(s_style_cache, 0, sizeof(s_style_cache));
+        memset(s_brow_cache, 0, sizeof(s_brow_cache));
+        s_fg_valid = false;
+    }
+    if (ambient_changed) {
+        idle_face_ambient_mark_dirty();
+    }
+}
+
+const idle_face_cfg_t *idle_face_cfg(void)
+{
+    return &s_cfg;
+}
+
+void idle_face_reload_config(void)
+{
+    s_cfg_dirty = true;
+}
+
+static lv_color_t compute_fg_color(idle_face_state_t state)
+{
+    lv_color_t c = lv_color_hex(0xFFFFFF);
+    switch (s_cfg.theme) {
+    case IDLE_THEME_ICE:
+        c = lv_color_hex(0x7AD7FF);
+        break;
+    case IDLE_THEME_AMBER:
+        c = lv_color_hex(0xFFB35C);
+        break;
+    case IDLE_THEME_MINT:
+        c = lv_color_hex(0x6EE7B7);
+        break;
+    case IDLE_THEME_SEMANTIC: {
+        bool all_done = false;
+        bool has_overdue = false;
+        idle_face_ambient_todo_flags(&all_done, &has_overdue);
+        if (state == IDLE_FACE_ERROR) {
+            c = lv_color_hex(0xFF6B6B);
+        } else if (state == IDLE_FACE_LISTENING || state == IDLE_FACE_THINKING ||
+                   state == IDLE_FACE_SPEAKING || idle_face_voice_is_active()) {
+            c = lv_color_hex(0x7AD7FF);
+        } else if (idle_face_ambient_focus_active()) {
+            c = idle_face_ambient_focus_break() ? lv_color_hex(0x6EE7B7)
+                                                : lv_color_hex(0xB794F4);
+        } else if (has_overdue) {
+            c = lv_color_hex(0xFFB35C);
+        } else if (all_done) {
+            c = lv_color_hex(0x6EE7B7);
+        } else {
+            c = lv_color_hex(0xF2F4F8);
+        }
+        break;
+    }
+    case IDLE_THEME_WHITE:
+    default:
+        c = lv_color_hex(0xFFFFFF);
+        break;
+    }
+
+    /* Night eye-care: softly dim and warm-shift toward #E8A860 in quiet hours. */
+    if (ui_night_mode_is_quiet()) {
+        if (s_cfg.theme == IDLE_THEME_WHITE || s_cfg.theme == IDLE_THEME_SEMANTIC) {
+            c = lv_color_mix(lv_color_hex(0xE8A860), c, 175);
+        }
+        c = lv_color_mix(lv_color_black(), c, 64);
+    }
+    return c;
+}
+
+static void apply_fg_color(lv_color_t fg)
+{
+    if (s_fg_valid && lv_color_eq(s_fg_color, fg)) {
+        return;
+    }
+    s_fg_color = fg;
+    s_fg_valid = true;
+
+    for (int i = 0; i < 2; i++) {
+        if (s_face.eye[i] != NULL) {
+            lv_obj_set_style_border_color(s_face.eye[i], fg, 0);
+            lv_obj_set_style_bg_color(s_face.eye[i], fg, 0);
+        }
+        if (s_face.pupil[i] != NULL) {
+            lv_obj_set_style_bg_color(s_face.pupil[i], fg, 0);
+        }
+        if (s_face.brow[i] != NULL) {
+            lv_obj_set_style_line_color(s_face.brow[i], fg, 0);
+        }
+        for (int k = 0; k < 2; k++) {
+            if (s_face.cross[i][k] != NULL) {
+                lv_obj_set_style_line_color(s_face.cross[i][k], fg, 0);
+            }
+        }
+    }
+    for (int s = 0; s < IDLE_FACE_SPARKLE_CNT; s++) {
+        for (int k = 0; k < 2; k++) {
+            if (s_face.sparkle[s][k] != NULL) {
+                lv_obj_set_style_line_color(s_face.sparkle[s][k], fg, 0);
+            }
+        }
+    }
+    for (int z = 0; z < IDLE_FACE_ZZZ_CNT; z++) {
+        if (s_face.zzz[z] != NULL) {
+            lv_obj_set_style_line_color(s_face.zzz[z], fg, 0);
+        }
+    }
+    for (int m = 0; m < IDLE_FACE_MOTE_CNT; m++) {
+        if (s_face.mote[m] != NULL) {
+            lv_obj_set_style_bg_color(s_face.mote[m], fg, 0);
+        }
+    }
+}
+
+static void eye_outline_apply(lv_obj_t *eye, eye_style_cache_t *cache, lv_opa_t bg_opa,
+                              int32_t border, lv_opa_t border_opa,
+                              lv_border_side_t border_side, int32_t radius)
 {
     if (cache->valid &&
+        cache->bg_opa == bg_opa &&
         cache->border_width == border &&
         cache->border_opa == border_opa &&
         cache->border_side == border_side &&
-        cache->radius == LV_RADIUS_CIRCLE) {
+        cache->radius == radius) {
         return;
     }
 
+    lv_obj_set_style_bg_opa(eye, bg_opa, 0);
     lv_obj_set_style_border_width(eye, border, 0);
     lv_obj_set_style_border_opa(eye, border_opa, 0);
     lv_obj_set_style_border_side(eye, border_side, 0);
-    lv_obj_set_style_radius(eye, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_radius(eye, radius, 0);
 
+    cache->bg_opa = bg_opa;
     cache->border_width = border;
     cache->border_opa = border_opa;
     cache->border_side = border_side;
-    cache->radius = LV_RADIUS_CIRCLE;
+    cache->radius = radius;
 }
 
-static void pupil_style_apply(lv_obj_t *pupil, eye_style_cache_t *cache, int32_t size,
-                              lv_opa_t bg_opa)
+static void lid_apply(lv_obj_t *lid, bool *cached_hidden, int32_t *cached_y,
+                      int32_t *cached_rot, bool cache_valid,
+                      bool show, int32_t y_ofs, int32_t rot_tenths)
 {
-    const bool hide = (bg_opa <= 2 || size <= 2);
+    if (lid == NULL) {
+        return;
+    }
+    const bool hide = !show;
+    if (!cache_valid || *cached_hidden != hide) {
+        if (hide) {
+            lv_obj_add_flag(lid, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(lid, LV_OBJ_FLAG_HIDDEN);
+        }
+        *cached_hidden = hide;
+    }
+    if (hide) {
+        return;
+    }
+    if (!cache_valid || *cached_y != y_ofs) {
+        lv_obj_align(lid, LV_ALIGN_CENTER, 0, y_ofs);
+        *cached_y = y_ofs;
+    }
+    if (!cache_valid || *cached_rot != rot_tenths) {
+        lv_obj_set_style_transform_rotation(lid, rot_tenths, 0);
+        *cached_rot = rot_tenths;
+    }
+}
+
+static void pupil_style_apply(lv_obj_t *pupil, eye_style_cache_t *cache,
+                              int32_t pw, int32_t ph, int32_t radius, lv_opa_t bg_opa)
+{
+    const bool hide = (bg_opa <= 2 || pw <= 2 || ph <= 2);
     if (!cache->valid || cache->pupil_hidden != hide) {
         if (hide) {
             lv_obj_add_flag(pupil, LV_OBJ_FLAG_HIDDEN);
@@ -1218,25 +1416,16 @@ static void pupil_style_apply(lv_obj_t *pupil, eye_style_cache_t *cache, int32_t
         return;
     }
 
-    if (!cache->valid) {
-        lv_obj_set_size(pupil, size, size);
-        lv_obj_set_style_radius(pupil, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(pupil, bg_opa, 0);
-        cache->pupil_size = size;
-        cache->pupil_radius = LV_RADIUS_CIRCLE;
-        cache->pupil_bg_opa = bg_opa;
-        return;
+    if (!cache->valid || cache->pupil_w != pw || cache->pupil_h != ph) {
+        lv_obj_set_size(pupil, pw, ph);
+        cache->pupil_w = pw;
+        cache->pupil_h = ph;
     }
-
-    if (cache->pupil_size != size) {
-        lv_obj_set_size(pupil, size, size);
-        cache->pupil_size = size;
+    if (!cache->valid || cache->pupil_radius != radius) {
+        lv_obj_set_style_radius(pupil, radius, 0);
+        cache->pupil_radius = radius;
     }
-    if (cache->pupil_radius != LV_RADIUS_CIRCLE) {
-        lv_obj_set_style_radius(pupil, LV_RADIUS_CIRCLE, 0);
-        cache->pupil_radius = LV_RADIUS_CIRCLE;
-    }
-    if (cache->pupil_bg_opa != bg_opa) {
+    if (!cache->valid || cache->pupil_bg_opa != bg_opa) {
         lv_obj_set_style_bg_opa(pupil, bg_opa, 0);
         cache->pupil_bg_opa = bg_opa;
     }
@@ -1527,14 +1716,48 @@ static void apply_params(uint32_t now)
         skit_pose_init(&pose);
     }
 
-    /* Speaking cadence (two-harmonic syllable rhythm on the upper arcs). */
+    /* Touch interaction overrides (look-at-finger, head-pat, poke squint). */
+    bool touch_gaze_override = false;
+    float touch_dx[2] = { 0.0f, 0.0f };
+    float touch_dy[2] = { 0.0f, 0.0f };
+    float touch_hx = 0.0f;
+    float touch_hy = 0.0f;
+    float touch_open_l = 1.0f;
+    float touch_open_r = 1.0f;
+    bool touch_happy_pat = false;
+    idle_face_touch_get_gaze(&touch_gaze_override, touch_dx, touch_dy);
+    idle_face_touch_get_nudge(&touch_hx, &touch_hy, &touch_open_l, &touch_open_r, &touch_happy_pat);
+    if (touch_happy_pat) {
+        pose.arc[0] = 1.0f;
+        pose.arc[1] = 1.0f;
+        pose.brow_y[0] = -12.0f;
+        pose.brow_y[1] = -12.0f;
+        pose.brow_arch[0] = 0.85f;
+        pose.brow_arch[1] = 0.85f;
+        pose.brow_boost[0] = 1.0f;
+        pose.brow_boost[1] = 1.0f;
+        const float tw = 0.55f + 0.45f * sinf(slow_s * 8.0f);
+        pose.sparkle[0] = (prop_sparkle_t){ -225.0f * sc, -66.0f * sc, (6.0f + 6.0f * tw) * sc, tw };
+        pose.sparkle[1] = (prop_sparkle_t){ 225.0f * sc, -66.0f * sc, (6.0f + 6.0f * tw) * sc, tw };
+    }
+    pose.open_mul[0] *= touch_open_l;
+    pose.open_mul[1] *= touch_open_r;
+    pose.head_x += touch_hx;
+    pose.head_y += touch_hy;
+
+    /* Voice RMS audio level (0..1) from voice_service via idle_face_voice. */
+    const float audio_lvl = idle_face_voice_smoothed_level();
+
+    /* Speaking cadence (real audio RMS when available, else two-harmonic cadence). */
     float talk_open = 0.0f;
     float talk_dy = 0.0f;
     if (state == IDLE_FACE_SPEAKING) {
-        const float raw = 0.5f + 0.34f * sinf(s_phase * 2.0f * (float)M_PI) +
-                          0.18f * sinf(s_phase * 4.0f * (float)M_PI + 0.7f);
-        talk_open = 0.24f * raw;
-        talk_dy = -8.0f * raw;
+        const float raw = (audio_lvl > 0.02f)
+                              ? audio_lvl
+                              : (0.5f + 0.34f * sinf(s_phase * 2.0f * (float)M_PI) +
+                                 0.18f * sinf(s_phase * 4.0f * (float)M_PI + 0.7f));
+        talk_open = 0.28f * raw;
+        talk_dy = -9.0f * raw;
     }
 
     /* Breathing: organic eye height + chest-coupled vertical lift. */
@@ -1543,9 +1766,21 @@ static void apply_params(uint32_t now)
                                    : (float)s_breath_ms / (float)s_breath_period_ms;
     const float breath_sin = sinf(breath_phase * 2.0f * (float)M_PI);
     const float breath = 1.0f + (IDLE_FACE_BREATH_AMP * motion_env(now)) * breath_sin;
-    float base_open = (s_current.open + talk_open) * breath * motion_env(now) + wake_env(now);
+    float wake_add = wake_env(now);
+    if (s_wake_confirm_active) {
+        const uint32_t w_el = now - s_wake_confirm_from_ms;
+        if (w_el < 120u) {
+            const float wt = (float)w_el / 120.0f;
+            wake_add += 0.26f * sinf(wt * (float)M_PI);
+        }
+    }
+    float base_open = (s_current.open + talk_open) * breath * motion_env(now) + wake_add;
+    if (state == IDLE_FACE_LISTENING && audio_lvl > 0.01f) {
+        base_open += 0.14f * audio_lvl;
+    }
 
-    base_open *= 1.0f - (IDLE_FACE_DROWSY_OPEN * s_drowsy);
+    const float eff_drowsy = clampf(s_drowsy + idle_face_ambient_drowsy_bias(), 0.0f, 1.0f);
+    base_open *= 1.0f - (IDLE_FACE_DROWSY_OPEN * eff_drowsy);
 
     const float perk = perk_env(now);
     base_open += perk;
@@ -1569,7 +1804,8 @@ static void apply_params(uint32_t now)
     float state_head_y = talk_dy;
 
     if (state == IDLE_FACE_HAPPY) {
-        const float hb = fabsf(sinf(slow_s * 5.2f));
+        const float mood_amp = (s_cfg.mood == IDLE_MOOD_CALM) ? 0.55f : 1.0f;
+        const float hb = fabsf(sinf(slow_s * 5.2f)) * mood_amp;
         state_head_y -= 6.0f * hb;
         for (int i = 0; i < 2; i++) {
             state_brow_y[i] = -14.0f - 4.0f * hb;
@@ -1623,16 +1859,17 @@ static void apply_params(uint32_t now)
             };
         }
     } else if (state == IDLE_FACE_LISTENING) {
-        const float att = 0.5f + 0.5f * sinf(slow_s * 4.2f);
+        const float att = (audio_lvl > 0.02f) ? audio_lvl : (0.5f + 0.5f * sinf(slow_s * 4.2f));
         for (int i = 0; i < 2; i++) {
-            state_brow_y[i] = -16.0f - 5.0f * att;
-            state_brow_arch[i] = 0.75f;
+            state_brow_y[i] = -16.0f - 6.0f * att;
+            state_brow_arch[i] = 0.75f + 0.15f * att;
             state_brow_opa[i] = (float)LV_OPA_COVER;
         }
     } else if (state == IDLE_FACE_SPEAKING) {
+        const float spk_boost = (audio_lvl > 0.02f) ? audio_lvl : (talk_open / 0.28f);
         for (int i = 0; i < 2; i++) {
             state_brow_y[i] = -10.0f + talk_dy * 0.8f;
-            state_brow_arch[i] = 0.55f + 0.35f * (talk_open / 0.24f);
+            state_brow_arch[i] = 0.55f + 0.35f * spk_boost;
             state_brow_opa[i] = 225.0f;
         }
     } else if (state == IDLE_FACE_SYNCING) {
@@ -1665,7 +1902,8 @@ static void apply_params(uint32_t now)
 
     /* Smooth head & brow targets so preempting any skit never snaps. */
     const bool neutral_face = (state == IDLE_FACE_NORMAL && !s_override_active && s_state == IDLE_FACE_NORMAL);
-    const float drift_gate = neutral_face ? 1.0f : 0.0f;
+    const float mood_drift = (s_cfg.mood == IDLE_MOOD_CALM) ? 0.55f : 1.0f;
+    const float drift_gate = (neutral_face ? 1.0f : 0.0f) * mood_drift;
     const float drift_x = IDLE_FACE_DRIFT_X_PX * drift_gate *
                           (0.6f * sinf(slow_s * 0.37f) + 0.4f * sinf(slow_s * 0.21f));
     const float drift_y = IDLE_FACE_DRIFT_Y_PX * drift_gate *
@@ -1698,23 +1936,32 @@ static void apply_params(uint32_t now)
 
     const float breath_lift = IDLE_FACE_BREATH_EYE_DY * sc * breath_sin * motion_env(now);
     const float shake_x = shake_env(now) * sc;
+    const int32_t ambient_y = idle_face_ambient_y_offset();
 
     const int32_t face_x = (int32_t)(s_head_x + shake_x);
     const int32_t face_y = (int32_t)(s_current.eye_dy * sc +
-                                     (IDLE_FACE_DROWSY_EYE_DY * sc * s_drowsy) +
-                                     s_head_y + breath_lift);
+                                     (IDLE_FACE_DROWSY_EYE_DY * sc * eff_drowsy) +
+                                     s_head_y + breath_lift) + ambient_y;
+
+    /* Apply theme / semantic / night-mode foreground color. */
+    const lv_color_t fg_color = compute_fg_color(state);
+    apply_fg_color(fg_color);
 
     /* Fake 3-D perspective foreshortening when turning the head horizontally. */
     const float turn = clampf(s_head_x / (54.0f * sc), -1.0f, 1.0f);
     const float persp_gap = -8.0f * sc * fabsf(turn);
     const int32_t dyn_gap = (int32_t)((float)s_eye_gap + s_gap_delta + persp_gap);
 
-    const int32_t border = (int32_t)((float)CONFIG_TODOHELPER_IDLE_LINE_WIDTH *
-                                     s_current.width_scale);
+    const int32_t base_border = (int32_t)((float)CONFIG_TODOHELPER_IDLE_LINE_WIDTH *
+                                          s_current.width_scale);
+    const int32_t border = (s_cfg.style == IDLE_STYLE_PIXEL) ? (base_border + 2) : base_border;
     const int32_t brow_lw = (CONFIG_TODOHELPER_IDLE_LINE_WIDTH > 2)
                                 ? (CONFIG_TODOHELPER_IDLE_LINE_WIDTH - 2)
                                 : CONFIG_TODOHELPER_IDLE_LINE_WIDTH;
     const bool cross_mode = s_current.cross > 0.5f;
+    const bool capsule_mode = (s_cfg.style == IDLE_STYLE_CAPSULE);
+    const bool pixel_mode = (s_cfg.style == IDLE_STYLE_PIXEL);
+    const bool cat_mode = (s_cfg.style == IDLE_STYLE_CAT);
 
     for (int i = 0; i < 2; i++) {
         lv_obj_t *eye = s_face.eye[i];
@@ -1738,28 +1985,81 @@ static void apply_params(uint32_t now)
         const float persp_w = (i == 0) ? (1.0f + 0.06f * turn) : (1.0f - 0.06f * turn);
         const float persp_h = (i == 0) ? (1.0f + 0.04f * turn) : (1.0f - 0.04f * turn);
 
-        const int32_t eye_w = (int32_t)((float)s_eye_base_w *
-                                        (1.0f + 0.05f * arc_val) *
-                                        squash * persp_w * pose.width_mul[i]);
-        const int32_t eye_h = (int32_t)((float)s_eye_base_h * open_i * persp_h);
-        const int32_t render_h = arc_mode ? (eye_h / 2 > 8 ? eye_h / 2 : 8) : (eye_h > 8 ? eye_h : 8);
+        int32_t eye_w = (int32_t)((float)s_eye_base_w *
+                                  (1.0f + 0.05f * arc_val) *
+                                  squash * persp_w * pose.width_mul[i]);
+        int32_t eye_h = (int32_t)((float)s_eye_base_h * open_i * persp_h);
+        int32_t render_h = (arc_mode && !capsule_mode)
+                               ? (eye_h / 2 > 8 ? eye_h / 2 : 8)
+                               : (eye_h > 8 ? eye_h : 8);
 
         const int32_t eye_x = (i == 0) ? -(int32_t)(dyn_gap / 2 + (int32_t)s_eye_base_w / 2)
                                        : (int32_t)(dyn_gap / 2 + (int32_t)s_eye_base_w / 2);
         const int32_t tilt_dy = (i == 0) ? -(int32_t)s_head_tilt : (int32_t)s_head_tilt;
 
+        int32_t eye_ax = eye_x + face_x;
+        int32_t eye_ay = face_y + tilt_dy;
+        if (pixel_mode) {
+            eye_w = quant4(eye_w);
+            render_h = quant4(render_h);
+            eye_ax = quant4(eye_ax);
+            eye_ay = quant4(eye_ay);
+        }
+
         eye_size_apply(eye, cache, eye_w, render_h);
-        const int32_t eye_ax = eye_x + face_x;
-        const int32_t eye_ay = face_y + tilt_dy;
         if (!cache->valid || cache->eye_ax != eye_ax || cache->eye_ay != eye_ay) {
             cache->eye_ax = eye_ax;
             cache->eye_ay = eye_ay;
             lv_obj_align(eye, LV_ALIGN_CENTER, eye_ax, eye_ay);
         }
 
-        eye_outline_apply(eye, cache, border,
-                          cross_mode ? LV_OPA_TRANSP : LV_OPA_COVER,
-                          arc_mode ? LV_BORDER_SIDE_TOP : LV_BORDER_SIDE_FULL);
+        int32_t eye_radius = LV_RADIUS_CIRCLE;
+        if (pixel_mode) {
+            eye_radius = 0;
+        } else if (capsule_mode) {
+            const int32_t min_wh = (eye_w < render_h) ? eye_w : render_h;
+            const int32_t cap_r = (int32_t)(34.0f * sc);
+            eye_radius = (cap_r < min_wh / 2) ? cap_r : (min_wh / 2);
+        }
+
+        if (capsule_mode) {
+            eye_outline_apply(eye, cache, cross_mode ? LV_OPA_TRANSP : LV_OPA_COVER,
+                              0, LV_OPA_TRANSP, LV_BORDER_SIDE_FULL, eye_radius);
+        } else {
+            eye_outline_apply(eye, cache, LV_OPA_TRANSP, border,
+                              cross_mode ? LV_OPA_TRANSP : LV_OPA_COVER,
+                              arc_mode ? LV_BORDER_SIDE_TOP : LV_BORDER_SIDE_FULL,
+                              eye_radius);
+        }
+
+        /* Capsule-mode rotating black eyelid masks for expressive silhouettes. */
+        bool show_top_lid = false;
+        int32_t top_lid_y = -render_h;
+        int32_t top_lid_rot = 0;
+        bool show_bot_lid = false;
+        int32_t bot_lid_y = render_h;
+        int32_t bot_lid_rot = 0;
+        if (capsule_mode && !cross_mode) {
+            if (arc_mode) {
+                /* Carve happy crescent from bottom. */
+                show_bot_lid = true;
+                bot_lid_y = (int32_t)((float)render_h * 0.42f);
+                bot_lid_rot = (i == 0) ? -50 : 50;
+            } else if (state == IDLE_FACE_ERROR || s_brow_tilt_cur[i] > 0.35f) {
+                show_top_lid = true;
+                top_lid_y = -(int32_t)((float)render_h * 0.56f);
+                top_lid_rot = (i == 0) ? 180 : -180;
+            } else if (state == IDLE_FACE_SLEEPY || eff_drowsy > 0.30f || s_brow_tilt_cur[i] < -0.25f) {
+                show_top_lid = true;
+                const float droop = (state == IDLE_FACE_SLEEPY) ? 0.50f : (0.30f + 0.25f * eff_drowsy);
+                top_lid_y = -(int32_t)((float)render_h * (0.95f - droop));
+                top_lid_rot = (i == 0) ? -140 : 140;
+            }
+        }
+        lid_apply(s_face.lid_top[i], &cache->lid_top_hidden, &cache->lid_top_y,
+                  &cache->lid_top_rot, cache->valid, show_top_lid, top_lid_y, top_lid_rot);
+        lid_apply(s_face.lid_bot[i], &cache->lid_bot_hidden, &cache->lid_bot_y,
+                  &cache->lid_bot_rot, cache->valid, show_bot_lid, bot_lid_y, bot_lid_rot);
 
         /* Eyebrow floating cleanly above the eye outline */
         const int32_t brow_rest_gap = (int32_t)(24.0f * sc);
@@ -1772,29 +2072,50 @@ static void apply_params(uint32_t now)
         if (pupil != NULL) {
             float scale = s_pupil_scale * pose.pupil_scale[i];
             if (state == IDLE_FACE_LISTENING) {
-                scale *= 1.08f;
+                scale *= 1.08f + 0.14f * audio_lvl;
             }
             if (perk > 0.0f) {
                 scale *= 1.0f + (perk / IDLE_FACE_PERK_OPEN) * IDLE_FACE_PERK_PUPIL;
             }
             const int32_t min_dim = (eye_w < eye_h) ? eye_w : eye_h;
-            const int32_t pupil_size =
-                (int32_t)((float)min_dim * 0.35f * clampf(scale, 0.5f, 1.5f));
-            const int32_t travel_x = (eye_w - pupil_size) / 2 - border;
-            const int32_t travel_y = (eye_h - pupil_size) / 2 - border;
+            int32_t pupil_w = (int32_t)((float)min_dim * 0.35f * clampf(scale, 0.5f, 1.5f));
+            int32_t pupil_h = pupil_w;
+            int32_t pupil_radius = pixel_mode ? 0 : LV_RADIUS_CIRCLE;
+            if (cat_mode) {
+                const float slit_frac = clampf(
+                    0.26f + 0.39f * ((scale - 0.85f) / 0.45f) +
+                        (ui_night_mode_is_quiet() ? 0.14f : 0.0f) -
+                        (idle_face_ambient_focus_active() ? 0.10f : 0.0f),
+                    0.26f, 0.65f);
+                pupil_h = (int32_t)((float)eye_h * 0.54f * clampf(scale, 0.6f, 1.3f));
+                pupil_w = (int32_t)((float)eye_w * 0.48f * slit_frac);
+                if (pupil_w < 8) pupil_w = 8;
+                if (pupil_h < pupil_w + 4) pupil_h = pupil_w + 4;
+                pupil_radius = LV_RADIUS_CIRCLE;
+            } else if (pixel_mode) {
+                pupil_w = quant4(pupil_w);
+                pupil_h = pupil_w;
+            }
+
+            const int32_t travel_x = (eye_w - pupil_w) / 2 - border;
+            const int32_t travel_y = (eye_h - pupil_h) / 2 - border;
 
             const float pupil_fade = sqrtf(clampf(open_i, 0.0f, 1.0f));
             float opacity = s_current.pupil;
-            if (arc_mode || cross_mode) {
+            if (arc_mode || cross_mode || capsule_mode) {
                 opacity = 0.0f;
             }
             opacity *= pupil_fade;
             opacity = clampf(opacity, 0.0f, 1.0f);
-            pupil_style_apply(pupil, cache, pupil_size, (lv_opa_t)(opacity * (float)LV_OPA_COVER));
+            pupil_style_apply(pupil, cache, pupil_w, pupil_h, pupil_radius,
+                              (lv_opa_t)(opacity * (float)LV_OPA_COVER));
 
             if (!cache->pupil_hidden) {
                 float dx, dy;
-                if (state == IDLE_FACE_SYNCING) {
+                if (touch_gaze_override) {
+                    dx = touch_dx[i];
+                    dy = touch_dy[i];
+                } else if (state == IDLE_FACE_SYNCING) {
                     dx = 0.78f * cosf(s_phase * 2.0f * (float)M_PI);
                     dy = 0.78f * sinf(s_phase * 2.0f * (float)M_PI);
                 } else if (state == IDLE_FACE_THINKING) {
@@ -1812,8 +2133,12 @@ static void apply_params(uint32_t now)
                 dx = clampf(dx, -1.0f, 1.0f);
                 dy = clampf(dy, -1.0f, 1.0f);
 
-                const int32_t pupil_ax = (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0));
-                const int32_t pupil_ay = (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0));
+                int32_t pupil_ax = (int32_t)(dx * (float)(travel_x > 0 ? travel_x : 0));
+                int32_t pupil_ay = (int32_t)(dy * (float)(travel_y > 0 ? travel_y : 0));
+                if (pixel_mode) {
+                    pupil_ax = quant4(pupil_ax);
+                    pupil_ay = quant4(pupil_ay);
+                }
                 if (!cache->valid || cache->pupil_ax != pupil_ax || cache->pupil_ay != pupil_ay) {
                     cache->pupil_ax = pupil_ax;
                     cache->pupil_ay = pupil_ay;
@@ -1861,11 +2186,16 @@ static void schedule_next_blink(uint32_t now)
 
 static void schedule_next_skit(uint32_t now, bool first)
 {
-    if (first) {
-        s_next_skit_ms = now + rand_between(IDLE_FACE_SKIT_FIRST_MIN_MS, IDLE_FACE_SKIT_FIRST_MAX_MS);
-    } else {
-        s_next_skit_ms = now + rand_between(IDLE_FACE_SKIT_MIN_MS, IDLE_FACE_SKIT_MAX_MS);
+    uint32_t min_ms = first ? IDLE_FACE_SKIT_FIRST_MIN_MS : IDLE_FACE_SKIT_MIN_MS;
+    uint32_t max_ms = first ? IDLE_FACE_SKIT_FIRST_MAX_MS : IDLE_FACE_SKIT_MAX_MS;
+    if (s_cfg.mood == IDLE_MOOD_CALM) {
+        min_ms = (uint32_t)((float)min_ms * 2.6f);
+        max_ms = (uint32_t)((float)max_ms * 2.6f);
+    } else if (s_cfg.mood == IDLE_MOOD_LIVELY) {
+        min_ms = (uint32_t)((float)min_ms * 0.6f);
+        max_ms = (uint32_t)((float)max_ms * 0.6f);
     }
+    s_next_skit_ms = now + rand_between(min_ms, max_ms);
 }
 
 static void schedule_next_dilate(uint32_t now)
@@ -1903,6 +2233,38 @@ static void override_expire_due(uint32_t now)
     }
 }
 
+static uint32_t skit_duration_for(idle_skit_t pick)
+{
+    switch (pick) {
+    case SKIT_WINK:         return rand_between(1750, 2250);
+    case SKIT_CURIOUS_TILT: return rand_between(2500, 3200);
+    case SKIT_CHASE_FLY:    return rand_between(3900, 4700);
+    case SKIT_GIGGLE:       return rand_between(2100, 2600);
+    case SKIT_PEEK_SCAN:    return rand_between(2900, 3600);
+    case SKIT_SNEEZE:       return rand_between(2450, 2850);
+    case SKIT_EYE_ROLL:     return rand_between(2200, 2700);
+    case SKIT_STARRY_JOY:   return rand_between(2400, 3000);
+    case SKIT_EUREKA:       return rand_between(2800, 3400);
+    case SKIT_DOZE_JOLT:    return rand_between(3400, 4100);
+    default:                return 2200;
+    }
+}
+
+static void launch_skit(uint32_t now, idle_skit_t pick)
+{
+    const uint32_t dur = skit_duration_for(pick);
+    s_prev_skit = s_last_skit;
+    s_last_skit = pick;
+    s_skit = pick;
+    s_skit_from_ms = now;
+    s_skit_dur_ms = dur;
+    s_skit_side = (int)(esp_random() & 1u);
+    schedule_next_skit(now + dur, false);
+
+    SYS_LOGD(TAG, "idle skit %d (side=%d) for %u ms (drowsy %u%%)",
+             (int)pick, s_skit_side, (unsigned)dur, (unsigned)(s_drowsy * 100.0f));
+}
+
 /** Pick and launch a playful mini-skit without repeating the recent two. */
 static void start_skit(uint32_t now)
 {
@@ -1924,12 +2286,25 @@ static void start_skit(uint32_t now)
         SKIT_DOZE_JOLT,
     };
 
+    const bool focus_work = idle_face_ambient_focus_active() && !idle_face_ambient_focus_break();
+    const bool focus_break = idle_face_ambient_focus_active() && idle_face_ambient_focus_break();
+    bool all_done = false;
+    bool has_overdue = false;
+    idle_face_ambient_todo_flags(&all_done, &has_overdue);
+
     idle_skit_t pick = SKIT_WINK;
-    if (s_drowsy >= 0.55f && (esp_random() % 100u) < 35u && s_last_skit != SKIT_DOZE_JOLT) {
+    if ((s_drowsy + idle_face_ambient_drowsy_bias()) >= 0.55f &&
+        (esp_random() % 100u) < 35u && s_last_skit != SKIT_DOZE_JOLT) {
         pick = SKIT_DOZE_JOLT;
+    } else if ((focus_break || all_done) && (esp_random() % 100u) < 40u) {
+        pick = (esp_random() & 1u) ? SKIT_STARRY_JOY : SKIT_GIGGLE;
     } else {
-        for (int tries = 0; tries < 8; tries++) {
+        for (int tries = 0; tries < 12; tries++) {
             const idle_skit_t cand = k_pool[esp_random() % (sizeof(k_pool) / sizeof(k_pool[0]))];
+            if ((s_cfg.mood == IDLE_MOOD_CALM || focus_work) &&
+                (cand == SKIT_SNEEZE || cand == SKIT_EYE_ROLL || cand == SKIT_GIGGLE)) {
+                continue;
+            }
             if (cand != s_last_skit && cand != s_prev_skit) {
                 pick = cand;
                 break;
@@ -1938,31 +2313,7 @@ static void start_skit(uint32_t now)
         }
     }
 
-    uint32_t dur = 2400;
-    switch (pick) {
-    case SKIT_WINK:         dur = rand_between(1750, 2250); break;
-    case SKIT_CURIOUS_TILT: dur = rand_between(2500, 3200); break;
-    case SKIT_CHASE_FLY:    dur = rand_between(3900, 4700); break;
-    case SKIT_GIGGLE:       dur = rand_between(2100, 2600); break;
-    case SKIT_PEEK_SCAN:    dur = rand_between(2900, 3600); break;
-    case SKIT_SNEEZE:       dur = rand_between(2450, 2850); break;
-    case SKIT_EYE_ROLL:     dur = rand_between(2200, 2700); break;
-    case SKIT_STARRY_JOY:   dur = rand_between(2400, 3000); break;
-    case SKIT_EUREKA:       dur = rand_between(2800, 3400); break;
-    case SKIT_DOZE_JOLT:    dur = rand_between(3400, 4100); break;
-    default:                dur = 2200; break;
-    }
-
-    s_prev_skit = s_last_skit;
-    s_last_skit = pick;
-    s_skit = pick;
-    s_skit_from_ms = now;
-    s_skit_dur_ms = dur;
-    s_skit_side = (int)(esp_random() & 1u);
-    schedule_next_skit(now + dur, false);
-
-    SYS_LOGD(TAG, "idle skit %d (side=%d) for %u ms (drowsy %u%%)",
-             (int)pick, s_skit_side, (unsigned)dur, (unsigned)(s_drowsy * 100.0f));
+    launch_skit(now, pick);
 }
 
 static void tick_behaviour(uint32_t now)
@@ -2199,6 +2550,8 @@ esp_err_t idle_face_tick(uint32_t now_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
+    load_config_if_dirty();
+    idle_face_touch_tick(now_ms, s_fg_color);
     tick_behaviour(now_ms);
 
     const idle_face_state_t want = effective_state();
@@ -2324,7 +2677,72 @@ esp_err_t idle_face_tick(uint32_t now_ms)
     }
 
     apply_params(now_ms);
+    idle_face_ambient_tick(now_ms, s_fg_color);
+    idle_face_voice_tick(now_ms, s_fg_color);
+
+    /* Dynamic frame-rate throttling: 33ms active, 50ms normal idle, 80ms deep drowsy. */
+    if (s_face.timer != NULL) {
+        const bool high_fps =
+            s_override_active ||
+            (s_state != IDLE_FACE_NORMAL) ||
+            (s_xfade.target != s_state) ||
+            (s_xfade.elapsed_ms < s_xfade.duration_ms) ||
+            (s_skit != SKIT_NONE) ||
+            (s_blink_until_ms != 0) ||
+            s_wake_active ||
+            s_wake_confirm_active ||
+            idle_face_touch_is_active() ||
+            idle_face_voice_is_active() ||
+            idle_face_ambient_is_active_anim();
+
+        uint32_t want_period = 50;
+        if (high_fps) {
+            want_period = IDLE_FACE_TICK_MS;
+        } else if ((s_drowsy + idle_face_ambient_drowsy_bias()) >= 0.75f &&
+                   s_blink_until_ms == 0 && !nod_running() &&
+                   s_saccade_hold_ms == 0 && s_look_until_ms == 0) {
+            want_period = 80;
+        }
+        if (want_period != s_timer_period_ms) {
+            s_timer_period_ms = want_period;
+            lv_timer_set_period(s_face.timer, want_period);
+        }
+    }
     return ESP_OK;
+}
+
+void idle_face_trigger_skit(idle_skit_t skit)
+{
+    if (skit <= SKIT_NONE || skit >= SKIT_MAX) {
+        return;
+    }
+    if (s_override_active || s_state != IDLE_FACE_NORMAL) {
+        return;
+    }
+    launch_skit(now_ms32(), skit);
+}
+
+void idle_face_clear_drowsy(void)
+{
+    s_drowsy = 0.0f;
+}
+
+void idle_face_wake_nudge(void)
+{
+    s_drowsy = 0.0f;
+    s_perk_from_ms = now_ms32();
+}
+
+void idle_face_begin_wake_confirm(uint32_t now_ms)
+{
+    s_wake_confirm_active = true;
+    s_wake_confirm_from_ms = now_ms;
+    s_drowsy = 0.0f;
+}
+
+bool idle_face_wake_confirm_active(void)
+{
+    return s_wake_confirm_active;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2625,6 +3043,7 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
         lv_obj_set_style_border_width(s_face.eye[i], CONFIG_TODOHELPER_IDLE_LINE_WIDTH, 0);
         lv_obj_set_style_border_side(s_face.eye[i], LV_BORDER_SIDE_FULL, 0);
         lv_obj_set_style_radius(s_face.eye[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_clip_corner(s_face.eye[i], true, 0);
         lv_obj_set_style_pad_all(s_face.eye[i], 0, 0);
         lv_obj_remove_flag(s_face.eye[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(s_face.eye[i], LV_OBJ_FLAG_CLICKABLE);
@@ -2640,6 +3059,27 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
         lv_obj_remove_flag(s_face.pupil[i], LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_remove_flag(s_face.pupil[i], LV_OBJ_FLAG_CLICKABLE);
 
+        const int32_t lid_w = (int32_t)s_eye_base_w + 64;
+        const int32_t lid_h = (int32_t)s_eye_base_h;
+        s_face.lid_top[i] = lv_obj_create(s_face.eye[i]);
+        s_face.lid_bot[i] = lv_obj_create(s_face.eye[i]);
+        if (s_face.lid_top[i] == NULL || s_face.lid_bot[i] == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        lv_obj_t *lids[2] = { s_face.lid_top[i], s_face.lid_bot[i] };
+        for (int l = 0; l < 2; l++) {
+            lv_obj_remove_style_all(lids[l]);
+            lv_obj_set_size(lids[l], lid_w, lid_h);
+            lv_obj_set_style_bg_color(lids[l], lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(lids[l], LV_OPA_COVER, 0);
+            lv_obj_set_style_transform_pivot_x(lids[l], lid_w / 2, 0);
+            lv_obj_set_style_transform_pivot_y(lids[l], lid_h / 2, 0);
+            lv_obj_add_flag(lids[l], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(lids[l], LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(lids[l], LV_OBJ_FLAG_CLICKABLE);
+        }
+        lv_obj_set_style_radius(s_face.lid_bot[i], lid_w / 4, 0);
+
         if (build_cross_lines(canvas, s_face.cross[i], s_cross_points[i]) != ESP_OK) {
             return ESP_ERR_NO_MEM;
         }
@@ -2648,9 +3088,15 @@ esp_err_t idle_face_attach(lv_obj_t *parent)
     if (build_props(canvas) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
+    if (idle_face_ambient_attach(canvas) != ESP_OK ||
+        idle_face_voice_attach(canvas) != ESP_OK ||
+        idle_face_touch_attach(canvas) != ESP_OK) {
+        return ESP_ERR_NO_MEM;
+    }
 
     s_face.container = canvas;
     s_attached = true;
+    load_config_if_dirty();
 
     memset(s_style_cache, 0, sizeof(s_style_cache));
     memset(s_brow_cache, 0, sizeof(s_brow_cache));
@@ -2691,13 +3137,26 @@ static esp_err_t idle_page_create(lv_obj_t *parent)
 
 static esp_err_t idle_page_on_show(void)
 {
+    load_config_if_dirty();
+    s_wake_confirm_active = false;
+    s_timer_period_ms = IDLE_FACE_TICK_MS;
+    if (s_face.timer != NULL) {
+        lv_timer_set_period(s_face.timer, IDLE_FACE_TICK_MS);
+    }
     face_animator_set_running(true);
     (void)idle_face_standby_enter();
+    idle_face_touch_on_show();
+    idle_face_ambient_on_show();
+    idle_face_voice_on_show();
     return ESP_OK;
 }
 
 static esp_err_t idle_page_on_hide(void)
 {
+    s_wake_confirm_active = false;
+    idle_face_touch_on_hide();
+    idle_face_ambient_on_hide();
+    idle_face_voice_on_hide();
     const esp_err_t err = idle_face_standby_exit();
     face_animator_set_running(false);
     return err;

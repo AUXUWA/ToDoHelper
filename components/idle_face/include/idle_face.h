@@ -161,6 +161,28 @@ esp_err_t idle_face_set_brightness(uint8_t percent);
 bool idle_face_is_attached(void);
 
 /**
+ * @brief Mark idle_face NVS configuration dirty so it reloads on next tick.
+ *
+ * Safe to call from any task (settings worker, HTTP handler, etc.).
+ */
+void idle_face_reload_config(void);
+
+/**
+ * @brief Push real-time audio RMS level (0..100) from voice_service (L5 -> L4).
+ *
+ * Thread-safe, lock-free atomic write; consumed on the next LVGL tick.
+ */
+void idle_face_set_audio_level(uint8_t level_0_100);
+
+/**
+ * @brief Push in-place voice overlay status & subtitle text (L5 -> L4).
+ *
+ * Safe to call from any task; copies strings into a mutex-protected buffer
+ * consumed by the LVGL tick.
+ */
+void idle_face_set_voice_overlay(bool active, const char *status, const char *text);
+
+/**
  * @brief The idle page descriptor as an opaque pointer, so a host can compose
  *        it without including ui_core's page internals.
  */

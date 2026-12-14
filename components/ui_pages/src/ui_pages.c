@@ -34,6 +34,7 @@ static const ui_page_t *const s_pages[] = {
     &page_ai_chat,
     &page_settings,
     &page_focus,
+    &page_site,
 };
 
 /* ------------------------------------------------------------------------ */

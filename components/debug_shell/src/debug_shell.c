@@ -1279,6 +1279,8 @@ static bool page_from_name(const char *name, ui_page_id_t *out)
         { "ai_chat", UI_PAGE_AI_CHAT },
         { "settings", UI_PAGE_SETTINGS },
         { "idle_face", UI_PAGE_IDLE_FACE },
+        { "focus", UI_PAGE_FOCUS },
+        { "site", UI_PAGE_SITE },
     };
 
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

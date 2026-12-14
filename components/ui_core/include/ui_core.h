@@ -57,6 +57,7 @@ typedef enum {
     UI_PAGE_SETTINGS,     /**< settings */
     UI_PAGE_IDLE_FACE,    /**< idle eyes animation */
     UI_PAGE_FOCUS,        /**< pomodoro / focus timer */
+    UI_PAGE_SITE,         /**< personal blog & GitHub heatmap */
     UI_PAGE_MAX,
 } ui_page_id_t;
 

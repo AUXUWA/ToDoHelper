@@ -12,6 +12,41 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.4.0] — 2026-12-14
+
+**功能：个人站点与 GitHub 热力图多端联动、待机小眼睛全面升级、内嵌网页上位机 V2 单屏高密度 Bento 重构。**
+（MINOR：新增 L3 `site_service` 服务与 `/api/v1/site/*` 路由、新增 `UI_PAGE_SITE` 左右滑双页、新增待机皮肤/信息层/触控/原位语音交互配置）
+
+### 个人站点 & GitHub 热力图联动（ESP32 / 网页上位机 / 手机 App）
+
+- **L3 数据服务 `components/site_service/`**：
+  - 支持配置站点基址（NVS `site_url`，默认留空未配置，通过 `PUT /api/v1/site/config` 设置）；
+  - 串行拉取 `<site_url>/data/github-contributions.json` 与 `<site_url>/data/blog-feed.json`（404 自动回退解析 `/rss.xml`），自动统计全年提交、当前/最长连更、今日提交与活跃天数；
+  - 复用固件内置 `espressif/esp_new_jpeg` 与 `espressif/libpng`，按文件头魔数自动解码 JPEG/PNG 头像并双线性缩放到 `60×60 RGB565` 存 PSRAM 与 `cache/site_avatar.rgb565` 离线缓存；
+  - 按需创建 12 KB 内部栈一次性 worker 任务（完成后自删，闲时内部 RAM 常驻增量为 0），HTTP 缓冲与 JSON 树全走 PSRAM；新增 `/api/v1/site/summary`、`POST /api/v1/site/refresh`、`PUT /api/v1/site/config` 路由。
+- **ESP32 端双页触控界面 `page_site.c` + 首页 4 卡联动**：
+  - 首页 Row 2 调整为对称 4×152 px 功能卡（AI 助手 / 单词复习 / 日历日程 / 站点动态）+ 116 px 工具列（零外层滚动）；
+  - `UI_PAGE_SITE` 基于 `lv_tileview` 拆分为左右滑双页，顶栏 `[热力图 | 博客]` 与手势双向同步：
+    - **左页**：`60×60` 圆形真实头像（无头像降级首字母圆徽）+ 单对象自绘超大热力图（默认「近 6 月」26×7、`22×22 px` 大格，支持一键切「全年」52×7、`12×22 px`，含月份刻度与点选查日，`LV_EVENT_SHORT_CLICKED` 防滑页误触）；
+    - **右页**：纵向滚动博客大卡列表（含栏目徽标、置顶标、日期与摘要预览，点击弹出全文详情遮罩，水平手势链回热力图）；
+  - 同步接入 `debug_shell`、`sync_server` 远程切页与 AI `control_device` 页面切换。
+- **配套手机 App `mobile_app/`**：
+  - `device.ts` 新增 `SiteSummary` 类型及 `/api/v1/site/*` 客户端方法（兼容局域网与公网 WSS 中继）；
+  - `RemoteView.tsx` 新增「站点动态」遥控切页与 `SiteCard.tsx` 交互卡片（可横向滚动 52×7 热力图、文章列表展开/外链打开与站点地址配置），并产出 Android APK。
+
+### 待机程序化小眼睛（`idle_face`）全面升级
+
+- 拆分为模块化实现（`idle_face_ambient.c` / `idle_face_touch.c` / `idle_face_voice.c` / `idle_face_priv.h`），全量预创建 LVGL 对象零运行期动态分配；
+- 支持 4 种眼型风格（经典线框 / 胶囊眼 / 像素风 / 猫眼）、5 种配色方案（纯白 / 冰蓝 / 暖琥珀 / 薄荷绿 / 智能随动）、3 种信息层（纯净眼睛 / 时钟专注 / 极简仪表）、触控逗弄与唤醒互动、3 种活跃性格、原位语音浮层及待机隐藏时间开关；
+- 全部配置同步接入 `page_settings.c` 与 `sync_server` 控制接口（`SYS_KEY_IDLE_*`）。
+
+### 内嵌网页上位机 V2 单屏高密度 Bento 重构
+
+- 桌面端改为 **左固定控制轨（352 px，跨两行）+ 右主舞台（上双栏待办/配置 + 下全宽 `#site-card`）**，消灭中/右列下方空洞，1080p 单屏免滚动呈现完整 52×7 热力图与博客列表；
+- 遥控 9 页按钮改为对称 3×3 网格；`renderDevice()` 原 15 个折行状态方块重构为 6 条单行不折字紧凑遥测行；裁撤大量静态与 JS 动态教学说明文，`index.html.gz` 压缩体积降至 ~49.2 KB。
+
+---
+
 ## [2.2.3] — 2026-12-01
 
 **性能：UI 交互与动画流畅度专项（日历点按 ~190→~12 次 LVGL 调用；AI 流式排版按时间窗而不是逐 token；

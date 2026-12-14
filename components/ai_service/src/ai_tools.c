@@ -191,7 +191,7 @@ cJSON *ai_tools_schema(void)
     /* 4. control_device */
     {
         cJSON *props = cJSON_CreateObject();
-        add_prop(props, "page", "string", "切换页面: home/todo/weather/calendar/word/ai/wifi/settings/focus/idle");
+        add_prop(props, "page", "string", "切换页面: home/todo/weather/calendar/word/ai/wifi/settings/focus/site/idle (site为博客与GitHub热力图页面)");
         add_prop(props, "brightness", "integer", "屏幕亮度 5-100");
         add_prop(props, "idle", "boolean", "true进入待机眼神, false唤醒屏幕");
         add_prop(props, "expression", "string", "待机表情: happy/sleepy/listening/thinking/speaking/syncing/error/normal");
@@ -241,6 +241,7 @@ static bool map_page(const char *p, ui_page_id_t *out)
     if (strcmp(p, "wifi") == 0)     { *out = UI_PAGE_WIFI; return true; }
     if (strcmp(p, "settings") == 0) { *out = UI_PAGE_SETTINGS; return true; }
     if (strcmp(p, "focus") == 0)    { *out = UI_PAGE_FOCUS; return true; }
+    if (strcmp(p, "site") == 0)     { *out = UI_PAGE_SITE; return true; }
     if (strcmp(p, "idle") == 0)     { *out = UI_PAGE_IDLE_FACE; return true; }
     return false;
 }

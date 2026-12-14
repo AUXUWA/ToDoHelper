@@ -23,6 +23,7 @@
 
 #include "ai_tools.h"
 #include "idle_face.h"
+#include "ui_core.h"
 #include "storage_manager.h"
 #include "th_bsp.h"
 #include "esp_attr.h"
@@ -147,6 +148,14 @@ const char *ai_service_state_name(ai_state_t state)
     default:
         return "idle";
     }
+}
+
+static char s_idle_stream_buf[256];
+
+static bool idle_voice_overlay_enabled(void)
+{
+    return (ui_page_current() == UI_PAGE_IDLE_FACE) &&
+           sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true);
 }
 
 /**
@@ -965,6 +974,7 @@ esp_err_t ai_service_chat(const char *text, char *reply, size_t len)
     }
 
     set_state(AI_STATE_THINKING);
+    s_idle_stream_buf[0] = '\0';
     history_append("user", text);
 
     char *body = build_request_json_ex(false, true, NULL);
@@ -1064,6 +1074,7 @@ esp_err_t ai_service_chat_stream(const char *text,
     }
 
     set_state(AI_STATE_THINKING);
+    s_idle_stream_buf[0] = '\0';
     history_append("user", text);
 
     body = build_request_json_ex(true, true, NULL);
@@ -1100,6 +1111,9 @@ esp_err_t ai_service_chat_stream(const char *text,
 
     if (err != ESP_OK) {
         set_state(AI_STATE_ERROR);
+        if (idle_voice_overlay_enabled()) {
+            idle_face_set_voice_overlay(false, "小智", "请求失败，请检查网络与 API Key");
+        }
         (void)sys_event_post_to(AI_EVENT, AI_EVENT_ERROR, &err, sizeof(err));
         goto done;
     }
@@ -1113,6 +1127,9 @@ esp_err_t ai_service_chat_stream(const char *text,
         answer = NULL;
     }
 
+    if (idle_voice_overlay_enabled()) {
+        idle_face_set_voice_overlay(false, "小智", s_last_reply);
+    }
     (void)sys_event_post_to(AI_EVENT, AI_EVENT_REPLY_DONE, NULL, 0);
     if (s_save_history) {
         (void)ai_service_save_history();
@@ -1143,6 +1160,23 @@ static esp_err_t ai_stream_chunk_cb(const char *text, void *arg)
     (void)arg;
     if (text == NULL || text[0] == '\0') {
         return ESP_OK;
+    }
+    if (idle_voice_overlay_enabled()) {
+        const size_t cur_len = strlen(s_idle_stream_buf);
+        const size_t add_len = strlen(text);
+        if (cur_len + add_len >= sizeof(s_idle_stream_buf)) {
+            if (add_len >= sizeof(s_idle_stream_buf) - 1) {
+                strlcpy(s_idle_stream_buf, text + (add_len - (sizeof(s_idle_stream_buf) - 1)),
+                        sizeof(s_idle_stream_buf));
+            } else {
+                const size_t drop = (cur_len + add_len + 1) - sizeof(s_idle_stream_buf);
+                memmove(s_idle_stream_buf, s_idle_stream_buf + drop, cur_len - drop + 1);
+                strlcat(s_idle_stream_buf, text, sizeof(s_idle_stream_buf));
+            }
+        } else {
+            strlcat(s_idle_stream_buf, text, sizeof(s_idle_stream_buf));
+        }
+        idle_face_set_voice_overlay(true, "小智", s_idle_stream_buf);
     }
     return sys_event_post_to(AI_EVENT, AI_EVENT_REPLY_CHUNK, text, strlen(text) + 1);
 }

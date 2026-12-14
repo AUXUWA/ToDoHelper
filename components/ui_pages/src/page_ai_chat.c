@@ -28,6 +28,7 @@
 
 #include "ai_service.h"
 #include "esp_attr.h"
+#include "idle_face.h"
 #include "pages_internal.h"
 #include "voice_service.h"
 
@@ -692,12 +693,20 @@ static esp_err_t voice_event_cb(int32_t event_id, void *data)
 {
     switch (event_id) {
     case VOICE_EVENT_WAKE: {
-        if (ui_page_current() != UI_PAGE_AI_CHAT) {
+        const bool stay_in_idle = (ui_page_current() == UI_PAGE_IDLE_FACE &&
+                                   sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true));
+        if (!stay_in_idle && ui_page_current() != UI_PAGE_AI_CHAT) {
             (void)ui_page_switch(UI_PAGE_AI_CHAT);
         }
         const esp_err_t err = voice_service_start_record();
         if (err != ESP_OK) {
             SYS_LOGW(TAG, "auto record after wake failed: %s", esp_err_to_name(err));
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(false, "小智", "麦克风启动失败");
+            }
+        } else if (stay_in_idle) {
+            idle_face_set_voice_overlay(true, "正在聆听...", "");
+            (void)idle_face_express(IDLE_FACE_LISTENING, 60000);
         }
         if (s_visible) {
             render_state();
@@ -705,33 +714,61 @@ static esp_err_t voice_event_cb(int32_t event_id, void *data)
         break;
     }
     case VOICE_EVENT_RECORD_DONE: {
+        const bool stay_in_idle = (ui_page_current() == UI_PAGE_IDLE_FACE &&
+                                   sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true));
         if (s_visible) {
             render_state();
         }
         const voice_recording_t *rec = (const voice_recording_t *)data;
         if (rec == NULL) break;
         if (rec->count == 0) {
-            ui_toast("没有采集到声音");
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(false, "小智", "没有采集到声音");
+            } else {
+                ui_toast("没有采集到声音");
+            }
             break;
         }
         if (voice_service_last_peak() == 0) {
-            ui_toast("麦克风没有信号");
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(false, "小智", "麦克风没有信号");
+            } else {
+                ui_toast("麦克风没有信号");
+            }
             break;
         }
         const esp_err_t err = voice_service_start_transcribe();
         if (err != ESP_OK) {
-            ui_toast("识别启动失败：%s", esp_err_to_name(err));
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(false, "小智", "识别启动失败");
+            } else {
+                ui_toast("识别启动失败：%s", esp_err_to_name(err));
+            }
+        } else if (stay_in_idle) {
+            idle_face_set_voice_overlay(true, "思考中...", "正在识别语音...");
+            (void)idle_face_express(IDLE_FACE_THINKING, 20000);
         }
         break;
     }
     case VOICE_EVENT_ASR_DONE: {
         const char *text = (const char *)data;
+        const bool stay_in_idle = (ui_page_current() == UI_PAGE_IDLE_FACE &&
+                                   sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true));
         if (text == NULL || text[0] == '\0') {
-            ui_toast("没听清");
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(false, "小智", "没听清");
+            } else {
+                ui_toast("没听清");
+            }
             break;
         }
         if (!s_visible) {
-            strlcpy(s_pending_user, text, sizeof(s_pending_user));
+            if (stay_in_idle) {
+                idle_face_set_voice_overlay(true, "思考中...", text);
+                (void)ai_service_chat_async(text);
+            } else {
+                strlcpy(s_pending_user, text, sizeof(s_pending_user));
+            }
             break;
         }
         dispatch_user_prompt(text);

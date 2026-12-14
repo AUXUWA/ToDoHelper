@@ -32,6 +32,7 @@ extern const ui_page_t page_word;
 extern const ui_page_t page_settings;
 extern const ui_page_t page_ai_chat;
 extern const ui_page_t page_focus;
+extern const ui_page_t page_site;
 
 /**
  * @brief Select which todo the detail page should show.

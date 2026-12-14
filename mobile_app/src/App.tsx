@@ -15,6 +15,7 @@ import {
   DeviceProfile,
   DeviceStatus,
   FocusState,
+  SiteSummary,
   TodoItem,
   WeatherData,
   deviceClient,
@@ -84,6 +85,7 @@ export default function App() {
   });
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [weather, setWeather] = useState<WeatherData | null>(null);
+  const [siteSummary, setSiteSummary] = useState<SiteSummary | null>(null);
   const [wordSyncTick, setWordSyncTick] = useState(0);
 
   const [toast, setToast] = useState<{ msg: string; kind?: 'ok' | 'err' } | null>(
@@ -124,6 +126,46 @@ export default function App() {
     const res = await deviceClient.getTodos();
     setTodos(Array.isArray(res?.items) ? res.items : []);
   }, []);
+
+  const reloadSite = useCallback(async () => {
+    try {
+      const s = await deviceClient.getSiteSummary();
+      setSiteSummary(s);
+    } catch {
+      /* optional / older firmware */
+    }
+  }, []);
+
+  const handleRefreshSite = useCallback(async () => {
+    try {
+      await deviceClient.refreshSite();
+      notify('已调度站点同步', 'ok');
+      window.setTimeout(() => {
+        void reloadSite();
+      }, 2500);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '站点同步失败', 'err');
+    }
+  }, [notify, reloadSite]);
+
+  const handleSaveSiteUrl = useCallback(
+    async (url: string) => {
+      if (!/^https?:\/\//i.test(url.trim())) {
+        notify('站点地址需以 http:// 或 https:// 开头', 'err');
+        return;
+      }
+      try {
+        await deviceClient.setSiteConfig(url.trim());
+        notify('站点地址已保存，正在同步…', 'ok');
+        window.setTimeout(() => {
+          void reloadSite();
+        }, 2500);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : '保存站点地址失败', 'err');
+      }
+    },
+    [notify, reloadSite],
+  );
 
   const syncAll = useCallback(async () => {
     setLinkState('connecting');
@@ -167,6 +209,13 @@ export default function App() {
         setFocus(fc);
       } catch {
         /* optional */
+      }
+
+      try {
+        const site = await deviceClient.getSiteSummary();
+        setSiteSummary(site);
+      } catch {
+        setSiteSummary(null);
       }
     } catch (e) {
       if (e instanceof ApiError && e.kind === 'auth') {
@@ -366,9 +415,12 @@ export default function App() {
             status={status}
             weather={weather}
             todos={todos}
+            siteSummary={siteSummary}
             onControlChange={setControl}
             onFocusChange={setFocus}
             onWeatherChange={setWeather}
+            onRefreshSite={handleRefreshSite}
+            onSaveSiteUrl={handleSaveSiteUrl}
             onOpenCalendar={() => setTab('todo')}
             notify={notify}
           />

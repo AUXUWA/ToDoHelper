@@ -3,8 +3,9 @@
 **L4 表现组件（FR6）** — 纯程序化绘制的待机"小眼睛"：黑底白线，11 种表情，零位图、零素材。
 
 - 头文件：`include/idle_face.h`
-- 依赖：`sys_utils`、`bsp`（`th_bsp_set_brightness`）、`ui_core`（页面注册、配色）、`lvgl`
-- 被谁依赖：`ai_service`（用 `idle_face_express()` 表达聆听/思考/说话/出错）、`main`
+- 内部模块：`src/idle_face_priv.h`、`src/idle_face.c`（核心状态机与眼型渲染）、`src/idle_face_touch.c`（触控互动）、`src/idle_face_ambient.c`（氛围信息层与时空感知）、`src/idle_face_voice.c`（语音 RMS 与原位浮层）
+- 依赖：`sys_utils`、`bsp`、`ui_core`、`lvgl`、`focus_service`、`weather_service`、`todo_manager`
+- 被谁依赖：`ai_service`、`voice_service`、`ui_pages`、`sync_server`、`main`
 
 ## 为什么"纯程序化"是设计决策
 
@@ -19,7 +20,8 @@
 | 生命周期 | `idle_face_init()`（注册页面 + 启动动画）、`idle_face_attach()`（在给定容器里建眼睛，幂等） |
 | 状态 | `idle_face_set_state()`、`idle_face_get_state()`、`idle_face_express()` |
 | 待机过场 | `idle_face_standby_enter()`（交给待机页：**不闭眼**，重启行为时间线）、`idle_face_standby_exit()`（睁眼过冲一次 + 清困倦度） |
-| 驱动 | `idle_face_tick()`（33 ms 步进，通常由内部 `lv_timer` 调） |
+| 驱动 | `idle_face_tick()`（动态节流 33/50/80 ms，由内部 `lv_timer` 调） |
+| 配置与语音 | `idle_face_reload_config()`、`idle_face_set_audio_level()`、`idle_face_set_voice_overlay()` |
 | 其他 | `idle_face_set_brightness()`、`idle_face_is_attached()`、`idle_face_page_descriptor()` |
 
 ## 11 个状态与唯一参数表

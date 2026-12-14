@@ -21,6 +21,7 @@ import {
   Clock,
   ArrowUpRight,
   Monitor,
+  Globe,
 } from 'lucide-react';
 import {
   DeviceControlState,
@@ -28,6 +29,7 @@ import {
   DeviceStatus,
   FaceExpression,
   FocusState,
+  SiteSummary,
   TodoItem,
   WeatherData,
   deviceClient,
@@ -37,6 +39,7 @@ import {
 import { PrismSpinner } from '../components/PrismSpinner';
 import { IdleEyes } from '../components/IdleEyes';
 import type { IdleEyesState } from '../components/IdleEyes';
+import { SiteCard } from '../components/SiteCard';
 import { useSpotlight } from '../hooks/useSpotlight';
 
 interface Props {
@@ -45,9 +48,12 @@ interface Props {
   status: DeviceStatus | null;
   weather: WeatherData | null;
   todos: TodoItem[];
+  siteSummary: SiteSummary | null;
   onControlChange: (next: DeviceControlState) => void;
   onFocusChange: (next: FocusState) => void;
   onWeatherChange: (next: WeatherData) => void;
+  onRefreshSite: () => Promise<void>;
+  onSaveSiteUrl: (url: string) => Promise<void>;
   onOpenCalendar: () => void;
   notify: (msg: string, kind?: 'ok' | 'err') => void;
 }
@@ -61,6 +67,7 @@ const PAGES: { id: DevicePage; label: string; icon: React.ReactNode }[] = [
   { id: 'word', label: '单词', icon: <BookOpen size={17} /> },
   { id: 'ai', label: 'AI 对话', icon: <Sparkles size={17} /> },
   { id: 'settings', label: '设置', icon: <Settings size={17} /> },
+  { id: 'site', label: '站点动态', icon: <Globe size={17} /> },
 ];
 
 const EXPRESSIONS: { id: FaceExpression; label: string }[] = [
@@ -84,6 +91,7 @@ const PAGE_NAMES: Record<string, string> = {
   ai: 'AI 对话',
   wifi: 'WiFi',
   settings: '设置',
+  site: '站点动态',
   idle: '待机眼神',
   splash: '启动中',
 };
@@ -136,9 +144,12 @@ export const RemoteView: React.FC<Props> = ({
   status,
   weather,
   todos,
+  siteSummary,
   onControlChange,
   onFocusChange,
   onWeatherChange,
+  onRefreshSite,
+  onSaveSiteUrl,
   onOpenCalendar,
   notify,
 }) => {
@@ -711,6 +722,15 @@ export const RemoteView: React.FC<Props> = ({
           ))}
         </div>
       </section>
+
+      {/* Personal Site: Blog & GitHub Heatmap */}
+      <SiteCard
+        summary={siteSummary}
+        onCast={() => void sendControl({ page: 'site' }, '桌面已切至站点动态')}
+        onRefresh={onRefreshSite}
+        onSaveUrl={onSaveSiteUrl}
+        staggerIndex={7}
+      />
     </>
   );
 };

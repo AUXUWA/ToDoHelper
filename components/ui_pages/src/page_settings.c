@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "ai_service.h"
+#include "idle_face.h"
 #include "calendar_service.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
@@ -88,6 +89,13 @@ static lv_obj_t *s_idle_timeout_slider;
 static lv_obj_t *s_idle_timeout_val;
 static lv_obj_t *s_night_toggle_btn;
 static lv_obj_t *s_night_brt_btn;
+static lv_obj_t *s_idle_style_btn;
+static lv_obj_t *s_idle_theme_btn;
+static lv_obj_t *s_idle_info_btn;
+static lv_obj_t *s_idle_mood_btn;
+static lv_obj_t *s_idle_touch_btn;
+static lv_obj_t *s_idle_voice_btn;
+static lv_obj_t *s_idle_hide_time_btn;
 
 /* ---- AI & Voice card ---- */
 static const char *const s_ai_models[2] = { "deepseek-chat", "deepseek-reasoner" };
@@ -1366,6 +1374,13 @@ static void settings_state_reset(void)
     s_idle_timeout_val = NULL;
     s_night_toggle_btn = NULL;
     s_night_brt_btn = NULL;
+    s_idle_style_btn = NULL;
+    s_idle_theme_btn = NULL;
+    s_idle_info_btn = NULL;
+    s_idle_mood_btn = NULL;
+    s_idle_touch_btn = NULL;
+    s_idle_voice_btn = NULL;
+    s_idle_hide_time_btn = NULL;
 
     s_wake_btn = NULL;
     s_wake_btn_state = -1;
@@ -1418,6 +1433,212 @@ static void settings_content_destroy(void)
     s_content_built = false;
 }
 
+static void idle_cfg_buttons_sync(void);
+
+typedef enum {
+    IDLE_CFG_STYLE = 0,
+    IDLE_CFG_THEME,
+    IDLE_CFG_INFO,
+    IDLE_CFG_MOOD,
+    IDLE_CFG_TOUCH,
+    IDLE_CFG_VOICE,
+    IDLE_CFG_HIDE_TIME,
+} idle_cfg_field_t;
+
+typedef struct {
+    idle_cfg_field_t field;
+    int32_t i32_val;
+    bool bool_val;
+} idle_cfg_req_t;
+
+static volatile bool s_idle_cfg_pending;
+static int32_t s_idle_style_cache;
+static int32_t s_idle_theme_cache;
+static int32_t s_idle_info_cache = 1;
+static int32_t s_idle_mood_cache = 1;
+static bool s_idle_touch_cache = true;
+static bool s_idle_voice_cache = true;
+static bool s_idle_hide_time_cache = false;
+
+static void idle_cfg_done_async(void *arg)
+{
+    (void)arg;
+    s_idle_cfg_pending = false;
+    idle_face_reload_config();
+    idle_cfg_buttons_sync();
+}
+
+static void idle_cfg_write_task(void *arg)
+{
+    idle_cfg_req_t *req = (idle_cfg_req_t *)arg;
+    if (req != NULL) {
+        switch (req->field) {
+        case IDLE_CFG_STYLE:
+            (void)sys_config_set_i32(SYS_KEY_IDLE_STYLE, req->i32_val);
+            break;
+        case IDLE_CFG_THEME:
+            (void)sys_config_set_i32(SYS_KEY_IDLE_THEME, req->i32_val);
+            break;
+        case IDLE_CFG_INFO:
+            (void)sys_config_set_i32(SYS_KEY_IDLE_INFO, req->i32_val);
+            break;
+        case IDLE_CFG_MOOD:
+            (void)sys_config_set_i32(SYS_KEY_IDLE_MOOD, req->i32_val);
+            break;
+        case IDLE_CFG_TOUCH:
+            (void)sys_config_set_bool(SYS_KEY_IDLE_TOUCH, req->bool_val);
+            break;
+        case IDLE_CFG_VOICE:
+            (void)sys_config_set_bool(SYS_KEY_IDLE_VOICE, req->bool_val);
+            break;
+        case IDLE_CFG_HIDE_TIME:
+            (void)sys_config_set_bool(SYS_KEY_IDLE_HIDE_TIME, req->bool_val);
+            break;
+        }
+        free(req);
+    }
+    (void)ui_run_async(idle_cfg_done_async, NULL);
+    vTaskDelete(NULL);
+}
+
+static void idle_cfg_submit(idle_cfg_field_t field, int32_t i32_val, bool bool_val)
+{
+    if (s_idle_cfg_pending) {
+        return;
+    }
+    s_idle_cfg_pending = true;
+    idle_cfg_req_t *req = calloc(1, sizeof(*req));
+    if (req == NULL) {
+        s_idle_cfg_pending = false;
+        ui_toast("设置失败：内存不足");
+        return;
+    }
+    req->field = field;
+    req->i32_val = i32_val;
+    req->bool_val = bool_val;
+    if (xTaskCreate(idle_cfg_write_task, "th_icfg", 3072, req, 3, NULL) != pdPASS) {
+        s_idle_cfg_pending = false;
+        free(req);
+        ui_toast("设置失败：无法创建任务");
+    }
+}
+
+static void idle_cfg_buttons_sync(void)
+{
+    if (!s_idle_cfg_pending) {
+        s_idle_style_cache = sys_config_get_i32_or(SYS_KEY_IDLE_STYLE, 0);
+        s_idle_theme_cache = sys_config_get_i32_or(SYS_KEY_IDLE_THEME, 0);
+        s_idle_info_cache = sys_config_get_i32_or(SYS_KEY_IDLE_INFO, 1);
+        s_idle_mood_cache = sys_config_get_i32_or(SYS_KEY_IDLE_MOOD, 1);
+        s_idle_touch_cache = sys_config_get_bool_or(SYS_KEY_IDLE_TOUCH, true);
+        s_idle_voice_cache = sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true);
+        s_idle_hide_time_cache = sys_config_get_bool_or(SYS_KEY_IDLE_HIDE_TIME, false);
+    }
+
+    static const char *const k_styles[] = { "经典线框", "胶囊眼", "像素风", "猫眼" };
+    static const char *const k_themes[] = { "纯白", "冰蓝", "暖琥珀", "薄荷绿", "智能随动" };
+    static const char *const k_infos[] = { "纯净眼睛", "时钟专注", "极简仪表" };
+    static const char *const k_moods[] = { "安静", "灵动", "整活" };
+
+    if (s_idle_style_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_style_btn, 0);
+        if (l) lv_label_set_text_fmt(l, "眼型：%s", k_styles[s_idle_style_cache & 3]);
+    }
+    if (s_idle_theme_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_theme_btn, 0);
+        const int32_t t = (s_idle_theme_cache >= 0 && s_idle_theme_cache <= 4) ? s_idle_theme_cache : 0;
+        if (l) lv_label_set_text_fmt(l, "配色：%s", k_themes[t]);
+    }
+    if (s_idle_info_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_info_btn, 0);
+        const int32_t inf = (s_idle_info_cache >= 0 && s_idle_info_cache <= 2) ? s_idle_info_cache : 1;
+        if (l) lv_label_set_text_fmt(l, "待机信息：%s", k_infos[inf]);
+    }
+    if (s_idle_mood_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_mood_btn, 0);
+        const int32_t m = (s_idle_mood_cache >= 0 && s_idle_mood_cache <= 2) ? s_idle_mood_cache : 1;
+        if (l) lv_label_set_text_fmt(l, "性格：%s", k_moods[m]);
+    }
+    if (s_idle_touch_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_touch_btn, 0);
+        if (l) lv_label_set_text(l, s_idle_touch_cache ? "触控互动：开" : "触控互动：关");
+        set_button_color(s_idle_touch_btn, s_idle_touch_cache ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+    }
+    if (s_idle_voice_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_voice_btn, 0);
+        if (l) lv_label_set_text(l, s_idle_voice_cache ? "原位语音：开" : "原位语音：关");
+        set_button_color(s_idle_voice_btn, s_idle_voice_cache ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+    }
+    if (s_idle_hide_time_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_idle_hide_time_btn, 0);
+        if (l) lv_label_set_text(l, s_idle_hide_time_cache ? "隐藏时间：开" : "隐藏时间：关");
+        set_button_color(s_idle_hide_time_btn, s_idle_hide_time_cache ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+    }
+}
+
+static void idle_style_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_style_cache = (s_idle_style_cache + 1) % 4;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_STYLE, s_idle_style_cache, false);
+}
+
+static void idle_theme_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_theme_cache = (s_idle_theme_cache + 1) % 5;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_THEME, s_idle_theme_cache, false);
+}
+
+static void idle_info_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_info_cache = (s_idle_info_cache + 1) % 3;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_INFO, s_idle_info_cache, false);
+}
+
+static void idle_mood_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_mood_cache = (s_idle_mood_cache + 1) % 3;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_MOOD, s_idle_mood_cache, false);
+}
+
+static void idle_touch_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_touch_cache = !s_idle_touch_cache;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_TOUCH, 0, s_idle_touch_cache);
+}
+
+static void idle_voice_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_voice_cache = !s_idle_voice_cache;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_VOICE, 0, s_idle_voice_cache);
+}
+
+static void idle_hide_time_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_idle_hide_time_cache = !s_idle_hide_time_cache;
+    idle_cfg_buttons_sync();
+    idle_cfg_submit(IDLE_CFG_HIDE_TIME, 0, s_idle_hide_time_cache);
+    ui_toast(s_idle_hide_time_cache ? "已隐藏待机时间" : "已显示待机时间");
+}
+
+static void preview_idle_cb(lv_event_t *e)
+{
+    (void)e;
+    (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
+}
+
 static void build_tab_display(lv_obj_t *pane)
 {
     lv_obj_t *display = NULL;
@@ -1461,6 +1682,31 @@ static void build_tab_display(lv_obj_t *pane)
     s_night_brt_btn = add_button(night_row, "夜间亮度：20%", night_brt_cycle_cb,
                                  NULL, UI_COLOR_SURFACE_ALT);
     night_buttons_sync();
+
+    lv_obj_t *idle_row1 = add_row(display);
+    s_idle_style_btn = add_button(idle_row1, "眼型：经典线框", idle_style_cycle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+    s_idle_theme_btn = add_button(idle_row1, "配色：纯白", idle_theme_cycle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+
+    lv_obj_t *idle_row2 = add_row(display);
+    s_idle_info_btn = add_button(idle_row2, "待机信息：时钟专注", idle_info_cycle_cb,
+                                 NULL, UI_COLOR_SURFACE_ALT);
+    s_idle_mood_btn = add_button(idle_row2, "性格：灵动", idle_mood_cycle_cb,
+                                 NULL, UI_COLOR_SURFACE_ALT);
+
+    lv_obj_t *idle_row3 = add_row(display);
+    s_idle_touch_btn = add_button(idle_row3, "触控互动：开", idle_touch_toggle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+    s_idle_voice_btn = add_button(idle_row3, "原位语音：开", idle_voice_toggle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+
+    lv_obj_t *preview_row = add_row(display);
+    s_idle_hide_time_btn = add_button(preview_row, "隐藏时间：关", idle_hide_time_toggle_cb,
+                                      NULL, UI_COLOR_SURFACE_ALT);
+    (void)add_button(preview_row, "预览待机界面", preview_idle_cb,
+                     NULL, UI_COLOR_SURFACE_ALT);
+    idle_cfg_buttons_sync();
 }
 
 static void build_tab_ai_voice(lv_obj_t *pane)
@@ -1835,6 +2081,7 @@ static esp_err_t settings_on_show(void)
         settings_content_build();
     } else if (s_active_tab == SET_TAB_DISPLAY) {
         never_sleep_ui_sync();
+        idle_cfg_buttons_sync();
     }
 
     refresh_active_tab();

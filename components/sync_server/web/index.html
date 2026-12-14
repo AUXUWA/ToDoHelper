@@ -51,23 +51,30 @@
   .muted{color:var(--muted)}
   .small{font-size:12.5px}
   .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-variant-numeric:tabular-nums}
-  .wrap{max-width:1520px;margin:0 auto;padding:0 22px}
-  .stack{display:flex;flex-direction:column;gap:14px;padding-top:18px;padding-bottom:36px}
+  .wrap{max-width:1680px;margin:0 auto;padding:0 20px}
+  .stack{display:flex;flex-direction:column;gap:10px;padding-top:10px;padding-bottom:20px}
 
-  /* ---------- Bento 三栏布局 ---------- */
-  .cols{display:flex;flex-direction:column;gap:14px}
-  .col{display:flex;flex-direction:column;gap:14px;min-width:0}
+  /* ---------- V2 单屏 Bento 架构（左固定控制轨 + 右主舞台） ---------- */
+  .cols{display:flex;flex-direction:column;gap:10px}
+  .col{display:flex;flex-direction:column;gap:10px;min-width:0}
   @media (min-width:1080px){
-    .cols{display:grid;gap:14px;align-items:start;
+    .cols{display:grid;gap:12px;align-items:start;
       grid-template-columns:minmax(0,7fr) minmax(0,5fr);
-      grid-template-areas:"status status" "todo conf"}
+      grid-template-areas:"status status" "todo conf" "site site"}
     .col-status{grid-area:status}
     .col-todo{grid-area:todo}
     .col-conf{grid-area:conf}
+    #site-card{grid-area:site}
   }
-  @media (min-width:1280px){
-    .cols{grid-template-columns:minmax(0,3.2fr) minmax(0,4.5fr) minmax(0,3.3fr);
-      grid-template-areas:"status todo conf"}
+  @media (min-width:1200px){
+    .cols{
+      grid-template-columns:352px minmax(0,1.35fr) minmax(0,1fr);
+      grid-template-rows:auto auto;
+      grid-template-areas:
+        "status todo conf"
+        "status site site";
+    }
+    #list{max-height:360px;overflow-y:auto;padding-right:4px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
   }
 
   /* ---------- 顶栏（磨砂暗色画廊） ---------- */
@@ -120,31 +127,47 @@
 
   .card{
     background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
-    padding:16px;transition:border-color .2s var(--ease);
+    padding:13px;transition:border-color .2s var(--ease);
   }
   .card:hover{border-color:rgba(255,255,255,.12)}
-  .card-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px}
   .card-head h2{font-size:14.5px;font-weight:600;color:var(--text)}
   .card-head .spacer{flex:1}
   .card-head .stamp{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-  .card-eyebrow{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+  .card-eyebrow{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
 
-  .kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:8px}
+  .kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:6px}
   .kv{
     background:var(--surface-alt);border:1px solid var(--line);
-    border-radius:var(--radius-sm);padding:9px 11px;min-width:0;
+    border-radius:var(--radius-sm);padding:6px 9px;min-width:0;
   }
-  .kv .k{display:block;font-size:11px;color:var(--muted);letter-spacing:.02em;margin-bottom:2px}
-  .kv .v{font-size:13.5px;font-weight:500;color:var(--text);word-break:break-all;font-variant-numeric:tabular-nums}
+  .kv .k{display:block;font-size:11px;color:var(--muted);letter-spacing:.02em;margin-bottom:1px}
+  .kv .v{font-size:13px;font-weight:500;color:var(--text);word-break:break-word;font-variant-numeric:tabular-nums}
   .kv .v.ok{color:var(--success)}
   .kv .v.warn{color:var(--warning)}
   .kv .v.err{color:var(--danger)}
 
+  /* ---------- V2 高密度 6 行设备遥测表（单行不折字） ---------- */
+  .kv-list{display:flex;flex-direction:column;gap:4px}
+  .kv-row{
+    display:flex;align-items:center;justify-content:space-between;gap:10px;
+    background:var(--surface-alt);border:1px solid var(--line);
+    border-radius:8px;padding:5px 9px;min-width:0;line-height:1.35;
+  }
+  .kv-row .k{flex:0 0 auto;font-size:11.5px;color:var(--muted);white-space:nowrap}
+  .kv-row .v{
+    flex:1;min-width:0;text-align:right;font-size:12px;font-weight:500;color:var(--text);
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;
+  }
+  .kv-row .v.ok{color:var(--success)}
+  .kv-row .v.warn{color:var(--warning)}
+  .kv-row .v.err{color:var(--danger)}
+
   /* ---------- 远程遥控 Bento 卡片 ---------- */
   .rc-bright{
-    display:flex;align-items:center;gap:12px;
+    display:flex;align-items:center;gap:10px;
     background:var(--surface-alt);border:1px solid var(--line);
-    border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:12px;
+    border-radius:var(--radius-sm);padding:6px 9px;margin-bottom:7px;
   }
   .rc-bright label{font-size:12px;color:var(--text-sub);white-space:nowrap}
   .rc-bright input[type=range]{
@@ -152,23 +175,24 @@
     -webkit-appearance:none;appearance:none;cursor:pointer;
   }
   .rc-bright input[type=range]::-webkit-slider-thumb{
-    -webkit-appearance:none;width:18px;height:18px;border-radius:50%;
+    -webkit-appearance:none;width:16px;height:16px;border-radius:50%;
     background:var(--primary);border:2px solid var(--bg);box-shadow:0 0 0 1px rgba(255,255,255,.35);
     cursor:pointer;transition:transform .14s var(--ease);
   }
   .rc-bright input[type=range]::-webkit-slider-thumb:active{transform:scale(1.15)}
   .rc-bright input[type=range]::-moz-range-thumb{
-    width:18px;height:18px;border-radius:50%;
+    width:16px;height:16px;border-radius:50%;
     background:var(--primary);border:2px solid var(--bg);cursor:pointer;
   }
-  .rc-val{min-width:38px;text-align:right;font-size:13px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
-  .rc-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-bottom:12px}
+  .rc-val{min-width:34px;text-align:right;font-size:12px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+  .rc-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-bottom:7px}
+  #rc-pages{grid-template-columns:repeat(3,minmax(0,1fr))}
   .rc-grid:last-child{margin-bottom:0}
   .rc-btn{
-    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
-    min-height:42px;padding:7px 6px;border-radius:var(--radius-sm);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+    min-height:32px;padding:4px 5px;border-radius:8px;
     background:var(--surface-alt);border:1px solid var(--line);
-    color:var(--text-sub);font:inherit;font-size:12.5px;font-weight:500;
+    color:var(--text-sub);font:inherit;font-size:12px;font-weight:500;
     cursor:pointer;transition:all .16s var(--ease);white-space:nowrap;
   }
   .rc-btn:hover{border-color:var(--line-strong);color:var(--text);background:var(--surface-hi)}
@@ -177,14 +201,64 @@
     background:var(--primary);color:var(--on-primary);
     border-color:var(--primary);font-weight:650;
   }
-  .rc-btn.expr{min-height:36px;font-size:12px}
+  .rc-btn.expr{min-height:29px;font-size:11.5px}
   .rc-btn.expr.fired{border-color:rgba(244,244,245,.55);color:var(--text);background:var(--surface-hi)}
   .rc-state-pill{
     display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
-    padding:3px 9px;border-radius:999px;background:var(--surface-alt);
+    padding:2px 8px;border-radius:999px;background:var(--surface-alt);
     border:1px solid var(--line);color:var(--text-sub);
   }
   .rc-state-pill.idle{color:#fde68a;border-color:rgba(251,191,36,.32);background:rgba(251,191,36,.09)}
+
+  /* ---------- 站点动态（右舞台下方通栏 Bento） ---------- */
+  .site-head{gap:7px;margin-bottom:8px}
+  .site-stats{display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center}
+  .site-body{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}
+  .site-hm-col,.site-blog-col{min-width:0}
+  .site-hm-wrap{overflow-x:auto;overflow-y:hidden;padding:2px 0;-webkit-overflow-scrolling:touch;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+  .site-hm{
+    display:grid;grid-template-rows:repeat(7,11px);grid-auto-flow:column;grid-auto-columns:11px;
+    gap:2px;width:max-content;
+  }
+  .site-cell{
+    width:11px;height:11px;border-radius:2px;background:#1c1c21;
+    border:1px solid transparent;padding:0;cursor:pointer;display:block;
+  }
+  @media (min-width:1080px){
+    .site-body{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:14px}
+  }
+  @media (min-width:1380px){
+    .site-body{grid-template-columns:minmax(694px,1.45fr) minmax(0,1fr);gap:16px}
+  }
+  @media (min-width:1540px){
+    .site-body{grid-template-columns:minmax(746px,1.5fr) minmax(0,1fr);gap:16px}
+    .site-hm{grid-template-rows:repeat(7,12px);grid-auto-columns:12px;gap:2px}
+    .site-cell{width:12px;height:12px}
+  }
+  .site-cell.l1{background:#0e4429}.site-cell.l2{background:#006d32}
+  .site-cell.l3{background:#26a641}.site-cell.l4{background:#34d399}
+  .site-cell.sel{border-color:var(--primary)}
+  .site-cell.empty{opacity:.3;cursor:default}
+  .site-hm-foot{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+    margin-top:4px;font-size:11.5px;color:var(--text-sub);
+  }
+  .site-legend{display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--muted)}
+  .site-legend i{width:10px;height:10px;border-radius:2px;display:inline-block;background:#1c1c21}
+  .site-legend i.l1{background:#0e4429}.site-legend i.l2{background:#006d32}
+  .site-legend i.l3{background:#26a641}.site-legend i.l4{background:#34d399}
+  .site-posts{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:146px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+  .site-post{background:var(--surface-alt);border:1px solid var(--line);border-radius:8px;padding:5px 9px}
+  .site-post.has-desc{cursor:pointer}
+  .site-post-row{display:flex;align-items:center;gap:6px;min-width:0}
+  .site-post-title{flex:1;min-width:0;font-size:12.5px;font-weight:550;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .site-post-date{flex:0 0 auto;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .site-post-desc{font-size:11.5px;color:var(--text-sub);margin-top:4px;line-height:1.4;word-break:break-word}
+  .chip.site-tech{color:var(--accent);border-color:rgba(96,165,250,.32);background:rgba(96,165,250,.1)}
+  .chip.site-life{color:var(--success);border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.1)}
+  .chip.site-pin{color:var(--warning);border-color:rgba(251,191,36,.32);background:rgba(251,191,36,.1)}
+  .site-cfg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+  .site-cfg input{flex:1 1 200px;min-width:0;min-height:32px;padding:4px 10px;font-size:12.5px}
 
   /* ---------- 表单控件 ---------- */
   .field{display:block;margin-bottom:10px}
@@ -210,7 +284,7 @@
   .btn:active:not(:disabled){transform:scale(.98)}
   .btn.primary{background:var(--primary);color:var(--on-primary);border-color:var(--primary);font-weight:650}
   .btn.primary:hover:not(:disabled){background:#ffffff;border-color:#ffffff}
-  .btn.small{min-height:34px;padding:0 11px;font-size:12.5px;font-weight:500;border-radius:9px}
+  .btn.small{min-height:30px;padding:0 10px;font-size:12px;font-weight:500;border-radius:9px}
   .btn.danger{border-color:rgba(248,113,113,.4);color:var(--danger);background:rgba(248,113,113,.06)}
   .btn.danger:hover:not(:disabled){background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.65)}
   .btn.armed{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
@@ -350,7 +424,7 @@
   .op-line.err{border-left-color:var(--danger)}
   .wifi-sub{font-size:12.5px;margin:12px 0 6px;color:var(--text-sub)}
   .addr-box{
-    margin-top:12px;padding:11px 12px;border:1px solid var(--line);
+    margin-top:9px;padding:8px 10px;border:1px solid var(--line);
     border-radius:var(--radius-sm);background:var(--surface-alt);
   }
   .addr-main{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -453,11 +527,14 @@
     body[data-mtab="remote"] .col-todo,
     body[data-mtab="remote"] .col-conf{display:none}
     body[data-mtab="todo"] .col-status,
+    body[data-mtab="todo"] #site-card,
     body[data-mtab="todo"] .col-conf{display:none}
     body[data-mtab="ai"] .col-status,
+    body[data-mtab="ai"] #site-card,
     body[data-mtab="ai"] .col-todo,
     body[data-mtab="ai"] .col-conf>*:not(#ai){display:none}
     body[data-mtab="device"] .col-status,
+    body[data-mtab="device"] #site-card,
     body[data-mtab="device"] .col-todo,
     body[data-mtab="device"] #ai{display:none}
   }
@@ -548,6 +625,7 @@
         <button class="rc-btn" type="button" data-page="word">单词</button>
         <button class="rc-btn" type="button" data-page="ai">AI 对话</button>
         <button class="rc-btn" type="button" data-page="settings">设置</button>
+        <button class="rc-btn" type="button" data-page="site">站点动态</button>
       </div>
 
       <div class="card-eyebrow">待机表情</div>
@@ -562,7 +640,7 @@
         <button class="rc-btn expr" type="button" data-expr="normal">正常</button>
       </div>
 
-      <div class="row-actions" style="margin-top:12px;justify-content:space-between">
+      <div class="row-actions" style="margin-top:7px;justify-content:space-between">
         <span class="small muted">夜间自动护眼（23:00–07:00）</span>
         <button class="btn small" type="button" id="rc-night-btn">护眼：关</button>
       </div>
@@ -570,22 +648,22 @@
 
     <!-- 番茄专注 Bento 卡片 -->
     <section class="card" id="focus-card" aria-labelledby="fc-title">
-      <div class="card-head">
+      <div class="card-head" style="margin-bottom:6px">
         <h2 id="fc-title">番茄专注</h2>
         <span class="rc-state-pill" id="fc-phase">准备专注</span>
+        <span class="small muted" id="fc-label" hidden>专注时光</span>
         <span class="spacer"></span>
         <span class="stamp mono" id="fc-stats">今日 0 次 · 0 分</span>
       </div>
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:10px">
-        <div class="mono" id="fc-clock" style="font-size:34px;font-weight:650;letter-spacing:-.03em">25:00</div>
-        <div class="small muted" id="fc-label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">专注时光</div>
-      </div>
-      <div class="row-actions">
-        <button class="btn small primary" type="button" id="fc-main-btn">开始 25m</button>
-        <button class="btn small" type="button" id="fc-15-btn">15m</button>
-        <button class="btn small" type="button" id="fc-45-btn">45m</button>
-        <button class="btn small" type="button" id="fc-skip-btn">跳过</button>
-        <button class="btn small danger" type="button" id="fc-stop-btn">重置</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="mono" id="fc-clock" style="font-size:26px;font-weight:650;letter-spacing:-.03em;line-height:1">25:00</div>
+        <div class="row-actions" style="gap:5px">
+          <button class="btn small primary" type="button" id="fc-main-btn">开始 25m</button>
+          <button class="btn small" type="button" id="fc-15-btn">15m</button>
+          <button class="btn small" type="button" id="fc-45-btn">45m</button>
+          <button class="btn small" type="button" id="fc-skip-btn">跳过</button>
+          <button class="btn small danger" type="button" id="fc-stop-btn">重置</button>
+        </div>
       </div>
     </section>
 
@@ -597,37 +675,23 @@
         <span class="stamp" id="dev-stamp">尚未读取</span>
         <button class="btn small" type="button" id="dev-refresh">刷新</button>
       </div>
-      <div class="kv-grid" id="device-rows"></div>
+      <div class="kv-list" id="device-rows"></div>
 
-      <!--
-        访问地址。
-        设备上有两个地址：mDNS 的名字（好看，但只在 mDNS 真正能用的机器上解析得了
-        —— Windows 默认不行）和 IP（一定能用，但 DHCP 每次租约都可能变）。
-        所以这里把 IP 那个放前面，并且可以把它固定住。
-      -->
       <div class="addr-box">
         <div class="addr-main">
-          <span class="addr-label">浏览器里打开</span>
+          <span class="addr-label">访问</span>
           <a class="addr-url" id="dev-addr" href="#">—</a>
           <button class="btn small" type="button" id="dev-addr-copy">复制</button>
         </div>
-        <p class="small muted" id="dev-addr-note"></p>
-        <details class="more" id="dev-addr-more">
-          <summary>把地址固定下来（不再每次重连都变）</summary>
+        <p class="small muted" id="dev-addr-note" hidden></p>
+        <details class="more" id="dev-addr-more" style="margin-top:6px">
+          <summary>静态 IP</summary>
           <div class="addr-row">
             <input type="text" id="dev-static-ip" placeholder="例如 192.168.1.50" aria-label="固定 IP 地址">
-            <input type="text" id="dev-static-dns" placeholder="DNS（留空 = 用网关）" aria-label="DNS 服务器" style="flex:0 1 200px">
-            <button class="btn" type="button" id="dev-static-ip-set">固定</button>
-            <button class="btn danger" type="button" id="dev-static-ip-clear">改回 DHCP</button>
+            <input type="text" id="dev-static-dns" placeholder="DNS（留空 = 网关）" aria-label="DNS 服务器" style="flex:0 1 180px">
+            <button class="btn small" type="button" id="dev-static-ip-set">固定</button>
+            <button class="btn small danger" type="button" id="dev-static-ip-clear">改回 DHCP</button>
           </div>
-          <p class="small muted">
-            固定之后，网页端的地址永远是这一个，网关和子网掩码用设备上次拿到的租约。
-            换一个地址就意味着设备要重新连一次 WiFi。<br>
-            <strong>DNS 留空就用网关</strong>（家里路由器和 Windows 热点都是这样）。
-            固定地址会让 DHCP 停掉，设备就再没人告诉它「域名该问谁」——
-            域名解析不了，NTP 服务器也连不上，<strong>时间就永远同步不了</strong>。
-            你的网络里 DNS 不在网关上时，把它填进来。
-          </p>
         </details>
       </div>
     </section>
@@ -682,9 +746,9 @@
           <option value="updated">按更新时间</option>
           <option value="added">按添加顺序</option>
         </select>
-        <button class="btn small" type="button" id="bulk-done" title="把当前未完成的待办逐条标记为已完成">全部标记完成</button>
-        <button class="btn small danger" type="button" id="bulk-clear" title="把当前已完成的待办逐条删除">清除已完成</button>
-        <button class="btn small" type="button" id="sync-all" title="POST /api/v1/sync：把设备上全部待办标记为已同步">标记已同步</button>
+        <button class="btn small" type="button" id="bulk-done" title="把当前未完成的待办逐条标记为已完成">全完成</button>
+        <button class="btn small danger" type="button" id="bulk-clear" title="把当前已完成的待办逐条删除">清已完成</button>
+        <button class="btn small" type="button" id="sync-all" title="POST /api/v1/sync：把设备上全部待办标记为已同步">标已同步</button>
         <button class="btn small" type="button" id="export" title="GET /api/v1/todos/export：把整份清单下载到电脑">导出</button>
         <button class="btn small" type="button" id="import" title="POST /api/v1/todos/import：用备份文件整份替换设备上的清单">导入</button>
         <input type="file" id="import-file" accept="application/json,.json" hidden>
@@ -714,23 +778,13 @@
         <span class="stamp" id="auth-state">鉴权状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <details class="more"><summary>设备开启鉴权后，这里怎么工作？</summary>
-          <p class="small muted" style="padding-top:6px">
-          所有请求（包括读取列表这类 GET）都要带请求头 <code>X-Auth-Token</code>；
-          实时推送那条长连接也会带上同一个令牌。令牌只保存在本机浏览器的 localStorage 里，
-          不会发往设备以外的任何地方。<br>
-          下面两个按钮会<strong>改设备上的鉴权状态</strong>：「让设备用这个令牌」把填好的令牌写进设备
-          （写完起，设备上<strong>包括读取在内</strong>的每个请求都要带它）；「关闭设备鉴权」把设备恢复成
-          不校验。改了之后本页会自动用新的令牌重连。设备自己的「设置」页也能生成/关闭令牌，两边等效。
-          </p>
-        </details>
         <label class="field"><span>访问令牌（X-Auth-Token）</span>
           <input type="password" id="token-input" autocomplete="new-password" placeholder="留空 = 设备未开启鉴权"></label>
         <div class="row-actions">
-          <button class="btn primary" type="button" id="token-save">保存令牌并重连</button>
-          <button class="btn" type="button" id="token-clear">清除令牌</button>
-          <button class="btn" type="button" id="token-apply" title="POST /api/v1/device/auth：让设备开始使用这个令牌">让设备用这个令牌</button>
-          <button class="btn" type="button" id="token-off" title="POST /api/v1/device/auth：关闭设备上的鉴权（需要当前令牌）">关闭设备鉴权</button>
+          <button class="btn small primary" type="button" id="token-save">保存并重连</button>
+          <button class="btn small" type="button" id="token-clear">清除</button>
+          <button class="btn small" type="button" id="token-apply" title="POST /api/v1/device/auth">启用设备鉴权</button>
+          <button class="btn small" type="button" id="token-off" title="POST /api/v1/device/auth">关闭鉴权</button>
         </div>
       </div>
     </details>
@@ -815,16 +869,9 @@
         <span class="stamp" id="ota-state">状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <p class="small muted">
-          选一个编译出来的 <code>build/todohelper.bin</code> 传上来，设备会把它写进
-          <strong>另一个</strong>槽位，写完校验通过再重启进新固件。升级期间设备照常工作
-          （待办、AI、天气都不受影响），只有最后会重启一次。<br>
-          写坏了也不会变砖：新固件起来之后要「认下」自己，认不了（崩了），
-          bootloader 会自动退回上一个版本。
-        </p>
         <div class="row-actions">
-          <input type="file" id="ota-file" accept=".bin" aria-label="固件文件" style="flex:1 1 240px;min-width:0">
-          <button class="btn primary" type="button" id="ota-upload">上传并升级</button>
+          <input type="file" id="ota-file" accept=".bin" aria-label="固件文件" style="flex:1 1 220px;min-width:0">
+          <button class="btn small primary" type="button" id="ota-upload">上传并升级</button>
         </div>
         <div class="ota-bar-wrap" id="ota-bar-wrap" hidden>
           <div class="ota-bar"><div class="ota-bar-fill" id="ota-bar-fill"></div></div>
@@ -834,7 +881,7 @@
       </div>
     </details>
 
-    <!-- 设备控制台：设备自带的调试 shell（和串口上是同一套命令），交互式地用 -->
+    <!-- 设备控制台 -->
     <details class="card" id="shell">
       <summary class="card-head" style="cursor:pointer;list-style:none;margin:0">
         <h2>设备控制台</h2>
@@ -842,26 +889,18 @@
         <span class="stamp" id="shell-state">就绪</span>
       </summary>
       <div class="fields" style="padding-top:10px">
-        <p class="small muted">
-          这是设备自带的<strong>调试 shell</strong>：下面敲的命令和在串口上敲的是同一套，
-          走的是设备的 <code>/api/v1/debug/exec</code>。
-          常用命令已经<strong>预置成按钮</strong>了，也可以自己敲（<code>Enter</code> 执行，
-          <code>↑</code>/<code>↓</code> 翻历史）。<br>
-          <strong>这个接口能重启设备、动界面</strong>，所以它和网页别处一样需要令牌
-          （设备没开鉴权时不用填）。
-        </p>
         <div class="shell-groups" id="shell-groups"></div>
         <div class="shell-term" id="shell-term"></div>
         <div class="row-actions" style="margin-top:8px">
           <input type="text" id="shell-input" autocomplete="off" spellcheck="false"
                  placeholder="输入命令，Enter 执行" style="flex:1 1 240px;min-width:0">
-          <button class="btn primary" type="button" id="shell-send">执行</button>
+          <button class="btn small primary" type="button" id="shell-send">执行</button>
           <button class="btn small" type="button" id="shell-clear">清屏</button>
         </div>
       </div>
     </details>
 
-    <!-- AI 对话与语音：设备没有键盘，DeepSeek 的 Key 和云端语音端点都在这里配 -->
+    <!-- AI 对话与语音 -->
     <details class="card" id="ai">
       <summary class="card-head" style="cursor:pointer;list-style:none;margin:0">
         <h2>AI 对话与语音</h2>
@@ -870,100 +909,79 @@
       </summary>
       <div class="fields" style="padding-top:10px">
 
-        <!-- 子块 1：AI 对话设置（配一次就不动，默认收起） -->
+        <!-- 子块 1：AI 对话设置 -->
         <details class="sub">
           <summary>AI 对话设置（DeepSeek）<span class="stamp" id="ai-sub-stamp">—</span></summary>
           <div class="fields">
-            <label class="field"><span>DeepSeek API Key（只写，保存后不再回显）</span>
+            <label class="field"><span>DeepSeek API Key</span>
               <input type="password" id="ai-key" autocomplete="new-password" placeholder="sk-..."></label>
             <label class="field"><span>模型</span>
               <select id="ai-model">
-                <option value="deepseek-chat">deepseek-chat（日常对话，快）</option>
-                <option value="deepseek-reasoner">deepseek-reasoner（会推理，慢一些）</option>
+                <option value="deepseek-chat">deepseek-chat</option>
+                <option value="deepseek-reasoner">deepseek-reasoner</option>
               </select></label>
-            <label class="field"><span>系统提示词（留空 = 不改；<strong>改了会清空设备上的对话历史</strong>）</span>
-              <input type="text" id="ai-prompt" placeholder="例如：你是一个记单词的助手，回答简短一些"></label>
+            <label class="field"><span>系统提示词（修改清历史）</span>
+              <input type="text" id="ai-prompt" placeholder="留空不改"></label>
             <label class="field"><span>保留对话轮数</span>
               <input type="number" id="ai-rounds" min="1" max="12" step="1" placeholder="10"></label>
             <label class="inline-check"><input type="checkbox" id="ai-save-hist">
-              <span>把对话历史存到 SD 卡（换设备或清历史后还能接着聊）</span></label>
+              <span>保存历史到 SD 卡</span></label>
             <div class="row-actions">
-              <button class="btn primary" type="button" id="ai-save">保存设置</button>
-              <button class="btn danger" type="button" id="ai-clear">清除 Key</button>
-              <button class="btn" type="button" id="ai-test">试一下</button>
+              <button class="btn small primary" type="button" id="ai-save">保存设置</button>
+              <button class="btn small danger" type="button" id="ai-clear">清除 Key</button>
+              <button class="btn small" type="button" id="ai-test">试一下</button>
             </div>
             <div id="ai-test-box" hidden>
               <h3 class="mm-sub">试问结果</h3>
               <pre id="ai-test-out" class="ai-out">（还没有试问）</pre>
             </div>
-            <details class="more"><summary>为什么 Key 只能在这里填？</summary>
-              <p class="small muted">设备本身没有键盘（中文用软键盘打不了几个字），所以 DeepSeek 的
-              API Key 只能在本页填。Key 是<strong>只写</strong>的：填进去之后设备只回一个
-              「已配置 / 未配置」，本页永远不会把完整 Key 显示出来，也不写进 localStorage。</p>
-            </details>
           </div>
         </details>
 
-        <!-- 子块 2：语音端点（收起；协议说明再收一层） -->
+        <!-- 子块 2：语音端点 -->
         <details class="sub">
           <summary>语音端点（ASR / TTS / 唤醒）</summary>
           <div class="fields">
-            <label class="field"><span>语音识别端点（ASR）</span>
+            <label class="field"><span>ASR 端点</span>
               <input type="url" id="ai-asr" placeholder="https://…"></label>
-            <label class="field"><span>语音合成端点（TTS）</span>
+            <label class="field"><span>TTS 端点</span>
               <input type="url" id="ai-tts" placeholder="https://…"></label>
             <label class="field"><span>唤醒方式</span>
               <select id="ai-wake">
-                <option value="button">按屏幕上的麦克风按钮</option>
+                <option value="button">屏幕按钮</option>
                 <option value="none">关闭语音输入</option>
-                <option value="keyword">关键词唤醒（你好小智，本地 esp-sr）</option>
+                <option value="keyword">关键词唤醒（你好小智）</option>
               </select></label>
             <div class="row-actions">
-              <button class="btn" type="button" id="ai-voice-save">保存语音配置</button>
-              <button class="btn danger" type="button" id="ai-voice-clear">清除两个端点</button>
-              <button class="btn" type="button" id="ai-voice-refresh">刷新语音状态</button>
+              <button class="btn small" type="button" id="ai-voice-save">保存语音配置</button>
+              <button class="btn small danger" type="button" id="ai-voice-clear">清除端点</button>
+              <button class="btn small" type="button" id="ai-voice-refresh">刷新状态</button>
             </div>
             <p class="small muted" id="ai-voice-state">语音状态未知</p>
-            <details class="more"><summary>协议说明（想自建/换服务商时看）</summary>
-              <p class="small muted">设备不做离线识别（唤醒词除外），识别与合成都走<strong>你指定的
-              端点</strong>：<br>· ASR：<code>POST</code> 原始 PCM（16 kHz / 16 bit / 单声道），
-              返回 <code>{"text":"…"}</code>；<br>· TTS：<code>POST {"text":"…"}</code>，
-              返回裸 PCM（16 kHz / 16 bit / 单声道）。<br>
-              端点没配时设备只走文字：识别提示不可用，合成安静跳过。</p>
-            </details>
           </div>
         </details>
 
-        <!-- 子块 3：本地语音服务（默认展开 —— 当前主力） -->
+        <!-- 子块 3：本地语音服务 -->
         <details class="sub" open>
           <summary>本地语音服务（电脑网关）<span class="pill" id="voice-gw-pill" style="cursor:default"><i class="dot"></i><span id="voice-gw-state">未检测</span></span></summary>
           <div class="fields">
             <div class="row-actions">
               <button class="btn small" type="button" id="voice-gw-check">检测</button>
-              <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进语音端点并保存">一键填写并保存</button>
-              <button class="btn small danger" type="button" id="voice-gw-stop" title="让电脑上的 GPT-SoVITS 与网关都退出，并清空设备端点">关闭本地语音服务</button>
-              <button class="btn small" type="button" id="voice-gw-cmd" title="服务没起来时，在电脑上手动启动用的命令">复制启动命令</button>
+              <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进语音端点并保存">一键填写</button>
+              <button class="btn small danger" type="button" id="voice-gw-stop" title="关闭网关并清空设备端点">关闭服务</button>
+              <button class="btn small" type="button" id="voice-gw-cmd" title="复制启动命令">启动命令</button>
             </div>
-            <details class="more"><summary>部署 / 自启 / 关闭说明</summary>
-              <p class="small muted">电脑侧部署与启动见
-              <code>&lt;voice-gateway-dir&gt;/</code>
-              （start_voice.bat）。开机自启是登录文件夹里的快捷方式
-              <code>Startup\ToDoHelperVoice.lnk</code>（删掉它即取消自启）。<br>
-              「检测」走浏览器直连网关，不经过设备 —— 灯亮只代表电脑侧服务在；
-              「一键填写」保存后设备才会真正使用它。「关闭」会让 GPT-SoVITS 与网关
-              一起退出，并清空设备端点；重新启动点「复制启动命令」或重启电脑。</p>
-            </details>
           </div>
         </details>
 
-        <!-- 子块 4：文本转语音（默认展开 —— 高频操作） -->
+        <!-- 子块 4：文本转语音 -->
         <details class="sub" open>
           <summary>文本转语音（设备喇叭播放）</summary>
           <div class="fields">
             <div class="grid2">
-              <label class="field"><span>语气（参考音频决定情绪）</span>
+              <label class="field"><span>语气</span>
                 <select id="voice-tone">
-                  <option value="calm">平稳（默认）</option>
+                  <option value="calm">平稳</option>
                   <option value="tsundere">傲娇</option>
                   <option value="angry">生气</option>
                   <option value="surprised">惊讶</option>
@@ -980,33 +998,66 @@
                   <option value="auto">自动</option>
                 </select></label>
             </div>
-            <label class="field"><span>断句模式（长文本怎么切）</span>
+            <label class="field"><span>断句</span>
               <select id="voice-split">
-                <option value="cut5">按标点（默认）</option>
+                <option value="cut5">按标点</option>
                 <option value="cut3">按中文句号</option>
                 <option value="cut4">按英文句号</option>
                 <option value="cut2">每 50 字一切</option>
                 <option value="cut1">凑四句一切</option>
-                <option value="cut0">不切（整段一次合成）</option>
+                <option value="cut0">不切</option>
               </select></label>
             <div class="add-row">
-              <input type="text" id="voice-speak-text" maxlength="511" placeholder="输入一段话，让设备念出来…" aria-label="要朗读的文本">
-              <button class="btn primary" type="button" id="voice-speak-send">播放</button>
+              <input type="text" id="voice-speak-text" maxlength="511" placeholder="输入文本让设备朗读…" aria-label="要朗读的文本">
+              <button class="btn small primary" type="button" id="voice-speak-send">播放</button>
             </div>
-            <p class="small muted" id="voice-speak-state">语气由参考音频决定（8 种），语言/断句直接透传给 GPT-SoVITS。</p>
+            <p class="small muted" id="voice-speak-state"></p>
           </div>
         </details>
       </div>
     </details>
 
     </div><!-- /col-conf -->
+
+    <!-- 通栏高密度双列「站点动态」Bento 条（桌面端底部通栏，移动端归属 remote tab） -->
+    <section class="card" id="site-card" aria-labelledby="site-title">
+      <div class="card-head site-head">
+        <h2 id="site-title">站点动态</h2>
+        <div class="site-stats" id="site-stats"></div>
+        <span class="rc-state-pill" id="site-src-pill">未同步</span>
+        <span class="spacer"></span>
+        <span class="stamp" id="site-stamp">—</span>
+        <button class="btn small" type="button" id="site-cast-btn">上屏</button>
+        <button class="btn small primary" type="button" id="site-sync-btn">刷新</button>
+        <button class="btn small" type="button" id="site-cfg-toggle" aria-expanded="false" title="站点地址配置">⚙</button>
+      </div>
+      <div class="site-body">
+        <div class="site-hm-col">
+          <div class="site-hm-wrap" id="site-hm-wrap">
+            <div class="site-hm" id="site-hm"></div>
+          </div>
+          <div class="site-hm-foot">
+            <span id="site-hm-detail">点击方格查看日期与等级</span>
+            <span class="site-legend">少 <i></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i> 多</span>
+          </div>
+        </div>
+        <div class="site-blog-col">
+          <div class="counts" id="site-blog-count" style="margin:0 0 5px"></div>
+          <ul class="site-posts" id="site-posts"></ul>
+        </div>
+      </div>
+      <div class="site-cfg" id="site-cfg-box" hidden>
+        <input type="url" id="site-url-input" placeholder="https://blog.example.com" aria-label="个人站点地址">
+        <button class="btn small primary" type="button" id="site-url-save">保存并同步</button>
+      </div>
+    </section>
     </div><!-- /cols -->
 
   </div>
 </div>
 
 <footer>
-  本页由设备内嵌 gzip 压缩提供（<code>GET /</code> · <code>/app</code>），完全离线运行。手机浏览器可「添加到主屏幕」作为极简暗色控制 App 使用。
+  ToDoHelper · 离线控制台
   <noscript>当前浏览器禁用了 JavaScript，页面无法工作。</noscript>
 </footer>
 
@@ -1056,7 +1107,6 @@
           <option value="weekly">每周重复</option>
         </select></label>
       <label class="inline-check"><input type="checkbox" id="ed-done"><span>已完成</span></label>
-      <p class="small muted">保存会用 <code>PUT /api/v1/todos/{id}</code> 整体替换设备上的这一项（标题 / 备注 / 截止 / 完成 / 优先级）。</p>
       <div class="row-actions">
         <button class="btn primary" type="submit" id="ed-save">保存</button>
         <button class="btn" type="button" id="ed-cancel">取消</button>
@@ -1495,72 +1545,73 @@ function loadDevice() {
 }
 
 function renderDevice(err) {
-  var grid = $("device-rows");
-  grid.textContent = "";
-  setText($("dev-stamp"), err ? "读取失败" : (lastDevAt ? "更新于 " + fmtClock(lastDevAt / 1000) : "尚未读取"));
+  var list = $("device-rows");
+  list.textContent = "";
+  setText($("dev-stamp"), err ? "读取失败" : (lastDevAt ? fmtClock(lastDevAt / 1000) : "尚未读取"));
 
   if (!deviceInfo) {
-    grid.append(el("p", "muted small", err ? ("设备信息不可用：" + err.message) : "正在读取设备信息…"));
+    list.append(el("p", "muted small", err ? ("设备信息不可用：" + err.message) : "正在读取设备信息…"));
     return;
   }
 
   var info = deviceInfo;
   var status = deviceStatus;
-  var add = function (label, value, cls) {
-    var cell = el("div", "kv");
-    cell.append(el("span", "k", label), el("span", "v" + (cls ? " " + cls : ""), value));
-    grid.append(cell);
+  var addRow = function (label, value, cls, mono) {
+    var row = el("div", "kv-row");
+    var val = el("span", "v" + (cls ? " " + cls : "") + (mono ? " mono" : ""), value);
+    val.title = value;
+    row.append(el("span", "k", label), val);
+    list.append(row);
   };
 
-  add("设备", info.model || "未知");
-  add("固件", (info.app_name ? info.app_name + " " : "") + (info.version || "未知"));
-  add("ESP-IDF", info.idf || "未知");
-  add("IP 地址", (info.ip && info.ip !== "0.0.0.0") ? info.ip : "未连接",
-      (info.ip && info.ip !== "0.0.0.0") ? "ok" : "warn");
-  add("主机名", (info.hostname ? info.hostname + ".local" : "未知"));
-  add("MAC", info.mac || "未知");
+  /* 1. 设备 / 固件 */
+  var ver = info.version ? ((info.version[0] === "v" ? "" : "v") + info.version) : "未知";
+  var fw = (info.model || "ESP32-S31") + " · " + ver + (info.idf ? (" (IDF " + info.idf + ")") : "");
+  addRow("设备/固件", fw);
 
-  var wifi = WIFI_TEXT[info.wifi_state] || info.wifi_state || "未知";
+  /* 2. 网络 */
+  var ipOk = info.ip && info.ip !== "0.0.0.0";
+  var netVal = ipOk ? info.ip : (WIFI_TEXT[info.wifi_state] || info.wifi_state || "未连接");
   if (status && status.wifi_connected && typeof status.wifi_rssi === "number" && status.wifi_rssi !== 0) {
-    wifi += "（" + status.wifi_rssi + " dBm）";
+    netVal += " · " + status.wifi_rssi + " dBm";
   }
-  add("WiFi", wifi, info.wifi_state === "connected" ? "ok" : "warn");
+  addRow("网络", netVal, (ipOk && info.wifi_state === "connected") ? "ok" : "warn", true);
 
-  var storage = !info.storage_available ? "无可用存储（重启会丢失）"
-              : (info.sd_available ? "SD 卡" : "内置 LittleFS");
-  if (info.storage_root) { storage += " " + info.storage_root; }
-  add("存储介质", storage, info.storage_available ? "" : "err");
-  /* 设备只暴露剩余空间（/api/v1/device/info 没有总容量字段），所以这里不显示百分比。 */
-  add("剩余空间", info.storage_available ? fmtBytes(info.storage_free_bytes) : "—",
-      (!info.storage_available || !info.storage_free_bytes) ? "warn" : "");
-  add("存储可用", info.storage_available ? "是" : "否", info.storage_available ? "ok" : "err");
+  /* 3. 主机 / MAC */
+  var hostMac = (info.hostname ? info.hostname + ".local" : "—") + " · " + (info.mac || "—");
+  addRow("主机/MAC", hostMac, "", true);
+
+  /* 4. 存储 */
+  var stVal = !info.storage_available ? "无可用存储"
+            : ((info.sd_available ? "SD " : "Flash ") + fmtBytes(info.storage_free_bytes));
+  addRow("存储", stVal, info.storage_available ? (!info.storage_free_bytes ? "warn" : "") : "err");
+
+  /* 5. 内存 / 运行 */
+  if (status) {
+    var memVal = "堆 " + fmtBytes(status.free_heap) + " / PSRAM " + fmtBytes(status.free_psram) +
+                 " · " + fmtDuration(status.uptime_s);
+    addRow("内存/运行", memVal);
+  } else {
+    addRow("内存/运行", "状态未取到", "warn");
+  }
+
+  /* 6. 状态 */
+  var stBits = [];
+  stBits.push(status ? (status.time_synced ? "NTP 已同步" : "NTP 未同步") : "时间未知");
+  if (status) { stBits.push("SSE " + (status.sse_clients || 0) + "/3"); }
+  stBits.push(info.auth_enabled ? "已鉴权" : "未鉴权");
+  var stCls = (!status || !status.time_synced || info.auth_enabled) ? "warn" : "ok";
+  addRow("状态", stBits.join(" · "), stCls);
 
   if (status) {
-    add("内存", "堆 " + fmtBytes(status.free_heap) + " / PSRAM " + fmtBytes(status.free_psram));
-    add("运行时长", fmtDuration(status.uptime_s));
-    add("设备时间", status.time_synced ? "已同步（NTP）" : "未同步（到期提醒可能不准）",
-        status.time_synced ? "ok" : "warn");
-    add("推送客户端", (status.sse_clients || 0) + " / 3");
     renderAddress(status);
-  } else {
-    add("运行时长", "未取到（/api/v1/device/status）", "warn");
   }
-  add("鉴权", info.auth_enabled ? "已开启" : "未开启", info.auth_enabled ? "warn" : "ok");
 }
 
-/**
- * 访问地址。
- *
- * 首选 IP 那个：http://<ip> —— 一定能打开。mDNS 的名字（http://xxx.local）
- * 好看，但只在 mDNS 真正能用的机器上解析得了：Windows 默认解析不了
- * （要装 Bonjour），有些路由器还会把组播直接丢掉 —— 实测这台设备
- * 发布出去的 todohelper.local 在 Windows 上就打不开。
- */
 function renderAddress(status) {
   var link = $("dev-addr");
   var note = $("dev-addr-note");
   var ipUrl = (status && status.url_ip) || "";
-  var mdnsUrl = (status && status.url) || "";
 
   if (ipUrl && ipUrl.indexOf("0.0.0.0") < 0) {
     link.textContent = ipUrl;
@@ -1572,16 +1623,11 @@ function renderAddress(status) {
     link.style.display = "none";
   }
 
-  var bits = [];
-  if (mdnsUrl && mdnsUrl !== ipUrl) {
-    bits.push("也可以试 " + mdnsUrl + "（部分 Windows 解析不了 .local）。");
+  if (note) {
+    var s = (status && status.static_ip) ? ("静态 " + status.static_ip) : "";
+    note.textContent = s;
+    note.hidden = !s;
   }
-  if (status && status.static_ip) {
-    bits.push("这个地址已经固定（" + status.static_ip + "），重连也不会变。");
-  } else {
-    bits.push("IP 由 DHCP 分配，重连后可能变；可以在下面把它固定住。");
-  }
-  note.textContent = bits.join(" ");
 }
 
 $("dev-addr-copy").addEventListener("click", function () {
@@ -2259,6 +2305,7 @@ $("banner-retry").addEventListener("click", function () {
   net.delay = 3000;
   loadAll();
   loadDevice();
+  loadSite();
   if (!sseLive()) { sseStart(); }
 });
 
@@ -2370,6 +2417,9 @@ $("token-save").addEventListener("click", function () {
   toast(token ? "已保存令牌，正在重连" : "已清除令牌", "ok");
   loadDevice();
   loadAll();
+  loadControl();
+  loadFocus();
+  loadSite();
   sseStart();
 });
 $("token-clear").addEventListener("click", function () {
@@ -3675,6 +3725,7 @@ document.addEventListener("visibilitychange", function () {
   if (document.hidden) { return; }
   loadAll();
   loadDevice();
+  loadSite();
   if ($("wordbook") && $("wordbook").open) { loadWordbook(); }
   if (!sse.live) { sseStart(); }
 });
@@ -3693,7 +3744,8 @@ window.addEventListener("online", function () { loadAll(); loadDevice(); });
 var RC_PAGE_NAME = {
   splash: "启动中", home: "首页", wifi: "WiFi", todo: "待办",
   todo_detail: "待办详情", weather: "天气", calendar: "日历",
-  word: "单词", ai: "AI 对话", settings: "设置", idle: "待机中", focus: "番茄专注"
+  word: "单词", ai: "AI 对话", settings: "设置", idle: "待机中", focus: "番茄专注",
+  site: "站点动态"
 };
 var rcState = { page: "home", brightness: 100, idle: false, night_enabled: false, night_bright: 20 };
 var fcState = { state: "idle", phase: "work", remaining_sec: 1500, today_sessions: 0, today_minutes: 0, label: "专注时光" };
@@ -3884,15 +3936,285 @@ if ($("rc-exprs")) {
   if (location.pathname === "/app" || location.hash === "#remote") { setTab("remote"); }
 })();
 
+/* ========================================================================
+   13.6 站点动态（博客 & GitHub 热力图）
+   ======================================================================== */
+
+var siteData = null;
+var siteUnsupported = false;
+var siteSelectedIdx = -1;
+var siteSyncUnlockAt = 0;
+
+function parseIsoUtcMs(ymd) {
+  if (!ymd || typeof ymd !== "string") { return NaN; }
+  var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(ymd.trim());
+  if (!m) { return NaN; }
+  return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+}
+
+function fmtUtcYmd(ms) {
+  var d = new Date(ms);
+  return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+}
+
+function safeHttpUrl(raw) {
+  if (!raw || typeof raw !== "string") { return ""; }
+  var trimmed = raw.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+}
+
+function renderSite() {
+  var pill = $("site-src-pill");
+  var stamp = $("site-stamp");
+  var stats = $("site-stats");
+  var hm = $("site-hm");
+  var detail = $("site-hm-detail");
+  var blogCnt = $("site-blog-count");
+  var postsEl = $("site-posts");
+  var urlIn = $("site-url-input");
+  if (!hm || !stats || !postsEl) { return; }
+
+  stats.textContent = "";
+  hm.textContent = "";
+  postsEl.textContent = "";
+
+  if (siteUnsupported) {
+    if (pill) { pill.textContent = "不支持"; pill.className = "rc-state-pill"; }
+    if (stamp) { setText(stamp, "当前固件不支持"); }
+    if (detail) { setText(detail, "请升级设备固件后使用站点动态功能"); }
+    if (blogCnt) { setText(blogCnt, ""); }
+    return;
+  }
+
+  if (!siteData) {
+    if (pill) { pill.textContent = "读取中…"; pill.className = "rc-state-pill"; }
+    if (stamp) { setText(stamp, "—"); }
+    if (detail) { setText(detail, "点击方格查看日期与等级"); }
+    if (blogCnt) { setText(blogCnt, ""); }
+    return;
+  }
+
+  if (urlIn && document.activeElement !== urlIn && siteData.site_url) {
+    urlIn.value = siteData.site_url;
+  }
+
+  var gh = siteData.github || {};
+  var blog = siteData.blog || {};
+
+  if (pill) {
+    if (siteData.refreshing) {
+      pill.textContent = "同步中…";
+      pill.className = "rc-state-pill idle";
+    } else if (blog.valid) {
+      pill.textContent = blog.from_rss_fallback ? "RSS" : "JSON";
+      pill.className = "rc-state-pill";
+    } else if (gh.valid) {
+      pill.textContent = "GitHub";
+      pill.className = "rc-state-pill";
+    } else {
+      pill.textContent = "未同步";
+      pill.className = "rc-state-pill";
+    }
+  }
+  if (stamp) {
+    setText(stamp, siteData.update_ts ? fmtRelative(siteData.update_ts) : "尚未同步");
+  }
+
+  if (gh.valid) {
+    var addStat = function (txt) { stats.append(el("span", "chip", txt)); };
+    addStat("@" + (gh.username || "GitHub"));
+    addStat((gh.total || 0) + " 提交");
+    addStat("连更 " + (gh.streak_current || 0));
+    addStat("最长 " + (gh.streak_longest || 0));
+    addStat("活跃 " + (gh.active_days || 0));
+    addStat("今日 " + (gh.today_count || 0));
+  } else {
+    stats.append(el("span", "chip", "未同步"));
+  }
+
+  var levels = Array.isArray(gh.levels) ? gh.levels : [];
+  var toMs = parseIsoUtcMs(gh.to);
+  if (!isFinite(toMs) && isFinite(parseIsoUtcMs(gh.from)) && levels.length > 0) {
+    toMs = parseIsoUtcMs(gh.from) + (levels.length - 1) * 86400000;
+  }
+  if (gh.valid && levels.length > 0 && isFinite(toMs)) {
+    var lastIdx = levels.length - 1;
+    var lastWday = new Date(toMs).getUTCDay();
+    var lastPos = 51 * 7 + lastWday;
+    if (siteSelectedIdx < 0 || siteSelectedIdx > lastIdx) {
+      siteSelectedIdx = lastIdx;
+    }
+
+    var selText = "点击方格查看日期与等级";
+    for (var col = 0; col < 52; col++) {
+      for (var row = 0; row < 7; row++) {
+        var pos = col * 7 + row;
+        var delta = lastPos - pos;
+        var idx = lastIdx - delta;
+        var cell = document.createElement("button");
+        cell.type = "button";
+        if (idx >= 0 && idx < levels.length) {
+          var lvl = Math.max(0, Math.min(4, Number(levels[idx]) || 0));
+          var dStr = fmtUtcYmd(toMs - delta * 86400000);
+          var tip = dStr + " · 等级 " + lvl;
+          cell.className = "site-cell" + (lvl ? (" l" + lvl) : "") + (idx === siteSelectedIdx ? " sel" : "");
+          cell.title = tip;
+          cell.setAttribute("aria-label", tip);
+          if (idx === siteSelectedIdx) { selText = tip; }
+          (function (pickedIdx, pickedTip) {
+            cell.addEventListener("click", function () {
+              siteSelectedIdx = pickedIdx;
+              renderSite();
+              if ($("site-hm-detail")) { setText($("site-hm-detail"), pickedTip); }
+            });
+          })(idx, tip);
+        } else {
+          cell.className = "site-cell empty";
+          cell.disabled = true;
+        }
+        hm.append(cell);
+      }
+    }
+    if (detail) { setText(detail, selText); }
+    var wrap = $("site-hm-wrap");
+    if (wrap && !wrap.dataset.scrolled) {
+      wrap.scrollLeft = wrap.scrollWidth;
+      wrap.dataset.scrolled = "1";
+    }
+  } else {
+    for (var i = 0; i < 52 * 7; i++) {
+      var sk = document.createElement("span");
+      sk.className = "site-cell empty";
+      hm.append(sk);
+    }
+    if (detail) { setText(detail, "暂无热力图数据"); }
+  }
+
+  var posts = Array.isArray(blog.posts) ? blog.posts : [];
+  if (blogCnt) {
+    setText(blogCnt, blog.valid ? ("博客文章 · 共 " + (blog.total_posts || posts.length) + " 篇") : "暂无博客文章");
+  }
+  for (var p = 0; p < posts.length; p++) {
+    var post = posts[p] || {};
+    var li = el("li", "site-post" + (post.description ? " has-desc" : ""));
+    var row = el("div", "site-post-row");
+    var cat = post.category || "文章";
+    var catCls = cat.indexOf("生活") >= 0 ? "site-life" : "site-tech";
+    row.append(el("span", "chip " + catCls, cat));
+    if (post.pinned) { row.append(el("span", "chip site-pin", "置顶")); }
+
+    var safeUrl = safeHttpUrl(post.url);
+    var titleEl;
+    if (safeUrl) {
+      titleEl = el("a", "site-post-title", post.title || "(无标题)");
+      titleEl.href = safeUrl;
+      titleEl.target = "_blank";
+      titleEl.rel = "noopener noreferrer";
+    } else {
+      titleEl = el("span", "site-post-title", post.title || "(无标题)");
+    }
+    if (post.description) { titleEl.title = post.description; }
+    row.append(titleEl);
+    if (post.date) { row.append(el("span", "site-post-date", post.date)); }
+    li.append(row);
+
+    if (post.description) {
+      var descEl = el("div", "site-post-desc", post.description);
+      descEl.hidden = true;
+      li.append(descEl);
+      (function (d) {
+        li.addEventListener("click", function (ev) {
+          if (ev.target && ev.target.closest && ev.target.closest("a")) { return; }
+          d.hidden = !d.hidden;
+        });
+      })(descEl);
+    }
+    postsEl.append(li);
+  }
+}
+
+async function loadSite() {
+  try {
+    var data = await api("/api/v1/site/summary", { timeoutMs: 8000 });
+    siteUnsupported = false;
+    siteData = data || null;
+    renderSite();
+  } catch (err) {
+    if (err && (err.status === 404 || err.kind === "notimpl")) {
+      siteUnsupported = true;
+      renderSite();
+    }
+  }
+}
+
+if ($("site-cfg-toggle") && $("site-cfg-box")) {
+  $("site-cfg-toggle").addEventListener("click", function () {
+    var box = $("site-cfg-box");
+    box.hidden = !box.hidden;
+    this.setAttribute("aria-expanded", box.hidden ? "false" : "true");
+  });
+}
+if ($("site-cast-btn")) {
+  $("site-cast-btn").addEventListener("click", function () {
+    postControl({ page: "site" }, "桌面已切至站点动态");
+  });
+}
+if ($("site-sync-btn")) {
+  $("site-sync-btn").addEventListener("click", async function () {
+    var btn = $("site-sync-btn");
+    if (Date.now() < siteSyncUnlockAt) { return; }
+    siteSyncUnlockAt = Date.now() + 2500;
+    btn.disabled = true;
+    btn.textContent = "同步中…";
+    try {
+      await api("/api/v1/site/refresh", { method: "POST", body: "{}" });
+      toast("已调度站点同步", "ok");
+    } catch (err) {
+      reportError(err, "站点同步");
+    }
+    setTimeout(function () {
+      btn.disabled = false;
+      btn.textContent = "刷新";
+      loadSite();
+    }, 2500);
+  });
+}
+if ($("site-url-save")) {
+  $("site-url-save").addEventListener("click", async function () {
+    var input = $("site-url-input");
+    var val = input ? input.value.trim() : "";
+    if (!/^https?:\/\//i.test(val)) {
+      toast("站点地址需以 http:// 或 https:// 开头", "warn");
+      return;
+    }
+    var btn = $("site-url-save");
+    btn.disabled = true;
+    try {
+      await api("/api/v1/site/config", {
+        method: "PUT",
+        body: JSON.stringify({ site_url: val })
+      });
+      toast("站点地址已保存，正在同步…", "ok");
+      setTimeout(function () { loadSite(); }, 2500);
+    } catch (err) {
+      reportError(err, "保存站点地址");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 /* 首屏：先渲染“正在读取…”，再取数据，最后连推送。
    墨墨面板是折叠的，等用户展开或点刷新时再问设备，避免首屏多占一个 socket。 */
 renderList();
 renderControl();
 renderFocus();
+renderSite();
 loadAll();
 loadDevice();
 loadControl();
 loadFocus();
+loadSite();
 sseStart();
 </script>
 </body>

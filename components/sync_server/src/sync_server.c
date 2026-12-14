@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "mdns.h"
 
+#include "idle_face.h"
 #include "storage_manager.h"
 #include "th_bsp.h"
 #include "ui_core.h"
@@ -725,6 +726,7 @@ static const char *page_id_to_name(ui_page_id_t id)
     case UI_PAGE_SETTINGS:    return "settings";
     case UI_PAGE_IDLE_FACE:   return "idle";
     case UI_PAGE_FOCUS:       return "focus";
+    case UI_PAGE_SITE:        return "site";
     default:                  return "unknown";
     }
 }
@@ -754,6 +756,8 @@ static bool page_name_to_id(const char *name, ui_page_id_t *out)
         *out = UI_PAGE_IDLE_FACE;
     } else if (strcmp(name, "focus") == 0 || strcmp(name, "pomodoro") == 0) {
         *out = UI_PAGE_FOCUS;
+    } else if (strcmp(name, "site") == 0 || strcmp(name, "blog") == 0) {
+        *out = UI_PAGE_SITE;
     } else {
         return false;
     }
@@ -787,17 +791,31 @@ static esp_err_t reply_control_state(httpd_req_t *req, ui_page_id_t page, bool i
     const int32_t night_start = sys_config_get_i32_or(SYS_KEY_NIGHT_START, 23);
     const int32_t night_end = sys_config_get_i32_or(SYS_KEY_NIGHT_END, 7);
     const int32_t night_brt = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+    const int32_t idle_style = sys_config_get_i32_or(SYS_KEY_IDLE_STYLE, 0);
+    const int32_t idle_theme = sys_config_get_i32_or(SYS_KEY_IDLE_THEME, 0);
+    const int32_t idle_info = sys_config_get_i32_or(SYS_KEY_IDLE_INFO, 1);
+    const bool idle_touch = sys_config_get_bool_or(SYS_KEY_IDLE_TOUCH, true);
+    const int32_t idle_mood = sys_config_get_i32_or(SYS_KEY_IDLE_MOOD, 1);
+    const bool idle_voice = sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true);
+    const bool idle_hide_time = sys_config_get_bool_or(SYS_KEY_IDLE_HIDE_TIME, false);
 
-    char json[288];
+    char json[512];
     snprintf(json, sizeof(json),
              "{\"page\":\"%s\",\"page_id\":%d,\"brightness\":%u,\"idle\":%s,"
              "\"idle_timeout\":%ld,\"idle_bright\":%ld,"
              "\"night_enabled\":%s,\"night_start\":%ld,\"night_end\":%ld,"
-             "\"night_bright\":%ld,\"night_quiet\":%s}",
+             "\"night_bright\":%ld,\"night_quiet\":%s,"
+             "\"idle_style\":%ld,\"idle_theme\":%ld,\"idle_info\":%ld,"
+             "\"idle_touch\":%s,\"idle_mood\":%ld,\"idle_voice\":%s,"
+             "\"idle_hide_time\":%s}",
              page_id_to_name(page), (int)page, (unsigned)brightness,
              idle ? "true" : "false", (long)idle_timeout, (long)idle_bright,
              night_en ? "true" : "false", (long)night_start, (long)night_end,
-             (long)night_brt, ui_night_mode_is_quiet() ? "true" : "false");
+             (long)night_brt, ui_night_mode_is_quiet() ? "true" : "false",
+             (long)idle_style, (long)idle_theme, (long)idle_info,
+             idle_touch ? "true" : "false", (long)idle_mood,
+             idle_voice ? "true" : "false",
+             idle_hide_time ? "true" : "false");
     return http_reply_ok(req, json);
 }
 
@@ -893,6 +911,47 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
             val = 100;
         }
         (void)sys_config_set_i32(SYS_KEY_IDLE_BRIGHT, val);
+    }
+
+    /* 2.5 Idle face style, theme, info layer, touch, mood & in-place voice. */
+    bool idle_cfg_changed = false;
+    const cJSON *j_istyle = cJSON_GetObjectItemCaseSensitive(root, "idle_style");
+    if (cJSON_IsNumber(j_istyle) && j_istyle->valueint >= 0 && j_istyle->valueint <= 3) {
+        (void)sys_config_set_i32(SYS_KEY_IDLE_STYLE, j_istyle->valueint);
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_itheme = cJSON_GetObjectItemCaseSensitive(root, "idle_theme");
+    if (cJSON_IsNumber(j_itheme) && j_itheme->valueint >= 0 && j_itheme->valueint <= 4) {
+        (void)sys_config_set_i32(SYS_KEY_IDLE_THEME, j_itheme->valueint);
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_iinfo = cJSON_GetObjectItemCaseSensitive(root, "idle_info");
+    if (cJSON_IsNumber(j_iinfo) && j_iinfo->valueint >= 0 && j_iinfo->valueint <= 2) {
+        (void)sys_config_set_i32(SYS_KEY_IDLE_INFO, j_iinfo->valueint);
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_itouch = cJSON_GetObjectItemCaseSensitive(root, "idle_touch");
+    if (cJSON_IsBool(j_itouch)) {
+        (void)sys_config_set_bool(SYS_KEY_IDLE_TOUCH, cJSON_IsTrue(j_itouch));
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_imood = cJSON_GetObjectItemCaseSensitive(root, "idle_mood");
+    if (cJSON_IsNumber(j_imood) && j_imood->valueint >= 0 && j_imood->valueint <= 2) {
+        (void)sys_config_set_i32(SYS_KEY_IDLE_MOOD, j_imood->valueint);
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_ivoice = cJSON_GetObjectItemCaseSensitive(root, "idle_voice");
+    if (cJSON_IsBool(j_ivoice)) {
+        (void)sys_config_set_bool(SYS_KEY_IDLE_VOICE, cJSON_IsTrue(j_ivoice));
+        idle_cfg_changed = true;
+    }
+    const cJSON *j_ihidetime = cJSON_GetObjectItemCaseSensitive(root, "idle_hide_time");
+    if (cJSON_IsBool(j_ihidetime)) {
+        (void)sys_config_set_bool(SYS_KEY_IDLE_HIDE_TIME, cJSON_IsTrue(j_ihidetime));
+        idle_cfg_changed = true;
+    }
+    if (idle_cfg_changed) {
+        idle_face_reload_config();
     }
 
     /* 3. Explicit standby toggle. */

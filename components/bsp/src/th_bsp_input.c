@@ -24,6 +24,7 @@ static int s_button_count;
 
 static volatile uint32_t s_last_activity_ms;
 static bool s_idle;
+static bool s_touch_wake_enabled = true;
 static uint32_t s_idle_timeout_ms = TH_BSP_IDLE_TIMEOUT_DEFAULT_S * 1000;
 /** Runs inside the LVGL task, see idle_timer_cb(). */
 static lv_timer_t *s_idle_timer;
@@ -156,10 +157,22 @@ static void idle_timer_cb(lv_timer_t *timer)
      * the render task happened to be busy.
      */
     if (s_idle_timeout_ms > 0 && lv_display_get_inactive_time(NULL) < s_idle_timeout_ms) {
-        th_bsp_report_activity();
+        if (!s_idle || s_touch_wake_enabled) {
+            th_bsp_report_activity();
+        }
     }
 
     th_bsp_poll_idle();
+}
+
+void th_bsp_idle_set_touch_wake(bool enabled)
+{
+    s_touch_wake_enabled = enabled;
+}
+
+bool th_bsp_idle_get_touch_wake(void)
+{
+    return s_touch_wake_enabled;
 }
 
 esp_err_t th_bsp_idle_init(void)

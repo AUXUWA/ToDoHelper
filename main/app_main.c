@@ -45,6 +45,7 @@
 #include "wifi_manager.h"
 #include "voice_service.h"
 #include "word_service.h"
+#include "site_service.h"
 
 static const char *TAG = "app";
 
@@ -88,6 +89,7 @@ static const app_module_t s_modules[] = {
     { .name = "weather_service",  .init = weather_service_init, .optional = true,  .after_ui = true },
     { .name = "calendar_service", .init = calendar_service_init, .optional = true, .after_ui = true },
     { .name = "word_service",     .init = word_service_init, .optional = true,  .after_ui = true },
+    { .name = "site_service",     .init = site_service_init, .optional = true,  .after_ui = true },
     { .name = "sync_server",      .init = sync_server_init, .optional = true,  .after_ui = true },
     { .name = "cloud_relay",      .init = cloud_relay_init, .optional = true,  .after_ui = true },
     { .name = "idle_face",        .init = idle_face_init, .optional = true,  .after_ui = true },

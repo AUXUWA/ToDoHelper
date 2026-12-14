@@ -18,6 +18,7 @@ idf_component_register(
         calendar_service
         weather_service
         word_service
+        site_service
         sync_server
         cloud_relay
         idle_face

@@ -6,6 +6,7 @@ idf_component_register(
         http_router
         bsp
         ui_core
+        idle_face
         cjson
         wifi_manager
         storage_manager

@@ -3,7 +3,7 @@
 本仓库（**ToDoHelper**）面向 AI 与开发者的工作手册：当前架构、构建与烧录命令、必须保留的补丁与约束、工程红线及排错速查。
 
 > 优先级：**代码实际行为 > 本文件 > `docs/` 设计文档**。
-> 当前版本见根目录 `version.txt`（`2.3.0`），变更历史见 `CHANGELOG.md`，接口细节见 `docs/API.md`。
+> 当前版本见根目录 `version.txt`（`2.4.0`），变更历史见 `CHANGELOG.md`，接口细节见 `docs/API.md`。
 
 ---
 
@@ -13,7 +13,7 @@
 - **框架**：ESP-IDF **v6.1.0** + LVGL **9.5.0** + `espressif__esp_lvgl_adapter` **0.5.3**（已打本地补丁，见 §4）。
 - **外部 BSP**：`..\common_components\esp32_s31_korvo`（**只读，禁止修改**；覆盖配置需抢先调用 `esp_lv_adapter_init()`）。
 - **核心能力**：
-  - 暗黑画廊 Bento UI（首页 / 双栏待办常显看板 / 天气 / 双栏日历 / 番茄专注 / 单词 SSP-MMC / AI 对话 / 双栏设置中心 / 待机程序化小眼睛）。
+  - 暗黑画廊 Bento UI（首页 / 双栏待办常显看板 / 天气 / 双栏日历 / 番茄专注 / 单词 SSP-MMC / AI 对话 / 左右滑双页站点动态（博客 & GitHub 热力图）/ 双栏设置中心 / 可定制待机程序化小眼睛）。
   - 顶部状态栏含 Wi-Fi、存储、系统遥测（内部 RAM / CPU / FPS）、居中时钟、天气与同步状态。
   - 局域网 HTTP + mDNS（`todohelper.local`）+ SSE 推送 + 内嵌 Web 控制台 + 公网 WSS 中转（`cloud_relay`）+ `mobile_app/` 配套移动端。
   - AI 对话（DeepSeek，支持 `deepseek-chat` Function Calling 控制待办/番茄钟/设备/生词本）。
@@ -27,7 +27,7 @@
 ```text
 L5  ai_service, voice_service, cloud_relay
 L4  sync_server, idle_face, ui_pages, ota_service, debug_shell
-L3  wifi_manager, todo_manager, focus_service, weather_service, calendar_service, word_service
+L3  wifi_manager, todo_manager, focus_service, weather_service, calendar_service, word_service, site_service
 L2  ui_assets, ui_core
 L1  http_router, storage_manager, bsp
 L0  sys_utils
@@ -108,7 +108,7 @@ bash tools/dsh.sh page settings
 
 | 分区 | 偏移 | 大小 | 说明 |
 |---|---|---|---|
-| `ota_0` / `ota_1` | `0x20000` / `0x400000` | `0x3E0000` / `0x410000` | 双 OTA 槽位，app 上限受较小槽位 **3.875 MB** 约束（当前 ~3.77 MB，余量 ~3%） |
+| `ota_0` / `ota_1` | `0x20000` / `0x400000` | `0x3E0000` / `0x410000` | 双 OTA 槽位，app 上限受较小槽位 **3.875 MB** 约束（当前 ~3.33 MB，余量 ~14%） |
 | `storage` | `0x810000` | `0x200000` (2 MB) | 片内 LittleFS（无 SD 卡时的回退存储） |
 | `model` | `0xA10000` | `0x400000` (4 MB) | `esp-sr` 唤醒模型分区（`srmodels.bin`） |
 | `assets` | `0xE10000` | `0x1F0000` (~1.9 MB) | `esp_mmap_assets` 打包的 PNG 图标 + 零拷贝 mmap 中文字体 `ui_cjk.ttf` |

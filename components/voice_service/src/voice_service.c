@@ -23,6 +23,7 @@
 
 #include "bsp/esp32_s31_korvo.h"
 #include "http_router.h"
+#include "idle_face.h"
 #include "storage_manager.h"
 #include "th_bsp.h"
 #include "voice_wake.h"
@@ -520,6 +521,7 @@ static void record_task(void *arg)
     size_t silence_samples = 0;
     bool heard_speech = false;
 
+    int64_t last_rms_us = 0;
     while (!s_stop_requested && produced < VOICE_MAX_SAMPLES) {
         /* Hard wall-clock bound (see the deadline comment above). */
         if (esp_timer_get_time() >= deadline_us) {
@@ -567,6 +569,21 @@ static void record_task(void *arg)
             continue;
         }
         consecutive_read_errors = 0;
+
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_rms_us >= 45000) {
+            last_rms_us = now_us;
+            uint32_t abs_sum = 0;
+            const size_t n_samp = sizeof(chunk) / sizeof(int16_t);
+            for (size_t k = 0; k < n_samp; k += 2) {
+                int32_t v = chunk[k];
+                abs_sum += (uint32_t)(v < 0 ? -v : v);
+            }
+            const uint32_t avg = abs_sum / (uint32_t)(n_samp / 2);
+            uint32_t lvl = (avg * 100u) / 6000u;
+            if (lvl > 100u) lvl = 100u;
+            idle_face_set_audio_level((uint8_t)lvl);
+        }
 
         const size_t samples = sizeof(chunk) / sizeof(int16_t);
         for (size_t i = 0; i + 1 < samples; i += VOICE_CODEC_CHANNELS) {
@@ -616,6 +633,7 @@ static void record_task(void *arg)
     s_pcm_ms = (uint32_t)((produced * 1000) / VOICE_SAMPLE_RATE);
     s_pcm_peak = peak;
     s_recording = false;
+    idle_face_set_audio_level(0);
 
     voice_recording_t info = {
         .samples = s_pcm,
@@ -773,8 +791,22 @@ static esp_err_t play_mono_pcm(const int16_t *mono, size_t count)
     (void)esp_codec_dev_set_out_vol(spk, 70);
 
     size_t done = 0;
+    int64_t last_rms_us = 0;
     while (done < count && s_playing) {
         const size_t chunk = (count - done > 256) ? 256 : (count - done);
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_rms_us >= 45000 && chunk > 0) {
+            last_rms_us = now_us;
+            uint32_t abs_sum = 0;
+            for (size_t k = 0; k < chunk; k++) {
+                int32_t v = mono[done + k];
+                abs_sum += (uint32_t)(v < 0 ? -v : v);
+            }
+            const uint32_t avg = abs_sum / (uint32_t)chunk;
+            uint32_t lvl = (avg * 100u) / 8000u;
+            if (lvl > 100u) lvl = 100u;
+            idle_face_set_audio_level((uint8_t)lvl);
+        }
         const size_t out = expand_to_codec(&mono[done], chunk, s_play_buf, VOICE_PLAY_CHUNK);
         if (out > 0 && esp_codec_dev_write(spk, s_play_buf, out * sizeof(int16_t)) != ESP_OK) {
             break;
@@ -783,6 +815,7 @@ static esp_err_t play_mono_pcm(const int16_t *mono, size_t count)
     }
 
     esp_codec_dev_close(spk);
+    idle_face_set_audio_level(0);
     if (s_codec_lock != NULL) {
         xSemaphoreGive(s_codec_lock);
     }

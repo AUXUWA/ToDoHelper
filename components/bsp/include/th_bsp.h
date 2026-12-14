@@ -115,6 +115,18 @@ bool th_bsp_is_idle(void);
 /** @brief Re-evaluate the idle flag; posts SYS_EVENT_IDLE_TIMEOUT on entry. */
 void th_bsp_poll_idle(void);
 
+/**
+ * @brief Control whether touch activity automatically wakes from idle.
+ *
+ * When false and the device is in idle, LVGL touch events no longer trigger
+ * th_bsp_report_activity() so interactive standby gestures can run.
+ * Always restore to true when leaving the idle screen.
+ */
+void th_bsp_idle_set_touch_wake(bool enabled);
+
+/** @brief Current touch-wake enable flag (default true). */
+bool th_bsp_idle_get_touch_wake(void);
+
 /* ---- Status LED -------------------------------------------------------- */
 
 /**

@@ -778,27 +778,44 @@ esp_err_t ui_nav_push(ui_page_id_t id)
     if (id >= UI_PAGE_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_nav_depth < UI_NAV_STACK_MAX) {
-        s_nav[s_nav_depth++] = s_current;
+    ui_page_id_t origin = s_current;
+    if (origin == UI_PAGE_IDLE_FACE || origin == UI_PAGE_SPLASH || origin >= UI_PAGE_MAX) {
+        origin = (s_page_before_idle < UI_PAGE_MAX &&
+                  s_page_before_idle != UI_PAGE_IDLE_FACE &&
+                  s_page_before_idle != UI_PAGE_SPLASH &&
+                  s_page_before_idle != id)
+                     ? s_page_before_idle
+                     : UI_PAGE_HOME;
+    }
+    if (origin != id && s_nav_depth < UI_NAV_STACK_MAX) {
+        if (s_nav_depth == 0 || s_nav[s_nav_depth - 1] != origin) {
+            s_nav[s_nav_depth++] = origin;
+        }
     }
     return ui_page_switch(id);
 }
 
 esp_err_t ui_nav_back(void)
 {
-    if (s_nav_depth == 0) {
-        return ESP_ERR_NOT_FOUND;
+    while (s_nav_depth > 0) {
+        const ui_page_id_t target = s_nav[--s_nav_depth];
+        if (target < UI_PAGE_MAX && target != UI_PAGE_IDLE_FACE &&
+            target != UI_PAGE_SPLASH && target != s_current) {
+            return ui_page_switch(target);
+        }
     }
-    const ui_page_id_t target = s_nav[--s_nav_depth];
-    if (target >= UI_PAGE_MAX) {
-        return ESP_ERR_INVALID_STATE;
+    if (s_current != UI_PAGE_HOME && s_current != UI_PAGE_SPLASH &&
+        s_current != UI_PAGE_IDLE_FACE && s_current < UI_PAGE_MAX) {
+        return ui_page_switch(UI_PAGE_HOME);
     }
-    return ui_page_switch(target);
+    return ESP_ERR_NOT_FOUND;
 }
 
 bool ui_nav_can_back(void)
 {
-    return s_nav_depth > 0;
+    return s_nav_depth > 0 ||
+           (s_current != UI_PAGE_HOME && s_current != UI_PAGE_SPLASH &&
+            s_current != UI_PAGE_IDLE_FACE && s_current < UI_PAGE_MAX);
 }
 
 esp_err_t ui_core_set_page_change_hook(ui_page_change_fn_t fn)

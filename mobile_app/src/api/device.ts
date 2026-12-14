@@ -57,6 +57,7 @@ export type DevicePage =
   | 'ai'
   | 'wifi'
   | 'settings'
+  | 'site'
   | 'idle';
 
 export type FaceExpression =
@@ -203,6 +204,50 @@ export interface WifiStatus {
   rssi: number;
   mac: string;
   hostname: string;
+}
+
+export interface SiteGithubData {
+  valid: boolean;
+  username: string;
+  generated_at: string;
+  from: string;
+  to: string;
+  total: number;
+  today_count: number;
+  streak_current: number;
+  streak_longest: number;
+  active_days: number;
+  day_count: number;
+  update_ts: number;
+  levels: number[];
+}
+
+export interface SiteBlogPost {
+  slug: string;
+  title: string;
+  description: string;
+  category: string;
+  date: string;
+  url: string;
+  pinned: boolean;
+}
+
+export interface SiteBlogData {
+  valid: boolean;
+  site_title: string;
+  total_posts: number;
+  from_rss_fallback: boolean;
+  update_ts: number;
+  posts: SiteBlogPost[];
+}
+
+export interface SiteSummary {
+  site_url: string;
+  refreshing: boolean;
+  version: number;
+  update_ts: number;
+  github: SiteGithubData;
+  blog: SiteBlogData;
 }
 
 export class ApiError extends Error {
@@ -744,6 +789,23 @@ class DeviceClient {
     return this.request<unknown>('/api/v1/wifi/connect', {
       method: 'POST',
       body: { ssid, password },
+    });
+  }
+
+  /* ---- Personal Site / Blog + GitHub ---- */
+  getSiteSummary() {
+    return this.request<SiteSummary>('/api/v1/site/summary');
+  }
+  refreshSite() {
+    return this.request<{ scheduled?: boolean }>('/api/v1/site/refresh', {
+      method: 'POST',
+      body: {},
+    });
+  }
+  setSiteConfig(siteUrl: string) {
+    return this.request<{ site_url: string }>('/api/v1/site/config', {
+      method: 'PUT',
+      body: { site_url: siteUrl },
     });
   }
 

@@ -13,8 +13,8 @@
  *     - Left column (312 px): Hero Clock card (148 px) + Weather card (76 px)
  *     - Right column (448 px): Today Todo Bento card (236 px, up to 3 items)
  *   Row 2 (164 px):
- *     - Three Bento feature cards (204 px each): AI Chat / Words / Calendar
- *     - Right utility stack (124 px): WiFi (76 px) + Settings (76 px)
+ *     - Four Bento feature cards (152 px each): AI Chat / Words / Calendar / Site
+ *     - Right utility stack (116 px): WiFi (76 px) + Settings (76 px)
  *
  * Every dynamic label/colour/visibility is dirty-checked and gated by a cheap
  * fingerprint so 1 Hz ticks repaint zero pixels while idle (AGENT.md 9.0.1.1).
@@ -29,6 +29,7 @@
 
 #include "ai_service.h"
 #include "focus_service.h"
+#include "site_service.h"
 #include "todo_manager.h"
 #include "word_service.h"
 
@@ -42,8 +43,8 @@ static const char *TAG = "page_home";
 #define BENTO_CLOCK_H           148
 #define BENTO_WEATHER_H         76
 #define BENTO_TODAY_W           448
-#define BENTO_FEAT_W            204
-#define BENTO_UTIL_W            124
+#define BENTO_FEAT_W            152
+#define BENTO_UTIL_W            116
 #define BENTO_UTIL_CARD_H       76
 
 #define HOME_TODAY_MAX_ITEMS    3
@@ -84,6 +85,7 @@ typedef struct {
 static home_bento_card_t s_ai_card;
 static home_bento_card_t s_word_card;
 static home_bento_card_t s_cal_card;
+static home_bento_card_t s_site_card;
 
 /* Utility WiFi live indicator */
 static lv_obj_t *s_wifi_tile_icon;
@@ -125,6 +127,10 @@ static uint32_t s_cal_version;
 static int s_cal_day = -1;
 static bool s_cal_synced;
 static bool s_cal_valid;
+
+/* Site card fingerprint */
+static uint32_t s_site_version;
+static bool s_site_rendered;
 
 /* Clock / weather / WiFi early-exit gate */
 static bool s_gate_valid;
@@ -566,6 +572,65 @@ static void cal_card_render(const sys_status_t *st, bool force, home_todo_snap_t
     label_set_text_cached(s_cal_card.sub, sub_text);
 }
 
+static void site_card_render(bool force)
+{
+    const uint32_t version = site_data_version();
+    if (!force && s_site_rendered && version == s_site_version) {
+        return;
+    }
+    s_site_rendered = true;
+    s_site_version = version;
+
+    site_summary_t sum;
+    (void)site_get_summary(&sum);
+
+    const bool has_any = sum.gh_valid || sum.blog_valid;
+    bg_set_color_cached(s_site_card.dot, has_any ? UI_COLOR_SUCCESS : UI_COLOR_TEXT_MUTED);
+
+    char main_text[40];
+    char sub_text[96];
+
+    if (sum.gh_valid) {
+        snprintf(main_text, sizeof(main_text), "%lu 提交", (unsigned long)sum.gh_total);
+    } else {
+        snprintf(main_text, sizeof(main_text), "博客 · GitHub");
+    }
+
+    if (sum.gh_valid && sum.blog_valid) {
+        if (sum.gh_streak_current > 0) {
+            snprintf(sub_text, sizeof(sub_text), "连更 %u 天 · %u 篇博客",
+                     (unsigned)sum.gh_streak_current, (unsigned)sum.blog_total);
+        } else {
+            snprintf(sub_text, sizeof(sub_text), "活跃 %u 天 · %u 篇博客",
+                     (unsigned)sum.gh_active_days, (unsigned)sum.blog_total);
+        }
+    } else if (sum.gh_valid) {
+        if (sum.gh_streak_current > 0) {
+            snprintf(sub_text, sizeof(sub_text), "连更 %u 天 · 今日 %u",
+                     (unsigned)sum.gh_streak_current, (unsigned)sum.gh_today);
+        } else {
+            snprintf(sub_text, sizeof(sub_text), "活跃 %u 天 · 今日 %u",
+                     (unsigned)sum.gh_active_days, (unsigned)sum.gh_today);
+        }
+    } else if (sum.blog_valid && sum.latest_title[0] != '\0') {
+        strlcpy(sub_text, sum.latest_title, sizeof(sub_text));
+    } else {
+        snprintf(sub_text, sizeof(sub_text), "博客与热力图");
+    }
+
+    label_set_text_cached(s_site_card.main, main_text);
+    label_set_color_cached(s_site_card.main, has_any ? UI_COLOR_TEXT : UI_COLOR_TEXT_SUB);
+    label_set_text_cached(s_site_card.sub, sub_text);
+}
+
+static esp_err_t site_event_cb(int32_t event_id, void *data)
+{
+    (void)event_id;
+    (void)data;
+    s_cards_dirty = true;
+    return ESP_OK;
+}
+
 /**
  * Greeting line + live focus badge, dirty-checked on its own.
  *
@@ -773,6 +838,7 @@ static void home_refresh(void)
     ai_card_render(force_cards);
     word_card_render(force_cards);
     cal_card_render(&st, force_cards, &snap);
+    site_card_render(force_cards);
     home_snap_release(&snap);
 }
 
@@ -1133,7 +1199,7 @@ static esp_err_t build_feature_card(lv_obj_t *parent, const char *symbol, const 
     }
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_hor(card, 16, 0);
+    lv_obj_set_style_pad_hor(card, 14, 0);
     lv_obj_set_style_pad_ver(card, 14, 0);
     lv_obj_set_style_pad_row(card, 4, 0);
     out->card = card;
@@ -1148,7 +1214,7 @@ static esp_err_t build_feature_card(lv_obj_t *parent, const char *symbol, const 
     lv_obj_set_height(top, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(top, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(top, 8, 0);
+    lv_obj_set_style_pad_column(top, 6, 0);
     lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(top, LV_OBJ_FLAG_CLICKABLE);
 
@@ -1163,6 +1229,7 @@ static esp_err_t build_feature_card(lv_obj_t *parent, const char *symbol, const 
 
     lv_obj_t *ttl = lv_label_create(top);
     lv_label_set_text(ttl, title);
+    lv_label_set_long_mode(ttl, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(ttl, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(ttl, UI_COLOR_TEXT_SUB, 0);
     lv_obj_set_flex_grow(ttl, 1);
@@ -1333,11 +1400,16 @@ static esp_err_t home_create(lv_obj_t *parent)
                            UI_PAGE_CALENDAR, &s_cal_card) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
+    if (build_feature_card(row2, NULL, "站点动态", true, UI_COLOR_TEXT_MUTED,
+                           UI_PAGE_SITE, &s_site_card) != ESP_OK) {
+        return ESP_ERR_NO_MEM;
+    }
     if (build_utility_column(row2) != ESP_OK) {
         return ESP_ERR_NO_MEM;
     }
 
     (void)ui_event_subscribe(WORD_EVENT, ESP_EVENT_ANY_ID, 0, word_event_cb);
+    (void)ui_event_subscribe(SITE_EVENT, ESP_EVENT_ANY_ID, 0, site_event_cb);
 
     SYS_LOGD(TAG, "home Bento dashboard built (772x412 zero-scroll)");
     return ESP_OK;

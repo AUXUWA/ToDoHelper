@@ -12,6 +12,7 @@ idf_component_register(
         "src/page_settings.c"
         "src/page_ai_chat.c"
         "src/page_focus.c"
+        "src/page_site.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES
@@ -25,7 +26,9 @@ idf_component_register(
         calendar_service
         weather_service
         word_service
+        site_service
         sync_server
+        idle_face
         ai_service
         # voice_service: the AI page's microphone / speak buttons.
         voice_service

@@ -7,6 +7,7 @@ idf_component_register(
         sys_utils
         storage_manager
         bsp
+        idle_face
         http_router
         cjson
         esp_http_client
