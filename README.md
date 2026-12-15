@@ -2,7 +2,7 @@
 
 运行在 **ESP32-S31-Korvo**（800×480 触屏）上的桌面待办与学习终端，配套内嵌局域网网页控制台、公网 WSS 中继和 Android 客户端（[`mobile_app/`](mobile_app/README.md)）。
 
-当前版本：`2.5.0`（见 [`version.txt`](version.txt)）· 变更记录：[`CHANGELOG.md`](CHANGELOG.md) · 接口文档：[`docs/API.md`](docs/API.md)
+当前版本：`2.6.0`（见 [`version.txt`](version.txt)）· 变更记录：[`CHANGELOG.md`](CHANGELOG.md) · 接口文档：[`docs/API.md`](docs/API.md)
 
 ## 功能
 
@@ -11,7 +11,7 @@
 - **单词背诵**：内置 SSP-MMC 间隔重复记忆、多词书（`.jsonl`/`.json`）与生词本，可选对接墨墨背单词云端队列。
 - **AI 与语音**：接入 DeepSeek（Function Calling 控制待办/课表/专注/生词本/设备），支持离线唤醒词「你好小智」（`esp-sr` WakeNet10，可随时在设置关闭释放内存）、ASR 语音识别与可配置 TTS 播报。
 - **站点动态 & 天气**：左右滑查看 GitHub 贡献热力图（含头像）与个人博客文章；Open-Meteo 免 Key 实时天气与预报。
-- **待机小眼睛 & 远程管理**：程序化矢量表情待机屏、夜间护眼、永不休眠；内置 `http://todohelper.local/` 网页控制台（支持 Wi-Fi OTA 升级与回滚保护）及液态玻璃风格 Android 客户端。
+- **待机小眼睛 & 远程管理**：程序化矢量表情待机屏、夜间护眼、永不休眠；内置 `http://todohelper.local/` 网页控制台（支持 Wi-Fi OTA 升级与回滚保护）及基于 Flutter + `prism_ui` 的光学液态玻璃 Android 客户端（[`mobile_app/`](mobile_app/README.md)）。
 
 ## 硬件与环境
 

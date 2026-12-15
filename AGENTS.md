@@ -3,7 +3,7 @@
 本仓库（**ToDoHelper**）面向 AI 与开发者的工作手册：当前架构、构建与烧录命令、必须保留的补丁与约束、工程红线及排错速查。
 
 > 优先级：**代码实际行为 > 本文件 > `docs/` 设计文档**。
-> 当前版本见根目录 `version.txt`（`2.5.0`），变更历史见 `CHANGELOG.md`，接口细节见 `docs/API.md`。
+> 当前版本见根目录 `version.txt`（`2.6.0`），变更历史见 `CHANGELOG.md`，接口细节见 `docs/API.md`。
 
 ---
 
@@ -37,7 +37,7 @@ L0  sys_utils
 - L3 业务组件之间**不得**互相 `REQUIRES`，统一通过 `sys_utils` 事件循环或 `sys_notify()` 通信。
 - HTTP 路由由各业务组件向 L1 `http_router` 反向注册，`sync_server` 只负责生命周期与鉴权。
 - `ui_pages` 为组合层，可依赖任意非 UI 组件；业务组件不得依赖 `ui_core` / `ui_assets` / `idle_face`。
-- `components/esp_cam_sensor` 为 Korvo BSP 所需的本地覆盖组件；`mobile_app/` 为独立前端工程。
+- `components/esp_cam_sensor` 为 Korvo BSP 所需的本地覆盖组件；`mobile_app/` 为独立 Flutter + `prism_ui` 移动端工程。
 
 ---
 

@@ -12,6 +12,25 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.6.0] — 2026-12-15
+
+**功能：手机端全面重构为 Flutter + `prism_ui` 真实 GPU 光学液态玻璃架构，清理旧 React/Capacitor 框架，并同步固件版本至 `2.6.0`。**
+（MINOR：手机端底层渲染引擎与全量交互重构，新增真实 GLSL 光学斜边折射/色散、帧率护栏、非对称 Bento 布局与动态微交互）
+
+### 手机 App 光学液态玻璃全面重构（`mobile_app/`）
+
+- **底层引擎切换（Flutter 3.50+ / Impeller + `prism_ui`）**：
+  - 彻底移除旧版 React + Vite + Capacitor 框架，基于 `prism_ui`（`concord-net/FlClash` 与 `Nyzeep/Orchestella-Studio` 同款光学液态玻璃 GLSL 着色器）重构全量 5 大页面（遥控 / 日程课表 / 词库 / AI 语音 / 设备）；
+  - 单 Pass 共享背板图集（`LiquidGlassHost`）、底部悬浮胶囊导航栏（`NavigationDock` 凸透镜弹起与果冻弹簧形变）、顶栏水滴融合按钮组（`GooSurface` + `TonalButtonGroup`）、滑动分段控制器与堆叠缩放底部抽屉（`showSheet`）；
+  - 集成 `OpticalGlassFrameGate` 帧率护栏，实时监测帧耗时并在持续掉帧时自动由「极光折射 (Ultra)」降档至「标准折射 (Standard)」。
+- **界面排版、动态微交互与玻璃质感打磨**：
+  - 精简全部冗余解释文案，采用非对称双栏 Bento 卡片、等宽数字（`tabularFigures`）、环境径向微光与 Inset-Grouped 分组面板；
+  - 新增 `ElasticPress` 弹性按压 + 触觉反馈（`HapticFeedback`）、`PulsingDot` 实时状态脉动、`LiquidBrightnessBar` Control Center 液态亮度条、`PomodoroRing` 丝滑过渡圆环与高光弧端、`GlassPreviewStrip` 可拖拽实时折射透镜预览；
+  - 日程页支持周/月折叠日历与底部弹窗导入 WakeUp / `.ics` / JSON 课表；词库闪卡支持流畅揭晓动效与离线缓存回传；遥控页新增 Apple Weather 风格温度区间预报条与程序化矢量待机小眼睛（`IdleEyes`）。
+- **开源合规**：保留独立移动端 GPL-3.0 声明文件 `mobile_app/NOTICE-prism-ui.md`，与 ESP32 固件侧代码严格隔离。
+
+---
+
 ## [2.5.0] — 2026-12-14
 
 **功能：日历双页课程表（兼容 WakeUp `.wakeup_schedule` / `.ics` / JSON）、手机端液态玻璃 + Material 3 Expressive 重构、Wi-Fi OTA 缓冲防碎片化加固。**
