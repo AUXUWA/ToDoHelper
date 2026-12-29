@@ -1181,16 +1181,31 @@ static esp_err_t ai_stream_chunk_cb(const char *text, void *arg)
     return sys_event_post_to(AI_EVENT, AI_EVENT_REPLY_CHUNK, text, strlen(text) + 1);
 }
 
+#define AI_WORKER_IDLE_MS 45000
+
 static void ai_task(void *arg)
 {
     (void)arg;
     ai_request_t request;
 
-    while (xQueueReceive(s_requests, &request, portMAX_DELAY) == pdTRUE) {
-        /* Streaming: the answer appears on the screen piece by piece. */
-        (void)ai_service_chat_stream(request.text, ai_stream_chunk_cb, NULL);
+    for (;;) {
+        if (xQueueReceive(s_requests, &request, pdMS_TO_TICKS(AI_WORKER_IDLE_MS)) == pdTRUE) {
+            /* Streaming: the answer appears on the screen piece by piece. */
+            (void)ai_service_chat_stream(request.text, ai_stream_chunk_cb, NULL);
+            continue;
+        }
+
+        /* Idle timeout: re-check queue under lock before releasing 8 KB internal stack. */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (uxQueueMessagesWaiting(s_requests) == 0) {
+            s_task = NULL;
+            xSemaphoreGive(s_lock);
+            SYS_LOGI(TAG, "worker task idle-exited (45s)");
+            vTaskDelete(NULL);
+            return;
+        }
+        xSemaphoreGive(s_lock);
     }
-    vTaskDelete(NULL);
 }
 
 /**

@@ -2,7 +2,7 @@
 
 运行在 **ESP32-S31-Korvo**（800×480 触屏）上的桌面待办与学习终端，配套内嵌局域网网页控制台、公网 WSS 中继和 Android 客户端（[`mobile_app/`](mobile_app/README.md)）。
 
-当前版本：`2.6.0`（见 [`version.txt`](version.txt)）· 变更记录：[`CHANGELOG.md`](CHANGELOG.md) · 接口文档：[`docs/API.md`](docs/API.md)
+当前版本：`2.7.0`（见 [`version.txt`](version.txt)）· 变更记录：[`CHANGELOG.md`](CHANGELOG.md) · 接口文档：[`docs/API.md`](docs/API.md)
 
 ## 功能
 

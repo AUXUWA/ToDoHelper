@@ -718,8 +718,8 @@ static bool row_create(const todo_item_t *item, size_t slot)
     }
 
     lv_obj_add_flag(title, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(title, row_open_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)slot);
-    lv_obj_add_event_cb(row, row_open_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)slot);
+    lv_obj_add_event_cb(title, row_open_cb, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)slot);
+    lv_obj_add_event_cb(row, row_open_cb, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)slot);
 
     row_apply(r, item);
     return true;
@@ -1070,17 +1070,39 @@ static void list_scroll_cb(lv_event_t *e)
 /* Page lifecycle                                                            */
 /* ------------------------------------------------------------------------ */
 
+static void voice_add_todo_cb(lv_event_t *e)
+{
+    (void)e;
+    page_ai_chat_request_voice_todo();
+    (void)ui_nav_push(UI_PAGE_AI_CHAT);
+}
+
 static esp_err_t todo_create(lv_obj_t *parent)
 {
     /* Zero-scroll editorial canvas: only the right todo list scrolls. */
     lv_obj_remove_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* ---- Header: [Back] "今日待办"   [全部] [未完成] [今日] [已完成] ---- */
+    /* ---- Header: [Back] "今日待办"   [语音新增] [全部] [未完成] [今日] [已完成] ---- */
     lv_obj_t *hdr = page_header_create(parent, "今日待办");
     if (hdr == NULL) {
         return ESP_ERR_NO_MEM;
     }
     lv_obj_set_style_pad_column(hdr, 8, 0);
+
+    lv_obj_t *voice_btn = lv_button_create(hdr);
+    if (voice_btn != NULL) {
+        lv_obj_set_height(voice_btn, UI_TOUCH_MIN);
+        lv_obj_set_width(voice_btn, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_hor(voice_btn, 12, 0);
+        page_style_button(voice_btn, UI_COLOR_SURFACE_ALT, UI_COLOR_ACCENT, true);
+        lv_obj_set_style_border_color(voice_btn, UI_COLOR_ACCENT, 0);
+        lv_obj_t *vl = lv_label_create(voice_btn);
+        lv_label_set_text(vl, LV_SYMBOL_AUDIO " 语音新增");
+        lv_obj_set_style_text_font(vl, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(vl, UI_COLOR_ACCENT, 0);
+        lv_obj_center(vl);
+        lv_obj_add_event_cb(voice_btn, voice_add_todo_cb, LV_EVENT_CLICKED, NULL);
+    }
 
     for (int i = 0; i < TODO_FILTER_COUNT; i++) {
         lv_obj_t *btn = lv_button_create(hdr);

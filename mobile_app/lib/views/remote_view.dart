@@ -30,8 +30,17 @@ class RemoteView extends StatefulWidget {
 class _RemoteViewState extends State<RemoteView> {
   int? _draggingBrightness;
   Timer? _brightDebounce;
+  Timer? _clockTimer;
   String? _firedExpr;
   bool _busyWeather = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
 
   static const _pages = [
     (id: 'home', label: '首页', glyph: AppGlyphs.home),
@@ -73,6 +82,7 @@ class _RemoteViewState extends State<RemoteView> {
   @override
   void dispose() {
     _brightDebounce?.cancel();
+    _clockTimer?.cancel();
     super.dispose();
   }
 
@@ -121,7 +131,6 @@ class _RemoteViewState extends State<RemoteView> {
     final app = widget.app;
     final cs = context.colorScheme;
     final control = app.control;
-    final focus = app.focus;
     final status = app.status;
     final weather = app.weather;
     final bright = (_draggingBrightness ?? control.brightness).clamp(5, 100);
@@ -136,10 +145,6 @@ class _RemoteViewState extends State<RemoteView> {
       return d.year == now.year && d.month == now.month && d.day == now.day;
     }).toList();
     final openTotal = app.todos.where((t) => !t.done).length;
-
-    final focusProgress = focus.totalSec > 0
-        ? (focus.remainingSec / focus.totalSec).clamp(0.0, 1.0)
-        : 0.0;
 
     final forecast = weather?.forecast ?? const <WeatherForecastDay>[];
     final nextForecast = forecast.length >= 4
@@ -178,10 +183,13 @@ class _RemoteViewState extends State<RemoteView> {
                   ),
                   child: Row(
                     children: [
-                      IdleEyes(
-                        variant: IdleEyesVariant.stage,
-                        state: _stageEyesState(app),
-                        onTap: () => HapticFeedback.lightImpact(),
+                      ValueListenableBuilder<FocusState>(
+                        valueListenable: app.focusNotifier,
+                        builder: (_, _, _) => IdleEyes(
+                          variant: IdleEyesVariant.stage,
+                          state: _stageEyesState(app),
+                          onTap: () => HapticFeedback.lightImpact(),
+                        ),
                       ),
                       const SizedBox(width: 14),
                       Expanded(
@@ -259,8 +267,16 @@ class _RemoteViewState extends State<RemoteView> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: MetricTile(
-                      label: 'RAM',
-                      value: status != null ? formatBytes(status.freeHeap) : '—',
+                      label: status != null && status.internalFreeHeap > 0
+                          ? '内部 RAM'
+                          : 'RAM',
+                      value: status != null
+                          ? formatBytes(
+                              status.internalFreeHeap > 0
+                                  ? status.internalFreeHeap
+                                  : status.freeHeap,
+                            )
+                          : '—',
                     ),
                   ),
                 ],
@@ -472,149 +488,160 @@ class _RemoteViewState extends State<RemoteView> {
         ),
         const SizedBox(height: 12),
 
-        // 4. Pomodoro Focus Cockpit
-        SectionCard(
-          glowColor: focus.state == 'running'
-              ? (focus.phase == 'break' ? cs.success : cs.primary)
-              : null,
-          child: Column(
-            children: [
-              Row(
+        // 4. Pomodoro Focus Cockpit (isolated 1 Hz rebuild via focusNotifier)
+        ValueListenableBuilder<FocusState>(
+          valueListenable: app.focusNotifier,
+          builder: (context, focus, _) {
+            final focusProgress = focus.totalSec > 0
+                ? (focus.remainingSec / focus.totalSec).clamp(0.0, 1.0)
+                : 0.0;
+            return SectionCard(
+              glowColor: focus.state == 'running'
+                  ? (focus.phase == 'break' ? cs.success : cs.primary)
+                  : null,
+              child: Column(
                 children: [
-                  PomodoroRing(
-                    progress: focusProgress,
-                    isBreak: focus.phase == 'break',
-                    isRunning: focus.state == 'running',
-                    size: 80,
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    children: [
+                      PomodoroRing(
+                        progress: focusProgress,
+                        isBreak: focus.phase == 'break',
+                        isRunning: focus.state == 'running',
+                        size: 80,
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            PulsingDot(
-                              color: focus.phase == 'break'
-                                  ? cs.success
-                                  : cs.primary,
-                              active: focus.state == 'running',
-                              size: 6,
+                            Row(
+                              children: [
+                                PulsingDot(
+                                  color: focus.phase == 'break'
+                                      ? cs.success
+                                      : cs.primary,
+                                  active: focus.state == 'running',
+                                  size: 6,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    focus.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTextStyle.caption1
+                                        .of(context, emphasized: true)
+                                        .copyWith(color: cs.onSurfaceVariant),
+                                  ),
+                                ),
+                                PillBadge(
+                                  label:
+                                      '${focus.todaySessions}次 · ${focus.todayMinutes}m',
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                focus.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTextStyle.caption1
-                                    .of(context, emphasized: true)
-                                    .copyWith(color: cs.onSurfaceVariant),
-                              ),
-                            ),
-                            PillBadge(
-                              label: '${focus.todaySessions}次 · ${focus.todayMinutes}m',
+                            const SizedBox(height: 4),
+                            Text(
+                              _fmtClock(focus.remainingSec),
+                              style: AppTextStyle.display
+                                  .of(context, emphasized: true)
+                                  .copyWith(
+                                    fontSize: 38,
+                                    height: 1.05,
+                                    color: cs.onSurface,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _fmtClock(focus.remainingSec),
-                          style: AppTextStyle.display
-                              .of(context, emphasized: true)
-                              .copyWith(
-                                fontSize: 38,
-                                height: 1.05,
-                                color: cs.onSurface,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElasticPress(
+                          child: FilledButton(
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              if (focus.state == 'idle') {
+                                app.runFocus(
+                                  () => app.client.startFocus(minutes: 25),
+                                  okMessage: '专注 25m',
+                                );
+                              } else {
+                                app.runFocus(() => app.client.pauseFocus());
+                              }
+                            },
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                GlyphIcon(
+                                  focus.state == 'running'
+                                      ? AppGlyphs.pause
+                                      : AppGlyphs.play,
+                                  size: 15,
+                                  color: cs.onPrimary,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  focus.state == 'running'
+                                      ? '暂停'
+                                      : focus.state == 'paused'
+                                      ? '继续'
+                                      : '开始专注',
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SmallActionButton(
+                        glyph: AppGlyphs.skip,
+                        onPressed: () =>
+                            app.runFocus(() => app.client.skipFocus()),
+                      ),
+                      const SizedBox(width: 6),
+                      SmallActionButton(
+                        glyph: AppGlyphs.refresh,
+                        destructive: true,
+                        onPressed: () =>
+                            app.runFocus(() => app.client.stopFocus()),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (var i = 0; i < 3; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        Expanded(
+                          child: ChoiceTile(
+                            label: '${[15, 25, 45][i]} 分钟',
+                            compact: true,
+                            selected:
+                                focus.state != 'idle' &&
+                                focus.workMin == [15, 25, 45][i],
+                            onPressed: () {
+                              final m = [15, 25, 45][i];
+                              app.runFocus(
+                                () => app.client.startFocus(minutes: m),
+                                okMessage: '专注 ${m}m',
+                              );
+                            },
+                          ),
                         ),
                       ],
-                    ),
+                    ],
                   ),
                 ],
               ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElasticPress(
-                      child: FilledButton(
-                        onPressed: () {
-                          HapticFeedback.lightImpact();
-                          if (focus.state == 'idle') {
-                            app.runFocus(
-                              () => app.client.startFocus(minutes: 25),
-                              okMessage: '专注 25m',
-                            );
-                          } else {
-                            app.runFocus(() => app.client.pauseFocus());
-                          }
-                        },
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            GlyphIcon(
-                              focus.state == 'running'
-                                  ? AppGlyphs.pause
-                                  : AppGlyphs.play,
-                              size: 15,
-                              color: cs.onPrimary,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              focus.state == 'running'
-                                  ? '暂停'
-                                  : focus.state == 'paused'
-                                  ? '继续'
-                                  : '开始专注',
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  SmallActionButton(
-                    glyph: AppGlyphs.skip,
-                    onPressed: () => app.runFocus(() => app.client.skipFocus()),
-                  ),
-                  const SizedBox(width: 6),
-                  SmallActionButton(
-                    glyph: AppGlyphs.refresh,
-                    destructive: true,
-                    onPressed: () => app.runFocus(() => app.client.stopFocus()),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  for (var i = 0; i < 3; i++) ...[
-                    if (i > 0) const SizedBox(width: 8),
-                    Expanded(
-                      child: ChoiceTile(
-                        label: '${[15, 25, 45][i]} 分钟',
-                        compact: true,
-                        selected:
-                            focus.state != 'idle' &&
-                            focus.workMin == [15, 25, 45][i],
-                        onPressed: () {
-                          final m = [15, 25, 45][i];
-                          app.runFocus(
-                            () => app.client.startFocus(minutes: m),
-                            okMessage: '专注 ${m}m',
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ],
-          ),
+            );
+          },
         ),
         const SizedBox(height: 12),
 
@@ -626,6 +653,8 @@ class _RemoteViewState extends State<RemoteView> {
               const SectionHeader(title: '画面直切', glyph: AppGlyphs.monitor),
               const SizedBox(height: 10),
               GridView.count(
+                padding: EdgeInsets.zero,
+                primary: false,
                 crossAxisCount: 3,
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
@@ -658,6 +687,8 @@ class _RemoteViewState extends State<RemoteView> {
               const SectionHeader(title: '眼神表情', glyph: AppGlyphs.ai),
               const SizedBox(height: 10),
               GridView.count(
+                padding: EdgeInsets.zero,
+                primary: false,
                 crossAxisCount: 4,
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),

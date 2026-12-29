@@ -12,6 +12,8 @@
 #include <time.h>
 
 #include "esp_lv_adapter.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "ui_fonts.h"
 #include "ui_internal.h"
@@ -754,6 +756,10 @@ static esp_err_t page_switch_locked(ui_page_id_t id)
         s_page_change_hook(from, id);
     }
 
+    if (from != UI_PAGE_MAX && from != id && id != UI_PAGE_SPLASH) {
+        (void)sys_notify("control_changed", NULL);
+    }
+
     SYS_LOGD(TAG, "page -> %s", slot->desc->name);
     return ESP_OK;
 }
@@ -835,6 +841,24 @@ static esp_err_t on_status_changed(int32_t event_id, void *data)
     return ui_statusbar_refresh();
 }
 
+static lv_timer_t *s_btn_bright_timer;
+static int32_t s_btn_bright_pending = 100;
+
+static void btn_bright_save_task(void *arg)
+{
+    const int32_t val = (int32_t)(intptr_t)arg;
+    (void)sys_config_set_i32(SYS_KEY_BRIGHTNESS, val);
+    (void)sys_notify("control_changed", NULL);
+    vTaskDelete(NULL);
+}
+
+static void btn_bright_save_cb(lv_timer_t *timer)
+{
+    lv_timer_pause(timer);
+    (void)xTaskCreate(btn_bright_save_task, "th_btn_brt", 3072,
+                      (void *)(intptr_t)s_btn_bright_pending, 3, NULL);
+}
+
 static void button_adjust_brightness(int delta)
 {
     int cur = (int)th_bsp_get_brightness();
@@ -845,9 +869,16 @@ static void button_adjust_brightness(int delta)
         next = 100;
     }
     ui_night_mode_note_manual_brightness();
-    (void)sys_config_set_i32(SYS_KEY_BRIGHTNESS, next);
     (void)th_bsp_set_brightness((uint8_t)next);
     (void)ui_toast("屏幕亮度 %d%%", next);
+
+    s_btn_bright_pending = next;
+    if (s_btn_bright_timer == NULL) {
+        s_btn_bright_timer = lv_timer_create(btn_bright_save_cb, 400, NULL);
+    } else {
+        lv_timer_reset(s_btn_bright_timer);
+        lv_timer_resume(s_btn_bright_timer);
+    }
 }
 
 static esp_err_t on_button(int32_t event_id, void *data)
@@ -964,8 +995,9 @@ static esp_err_t enter_idle(void)
      * The settings slider still stores a value and it is honoured when present, so
      * dimming stays available as an opt-in.
      */
-    int32_t dim = sys_config_get_i32_or(SYS_KEY_IDLE_BRIGHT, 100);    if (dim < 0) {
-        dim = 0;
+    int32_t dim = sys_config_get_i32_or(SYS_KEY_IDLE_BRIGHT, 100);
+    if (dim < 5) {
+        dim = 5;
     }
     if (dim > 100) {
         dim = 100;

@@ -45,6 +45,7 @@ typedef enum {
     VOICE_EVENT_ASR_DONE,        /**< payload: const char *text ("" on failure) */
     VOICE_EVENT_PLAY_DONE,       /**< payload: esp_err_t (ESP_OK = played) */
     VOICE_EVENT_WAKE,            /**< no payload: user pressed to talk */
+    VOICE_EVENT_AUDIO_READY,     /**< payload: esp_err_t (ESP_OK = audio available) */
 } voice_event_id_t;
 
 typedef enum {

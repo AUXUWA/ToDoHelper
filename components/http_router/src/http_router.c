@@ -168,6 +168,12 @@ static bool pattern_match(const char *pattern, const char *path, size_t *score)
     return true;
 }
 
+static bool is_public_api_path(const char *path)
+{
+    return strcmp(path, "/api/v1/device/info") == 0 ||
+           strcmp(path, "/api/v1/device/status") == 0;
+}
+
 static bool is_write_method(httpd_method_t method)
 {
     switch (method) {
@@ -249,7 +255,10 @@ static esp_err_t router_dispatch(httpd_req_t *req)
         return http_reply_not_implemented(req, best->hint);
     }
 
-    const bool need_auth = best->auth_required || is_write_method((httpd_method_t)req->method);
+    const bool is_api_path = (strncmp(path, "/api/v1/", 8) == 0);
+    const bool need_auth = best->auth_required ||
+                           is_write_method((httpd_method_t)req->method) ||
+                           (is_api_path && !is_public_api_path(path));
     if (need_auth && !http_router_check_auth(req)) {
         return http_reply_unauthorized(req);
     }

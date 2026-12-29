@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "http_router.h"
@@ -453,23 +454,69 @@ static esp_err_t todos_export_get_handler(httpd_req_t *req)
     return err;
 }
 
+#define TODO_IMPORT_MAX_BYTES   (128 * 1024)
+#define TODO_IMPORT_READ_MAX_MS 15000
+
+static esp_err_t read_body_psram(httpd_req_t *req, size_t max_len, char **out)
+{
+    if (req == NULL || out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out = NULL;
+    const size_t total = req->content_len;
+    if (total == 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (total > max_len) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    char *buf = heap_caps_malloc_prefer(total + 1, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    if (buf == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    const int64_t start_ms = sys_time_ms();
+    size_t received = 0;
+    while (received < total) {
+        if ((sys_time_ms() - start_ms) > TODO_IMPORT_READ_MAX_MS) {
+            heap_caps_free(buf);
+            return ESP_ERR_TIMEOUT;
+        }
+        const int got = httpd_req_recv(req, buf + received, total - received);
+        if (got <= 0) {
+            if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;
+            }
+            heap_caps_free(buf);
+            return ESP_FAIL;
+        }
+        received += (size_t)got;
+    }
+    buf[received] = '\0';
+    *out = buf;
+    return ESP_OK;
+}
+
 /**
  * @brief 用一份导出文件整体替换清单。
  *
  * 语义与 `todo_import_json()` 一致：**整体替换**，不是合并。
+ * 使用 PSRAM 接收 body，放宽上限到 128 KB 以确保 256 条完整导出可无损导回。
  */
 static esp_err_t todos_import_post_handler(httpd_req_t *req)
 {
     char *body = NULL;
-    if (http_read_body(req, &body, NULL) != ESP_OK) {
-        return http_reply_bad_request(req, "missing or oversized body");
+    const esp_err_t rerr = read_body_psram(req, TODO_IMPORT_MAX_BYTES, &body);
+    if (rerr != ESP_OK) {
+        return http_reply_bad_request(req, rerr == ESP_ERR_INVALID_SIZE
+                                               ? "body exceeds 128 KB limit"
+                                               : "missing or incomplete body");
     }
 
     /* 先自己解析一遍做校验：非法 JSON 必须回 400，不能让内核拿着
      * 半截文本去改清单。 */
     cJSON *root = sys_json_parse(body, TODO_HTTP_JSON_MAX_DEPTH);
     if (root == NULL) {
-        free(body);
+        heap_caps_free(body);
         return http_reply_bad_request(req, "invalid json");
     }
 
@@ -492,7 +539,7 @@ static esp_err_t todos_import_post_handler(httpd_req_t *req)
 
     if (text == NULL) {
         cJSON_Delete(root);
-        free(body);
+        heap_caps_free(body);
         return http_reply_bad_request(req, "field 'items' must be an array");
     }
 
@@ -501,7 +548,7 @@ static esp_err_t todos_import_post_handler(httpd_req_t *req)
     if (owned) {
         cJSON_free(text);
     }
-    free(body);
+    heap_caps_free(body);
 
     if (err != ESP_OK) {
         if (err == ESP_ERR_INVALID_ARG) {

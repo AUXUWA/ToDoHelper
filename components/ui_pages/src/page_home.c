@@ -965,10 +965,31 @@ static esp_err_t build_left_column(lv_obj_t *parent)
     lv_obj_set_style_pad_hor(clk_card, 18, 0);
     lv_obj_set_style_pad_ver(clk_card, 14, 0);
 
-    s_greeting_label = lv_label_create(clk_card);
+    lv_obj_t *clk_top = lv_obj_create(clk_card);
+    if (clk_top == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_obj_remove_style_all(clk_top);
+    lv_obj_set_width(clk_top, LV_PCT(100));
+    lv_obj_set_height(clk_top, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(clk_top, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(clk_top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(clk_top, 6, 0);
+    lv_obj_remove_flag(clk_top, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(clk_top, LV_OBJ_FLAG_CLICKABLE);
+
+    s_greeting_label = lv_label_create(clk_top);
     lv_label_set_text(s_greeting_label, "ToDoHelper · 桌面助手");
+    lv_obj_set_flex_grow(s_greeting_label, 1);
+    lv_label_set_long_mode(s_greeting_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_style_text_font(s_greeting_label, ui_font(UI_FONT_SMALL), 0);
     lv_obj_set_style_text_color(s_greeting_label, UI_COLOR_TEXT_MUTED, 0);
+
+    lv_obj_t *focus_hint = lv_label_create(clk_top);
+    lv_label_set_text(focus_hint, "番茄专注 " LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(focus_hint, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(focus_hint, UI_COLOR_ACCENT, 0);
 
     s_clock_label = lv_label_create(clk_card);
     lv_label_set_text(s_clock_label, "--:--");
@@ -1150,7 +1171,8 @@ static esp_err_t build_today_card(lv_obj_t *parent)
             return ESP_ERR_NO_MEM;
         }
         lv_obj_remove_style_all(chk);
-        lv_obj_set_size(chk, 24, 24);
+        lv_obj_set_size(chk, 28, 28);
+        lv_obj_set_ext_click_area(chk, 12);
         lv_obj_set_style_bg_color(chk, UI_COLOR_SURFACE_ALT, 0);
         lv_obj_set_style_bg_opa(chk, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(chk, 1, 0);

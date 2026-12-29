@@ -29,7 +29,7 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _tabIndex = 0;
 
   static const List<NavigationDockDestination> _destinations = [
@@ -43,12 +43,25 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.appController.onBanner = _showBanner;
     widget.appController.start();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      widget.appController.pauseBackground();
+    } else if (state == AppLifecycleState.resumed) {
+      widget.appController.resumeBackground();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (widget.appController.onBanner == _showBanner) {
       widget.appController.onBanner = null;
     }
@@ -259,9 +272,19 @@ class _FloatingGlassTopBar extends StatelessWidget
               color: const Color(0xFF0A0E17),
               borderRadius: BorderRadius.circular(15),
             ),
-            child: IdleEyes(
-              variant: IdleEyesVariant.badge,
-              state: badgeEyesState,
+            child: ValueListenableBuilder(
+              valueListenable: app.focusNotifier,
+              builder: (_, focus, _) {
+                final eyeState =
+                    (badgeEyesState == IdleEyesState.normal &&
+                        focus.state == 'running')
+                    ? IdleEyesState.focus
+                    : badgeEyesState;
+                return IdleEyes(
+                  variant: IdleEyesVariant.badge,
+                  state: eyeState,
+                );
+              },
             ),
           ),
           const SizedBox(width: 9),

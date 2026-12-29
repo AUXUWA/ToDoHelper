@@ -42,6 +42,12 @@ extern const ui_page_t page_site;
  */
 void page_todo_detail_set_id(uint32_t id);
 
+/**
+ * @brief Request the AI chat page to automatically start voice capture on next
+ *        show (e.g. triggered from the Todo page's "语音新增" shortcut).
+ */
+void page_ai_chat_request_voice_todo(void);
+
 /* UI_PAGE_IDLE_FACE is registered by the idle_face component itself
  * (idle_face_init() -> ui_page_register), so it is deliberately absent here. */
 

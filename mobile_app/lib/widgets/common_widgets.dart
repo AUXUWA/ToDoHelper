@@ -203,16 +203,19 @@ class MetricTile extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 3),
-            Text(
-              value,
-              style: AppTextStyle.subheadline
-                  .of(context, emphasized: true)
-                  .copyWith(
-                    color: valueColor ?? cs.onSurface,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                style: AppTextStyle.subheadline
+                    .of(context, emphasized: true)
+                    .copyWith(
+                      color: valueColor ?? cs.onSurface,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                maxLines: 1,
+              ),
             ),
           ],
         ),
@@ -469,28 +472,30 @@ class _PulsingDotState extends State<PulsingDot>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _ctrl,
-      builder: (_, _) {
-        final glow = widget.active ? 0.18 + 0.32 * _ctrl.value : 0.0;
-        return Container(
-          width: widget.size,
-          height: widget.size,
-          decoration: BoxDecoration(
-            color: widget.color,
-            shape: BoxShape.circle,
-            boxShadow: glow > 0
-                ? [
-                    BoxShadow(
-                      color: widget.color.withValues(alpha: glow),
-                      blurRadius: 6 + 4 * _ctrl.value,
-                      spreadRadius: 1.5 * _ctrl.value,
-                    ),
-                  ]
-                : null,
-          ),
-        );
-      },
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) {
+          final glow = widget.active ? 0.18 + 0.32 * _ctrl.value : 0.0;
+          return Container(
+            width: widget.size,
+            height: widget.size,
+            decoration: BoxDecoration(
+              color: widget.color,
+              shape: BoxShape.circle,
+              boxShadow: glow > 0
+                  ? [
+                      BoxShadow(
+                        color: widget.color.withValues(alpha: glow),
+                        blurRadius: 6 + 4 * _ctrl.value,
+                        spreadRadius: 1.5 * _ctrl.value,
+                      ),
+                    ]
+                  : null,
+            ),
+          );
+        },
+      ),
     );
   }
 }

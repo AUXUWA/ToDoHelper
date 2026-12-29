@@ -185,4 +185,18 @@ abstract final class AppGlyphs {
     GlyphCircle(12, 12, 8.6),
     GlyphPath('M12 7.2V12L15.4 14', role: GlyphRole.line),
   ]);
+
+  static const grid = Glyph([
+    GlyphBox(4, 4, 10.5, 10.5, 2),
+    GlyphBox(13.5, 4, 20, 10.5, 2),
+    GlyphBox(4, 13.5, 10.5, 20, 2),
+    GlyphBox(13.5, 13.5, 20, 20, 2),
+  ]);
+
+  static const list = Glyph([
+    GlyphPath('M9 6.5H20M9 12H20M9 17.5H20', role: GlyphRole.line),
+    GlyphCircle(5, 6.5, 1.3, role: GlyphRole.detail, solid: true),
+    GlyphCircle(5, 12, 1.3, role: GlyphRole.detail, solid: true),
+    GlyphCircle(5, 17.5, 1.3, role: GlyphRole.detail, solid: true),
+  ]);
 }

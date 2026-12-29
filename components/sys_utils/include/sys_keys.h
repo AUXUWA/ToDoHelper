@@ -70,6 +70,8 @@ extern "C" {
 #define SYS_KEY_BRIGHT_MIGRATED "brt_migr"
 #define SYS_KEY_FIRST_BOOT     "first_boot"
 #define SYS_KEY_LANGUAGE       "language"
+#define SYS_KEY_SHOW_TELEMETRY "ui_telem"
+#define SYS_KEY_CLOCK_SECONDS  "ui_clk_sec"
 
 /* ---- Idle Face (FR6 upgrade) ---- */
 #define SYS_KEY_IDLE_STYLE     "idle_style"

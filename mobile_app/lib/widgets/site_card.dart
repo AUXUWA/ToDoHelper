@@ -28,7 +28,12 @@ class _SiteCardState extends State<SiteCard> {
   final _urlCtrl = TextEditingController();
   bool _busySync = false;
   bool _cfgOpen = false;
+  bool _fullYear = false;
+  bool _postsExpanded = false;
   int _selectedIdx = -1;
+
+  static const double _cellSize = 10.5;
+  static const double _cellGap = 3.5;
 
   @override
   void initState() {
@@ -88,6 +93,74 @@ class _SiteCardState extends State<SiteCard> {
     }
   }
 
+  void _showPostDetail(BuildContext context, SiteBlogPost post) {
+    final cs = context.colorScheme;
+    final fullUrl = post.url.startsWith('http')
+        ? post.url
+        : (widget.summary?.siteUrl.isNotEmpty == true && post.url.isNotEmpty
+              ? '${widget.summary!.siteUrl.replaceAll(RegExp(r'/+$'), '')}/${post.url.replaceFirst(RegExp(r'^/+'), '')}'
+              : post.url);
+
+    showSheet<void>(
+      context: context,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                if (post.pinned)
+                  PillBadge(
+                    label: '置顶',
+                    backgroundColor: cs.primaryContainer,
+                    foregroundColor: cs.onPrimaryContainer,
+                  ),
+                if (post.category.isNotEmpty)
+                  PillBadge(label: post.category),
+                if (post.date.isNotEmpty)
+                  PillBadge(label: post.date),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              post.title,
+              style: AppTextStyle.title3
+                  .of(ctx, emphasized: true)
+                  .copyWith(color: cs.onSurface),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              post.description.isNotEmpty ? post.description : '（该文章暂无摘要）',
+              style: AppTextStyle.body
+                  .of(ctx)
+                  .copyWith(color: cs.onSurfaceVariant, height: 1.5),
+            ),
+            if (fullUrl.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              FilledButton(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: fullUrl));
+                  if (ctx.mounted) {
+                    Navigator.of(ctx).pop();
+                    BannerHost.maybeOf(context)?.show(
+                      '文章链接已复制',
+                      level: BannerLevel.success,
+                    );
+                  }
+                },
+                child: const Text('复制文章链接'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = context.colorScheme;
@@ -103,7 +176,7 @@ class _SiteCardState extends State<SiteCard> {
         toDate = fromDate.add(Duration(days: levels.length - 1));
       }
     }
-    const cols = 26;
+    final cols = _fullYear ? 52 : 26;
     final cells = <({int idx, int level, String date})>[];
     if (gh != null && gh.valid && levels.isNotEmpty && toDate != null) {
       final lastIdx = levels.length - 1;
@@ -127,20 +200,25 @@ class _SiteCardState extends State<SiteCard> {
       }
     }
 
-    Color heatColor(int lvl) {
-      final base = cs.success;
-      return switch (lvl) {
-        1 => base.withValues(alpha: 0.28),
-        2 => base.withValues(alpha: 0.54),
-        3 => base.withValues(alpha: 0.80),
-        4 => base,
-        _ => cs.onSurface.withValues(alpha: 0.08),
-      };
-    }
+    final palette = [
+      cs.onSurface.withValues(alpha: 0.08),
+      cs.success.withValues(alpha: 0.28),
+      cs.success.withValues(alpha: 0.54),
+      cs.success.withValues(alpha: 0.80),
+      cs.success,
+    ];
 
     final selectedCell = _selectedIdx >= 0
         ? cells.where((c) => c.idx == _selectedIdx).firstOrNull
         : null;
+
+    const pitch = _cellSize + _cellGap;
+    final canvasW = cols * pitch - _cellGap;
+    const canvasH = 7 * pitch - _cellGap;
+
+    final visiblePosts = blog == null
+        ? const <SiteBlogPost>[]
+        : (_postsExpanded ? blog.posts : blog.posts.take(3).toList());
 
     return SectionCard(
       glowColor: cs.success,
@@ -157,6 +235,13 @@ class _SiteCardState extends State<SiteCard> {
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (gh != null && gh.valid) ...[
+                  SmallActionButton(
+                    label: _fullYear ? '全年' : '近6月',
+                    onPressed: () => setState(() => _fullYear = !_fullYear),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 SmallActionButton(
                   glyph: AppGlyphs.edit,
                   onPressed: () => setState(() => _cfgOpen = !_cfgOpen),
@@ -197,7 +282,7 @@ class _SiteCardState extends State<SiteCard> {
             ),
           ],
           const SizedBox(height: 12),
-          if (gh != null && gh.valid) ...[
+          if (gh != null && gh.valid && cells.isNotEmpty) ...[
             Row(
               children: [
                 Expanded(
@@ -217,46 +302,32 @@ class _SiteCardState extends State<SiteCard> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               reverse: true,
-              child: Row(
-                children: [
-                  for (var c = 0; c < cols; c++)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 3.5),
-                      child: Column(
-                        children: [
-                          for (var r = 0; r < 7; r++)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 3.5),
-                              child: GestureDetector(
-                                onTap: cells[c * 7 + r].idx >= 0
-                                    ? () {
-                                        HapticFeedback.selectionClick();
-                                        setState(
-                                          () =>
-                                              _selectedIdx = cells[c * 7 + r].idx,
-                                        );
-                                      }
-                                    : null,
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 140),
-                                  width: 10.5,
-                                  height: 10.5,
-                                  decoration: BoxDecoration(
-                                    color: heatColor(cells[c * 7 + r].level),
-                                    borderRadius: BorderRadius.circular(3),
-                                    border:
-                                        cells[c * 7 + r].idx >= 0 &&
-                                            cells[c * 7 + r].idx == _selectedIdx
-                                        ? Border.all(color: cs.primary, width: 1.5)
-                                        : null,
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
+              child: RepaintBoundary(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (details) {
+                    final col = (details.localPosition.dx / pitch).floor();
+                    final row = (details.localPosition.dy / pitch).floor();
+                    if (col < 0 || col >= cols || row < 0 || row >= 7) return;
+                    final picked = cells[col * 7 + row];
+                    if (picked.idx >= 0) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _selectedIdx = picked.idx);
+                    }
+                  },
+                  child: CustomPaint(
+                    size: Size(canvasW, canvasH),
+                    painter: _HeatmapPainter(
+                      cols: cols,
+                      cells: cells,
+                      selectedIdx: _selectedIdx,
+                      palette: palette,
+                      selectColor: cs.primary,
+                      cellSize: _cellSize,
+                      pitch: pitch,
                     ),
-                ],
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 8),
@@ -280,7 +351,7 @@ class _SiteCardState extends State<SiteCard> {
                     height: 8,
                     margin: const EdgeInsets.only(left: 3),
                     decoration: BoxDecoration(
-                      color: heatColor(lvl),
+                      color: palette[lvl],
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
@@ -295,49 +366,93 @@ class _SiteCardState extends State<SiteCard> {
             ),
           if (blog != null && blog.posts.isNotEmpty) ...[
             const SizedBox(height: 12),
-            for (final post in blog.posts.take(3))
+            Row(
+              children: [
+                Text(
+                  '博客文章 (${blog.totalPosts > 0 ? blog.totalPosts : blog.posts.length})',
+                  style: AppTextStyle.caption1
+                      .of(context, emphasized: true)
+                      .copyWith(color: cs.onSurfaceVariant),
+                ),
+                const Spacer(),
+                if (blog.posts.length > 3)
+                  SmallActionButton(
+                    label: _postsExpanded
+                        ? '收起'
+                        : '展开全部 (${blog.posts.length})',
+                    onPressed: () =>
+                        setState(() => _postsExpanded = !_postsExpanded),
+                  ),
+              ],
+            ),
+            for (final post in visiblePosts)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: DecoratedBox(
-                  decoration: ShapeDecoration(
-                    color: context.raisedSurfaceLevel.colorOf(cs),
-                    shape: AppShape.md,
+                child: PressSurface(
+                  fill: context.raisedSurfaceLevel.colorOf(cs),
+                  shape: AppShape.md,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 9,
                   ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 8,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            post.title,
-                            style: AppTextStyle.footnote
-                                .of(context, emphasized: true)
-                                .copyWith(color: cs.onSurface),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                  onPressed: () => _showPostDetail(context, post),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          if (post.pinned) ...[
+                            PillBadge(
+                              label: '置顶',
+                              backgroundColor: cs.primaryContainer,
+                              foregroundColor: cs.onPrimaryContainer,
+                            ),
+                            const SizedBox(width: 5),
+                          ],
+                          if (post.category.isNotEmpty) ...[
+                            PillBadge(label: post.category),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: Text(
+                              post.title,
+                              style: AppTextStyle.footnote
+                                  .of(context, emphasized: true)
+                                  .copyWith(color: cs.onSurface),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
-                        ),
-                        if (post.date.isNotEmpty) ...[
-                          const SizedBox(width: 8),
-                          Text(
-                            post.date.length >= 10
-                                ? post.date.substring(5, 10)
-                                : post.date,
-                            style: AppTextStyle.caption2
-                                .of(context)
-                                .copyWith(
-                                  color: cs.onSurfaceVariant,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                          ),
+                          if (post.date.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              post.date.length >= 10
+                                  ? post.date.substring(5, 10)
+                                  : post.date,
+                              style: AppTextStyle.caption2
+                                  .of(context)
+                                  .copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                            ),
+                          ],
                         ],
+                      ),
+                      if (_postsExpanded && post.description.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          post.description,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTextStyle.caption1
+                              .of(context)
+                              .copyWith(color: cs.onSurfaceVariant),
+                        ),
                       ],
-                    ),
+                    ],
                   ),
                 ),
               ),
@@ -346,4 +461,59 @@ class _SiteCardState extends State<SiteCard> {
       ),
     );
   }
+}
+
+class _HeatmapPainter extends CustomPainter {
+  const _HeatmapPainter({
+    required this.cols,
+    required this.cells,
+    required this.selectedIdx,
+    required this.palette,
+    required this.selectColor,
+    required this.cellSize,
+    required this.pitch,
+  });
+
+  final int cols;
+  final List<({int idx, int level, String date})> cells;
+  final int selectedIdx;
+  final List<Color> palette;
+  final Color selectColor;
+  final double cellSize;
+  final double pitch;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final fillPaint = Paint()..style = PaintingStyle.fill;
+    final radius = const Radius.circular(3);
+
+    Rect? selectedRect;
+    for (var c = 0; c < cols; c++) {
+      for (var r = 0; r < 7; r++) {
+        final cell = cells[c * 7 + r];
+        final rect = Rect.fromLTWH(c * pitch, r * pitch, cellSize, cellSize);
+        fillPaint.color = cell.idx >= 0
+            ? palette[cell.level.clamp(0, 4)]
+            : palette[0].withValues(alpha: 0.35);
+        canvas.drawRRect(RRect.fromRectAndRadius(rect, radius), fillPaint);
+        if (cell.idx >= 0 && cell.idx == selectedIdx) {
+          selectedRect = rect;
+        }
+      }
+    }
+    if (selectedRect != null) {
+      final strokePaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = selectColor;
+      canvas.drawRRect(RRect.fromRectAndRadius(selectedRect, radius), strokePaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _HeatmapPainter old) =>
+      old.cols != cols ||
+      old.selectedIdx != selectedIdx ||
+      old.cells != cells ||
+      old.selectColor != selectColor;
 }

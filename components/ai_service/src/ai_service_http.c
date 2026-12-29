@@ -245,38 +245,52 @@ static void ai_job_run_erase(ai_job_t *job)
     (void)http_reply_ok(req, "{\"cleared\":true}");
 }
 
+#define AI_HTTP_WORKER_IDLE_MS 45000
+
 /**
- * AI HTTP 工作任务：一次只干一件事，干完把会话槽还回去。
+ * AI HTTP 工作任务：一次只干一件事，干完把会话槽还回去；空闲 45 s 自动退出释放内部栈。
  */
 static void ai_http_worker(void *arg)
 {
     (void)arg;
     ai_job_t *job = NULL;
 
-    while (xQueueReceive(s_jobs, &job, portMAX_DELAY) == pdTRUE) {
-        switch (job->kind) {
-        case AI_JOB_STREAM:
-            ai_job_run_stream(job);
-            break;
-        case AI_JOB_CHAT:
-            ai_job_run_chat(job);
-            break;
-        case AI_JOB_ERASE:
-        default:
-            ai_job_run_erase(job);
-            break;
+    for (;;) {
+        if (xQueueReceive(s_jobs, &job, pdMS_TO_TICKS(AI_HTTP_WORKER_IDLE_MS)) == pdTRUE) {
+            switch (job->kind) {
+            case AI_JOB_STREAM:
+                ai_job_run_stream(job);
+                break;
+            case AI_JOB_CHAT:
+                ai_job_run_chat(job);
+                break;
+            case AI_JOB_ERASE:
+            default:
+                ai_job_run_erase(job);
+                break;
+            }
+
+            /* 无论成功、失败、还是客户端半路断开，都必须把会话槽还回去：
+             * 不 complete 的话 httpd 会一直占着这个会话，最后连 accept() 都不做，
+             * 整机 HTTP 就再也连不上了（AGENT.md §9.0.1 最后一条）。 */
+            (void)httpd_req_async_handler_complete(job->req);
+
+            free(job->prompt);
+            free(job);
+            job = NULL;
+            continue;
         }
 
-        /* 无论成功、失败、还是客户端半路断开，都必须把会话槽还回去：
-         * 不 complete 的话 httpd 会一直占着这个会话，最后连 accept() 都不做，
-         * 整机 HTTP 就再也连不上了（AGENT.md §9.0.1 最后一条）。 */
-        (void)httpd_req_async_handler_complete(job->req);
-
-        free(job->prompt);
-        free(job);
-        job = NULL;
+        xSemaphoreTake(s_worker_lock, portMAX_DELAY);
+        if (uxQueueMessagesWaiting(s_jobs) == 0) {
+            s_worker = NULL;
+            xSemaphoreGive(s_worker_lock);
+            SYS_LOGI(TAG, "AI HTTP worker idle-exited (45s)");
+            vTaskDelete(NULL);
+            return;
+        }
+        xSemaphoreGive(s_worker_lock);
     }
-    vTaskDelete(NULL);
 }
 
 /* ------------------------------------------------------------------------ */

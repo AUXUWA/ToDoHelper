@@ -1574,6 +1574,7 @@ static void site_refresh_worker(void *arg)
 
     if (gh_ok || blog_ok || avatar_ok) {
         (void)sys_event_post_to(SITE_EVENT, SITE_EVENT_UPDATED, NULL, 0);
+        (void)sys_notify("site_changed", NULL);
     } else {
         if (last_err == ESP_OK) {
             last_err = ESP_FAIL;

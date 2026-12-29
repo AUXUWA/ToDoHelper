@@ -12,6 +12,34 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.7.0] — 2026-12-29
+
+**功能与质量：三端（ESP32 固件 / Flutter 手机 App / 内嵌网页上位机）全维度审计整改，补齐协议与功能对齐、消除跨端性能瓶颈并加固鉴权安全。**
+（MINOR：三端新增多项用户功能——网页端多轮流式 AI 对话台/天气卡/待机眼睛配置/公网中继/Wi-Fi 扫描配网/课表周网格，App 端待办编辑/课表增删改/AI 流式对话与配置/待机眼睛与公网中继配置，ESP 端状态栏点击直达/状态栏遥测与秒针开关/语音新增待办/词书选择浮层等）
+
+### 跨端协议对齐与安全加固
+
+- **Flutter App 协议与实时推送修复**：修正 `POST /api/v1/ai/chat` 请求体字段为 `text`、`POST /api/v1/voice/speak` 参数为 `text_lang` / `split_method`；SSE 事件监听全面对齐固件 `sys_notify()` 事件名（`todo_*` / `focus_*` / `schedule_changed` / `word_*` / `weather_changed` / `site_changed` / `control_changed`），并接入 `/api/v1/todos/ack` 防抖回执；固件侧补齐 `site_changed` 与 `control_changed` 广播。
+- **全量 API 鉴权与密钥脱敏**：开启 Auth Token 后除公开白名单（静态页、`/api/v1/device/info`、`/api/v1/device/status`）外所有 `/api/v1/*` 读写路由强制校验；移除设置页串口明文打印 Token 的日志；TTS `extra` 参数改用 `cJSON` 构造防注入。
+- **显性缺陷修复**：修复设置页 `ai_prompt_summary()` 中文 UTF-8 截断乱码并给重启设备加二次确认；将软件调光遮罩迁至 `lv_layer_sys()` 彻底解决夜间低亮度下 Toast/弹窗/软键盘满亮穿透；修复网页端刷新按钮误调 `loadMaimemo()`、批量确认文案抖动、OTA 进度条及内联语音网关配置超时。
+
+### ESP32 固件性能、交互与功能升级
+
+- **渲染与内存优化**：状态栏默认隐藏系统遥测与秒针（新增 NVS 开关 `show_telemetry` / `clock_seconds`），消除 `TRIPLE_FULL` 下 1 Hz 静止整屏重绘；按键调亮度与专注预设落盘脱离 LVGL 同步写 NVS；词书上传与记忆导入改异步 `httpd_req_async_handler_begin()` + 墙钟超时；待办导入改 PSRAM 缓冲放宽至 128 KB；`th_ai` / `th_ai_http` 改 45 s 空闲自删释放 16 KB 内部 RAM；`cloud_relay` TLS 栈提至 8 KB、空配置自动退出并透传 `Content-Encoding`；`/api/v1/device/status` 新增 `internal_free_heap` 与 `internal_largest_block`。
+- **触控体验增强**：首页扩大待办复选框热区并为时钟卡增加番茄专注提示；待办页切 `LV_EVENT_SHORT_CLICKED` 防滑屏误触并新增「语音新增」入口；AI 对话页修复用户气泡右对齐并支持音频就绪自动续接录音/朗读；单词页改词书选择浮层并新增「上一词」回看；状态栏胶囊支持点击直达对应页面；设置页新增夜间护眼起止时段调整与公网中继状态展示。
+
+### Flutter 手机 App 性能与功能对齐（`mobile_app/`）
+
+- **性能与功耗优化**：番茄倒计时拆分独立 `ValueNotifier` 终结 1 Hz 全局 5 Tab 重建风暴；`IdleEyes` / `PulsingDot` 改 `CustomPainter(repaint:)` + `RepaintBoundary` 避免穿透液态玻璃；`DeviceClient` 复用长连接 `HttpClient` 并为 SSE 增加 35 s 看门狗；`HomeShell` 接入 `WidgetsBindingObserver` 切后台暂停 SSE/轮询；`SiteCard` 改单 `CustomPaint` 支持 26 周/52 周切换。
+- **功能补齐**：待办支持搜索、今日到期筛选、完整新建/编辑弹窗（备注/精确时间/重复周期）；课表支持手动增删改课程与学期参数管理；设备档案支持编辑；AI 聊天改固定底栏、接入流式接口与停止生成及代码块排版；词库支持左右滑评分、进度条与完成态、删书、加生词、复习历史及断网恢复自动同步；设备页新增待机小眼睛 7 项配置、AI/语音配置、公网中继与 Auth Token 管理。
+
+### 内嵌网页上位机升级（`components/sync_server/web/index.html`）
+
+- 热力图点选改为增量切换 `.sel` 零重建 DOM，遥测优先展示真实内部堆与最大连续块，清理过期旧文案；
+- 新增 AI 多轮流式对话台、天气 Bento 卡片、待机小眼睛与夜间护眼高级配置、公网中继配置、Wi-Fi 扫描配网、待办今日到期筛选与课表周网格预览。
+
+---
+
 ## [2.6.0] — 2026-12-15
 
 **功能：手机端全面重构为 Flutter + `prism_ui` 真实 GPU 光学液态玻璃架构，清理旧 React/Capacitor 框架，并同步固件版本至 `2.6.0`。**

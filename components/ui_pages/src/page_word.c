@@ -80,9 +80,13 @@ static lv_obj_t *s_example_cn_label;
 static lv_obj_t *s_note_label;
 
 static EXT_RAM_BSS_ATTR word_item_t s_word;
+static EXT_RAM_BSS_ATTR word_item_t s_prev_word;
 static bool s_have_word;
+static bool s_have_prev;
 static bool s_revealed;
 static bool s_is_pushed;
+static lv_obj_t *s_book_picker_overlay;
+static lv_obj_t *s_prev_btn;
 
 static void render_card(void);
 
@@ -443,7 +447,20 @@ static void star_toggle_worker(void *arg)
     vTaskDelete(NULL);
 }
 
-static void cycle_book_done_async(void *arg)
+static void book_picker_close(void)
+{
+    if (s_book_picker_overlay != NULL) {
+        lv_obj_delete(s_book_picker_overlay);
+        s_book_picker_overlay = NULL;
+    }
+}
+
+typedef struct {
+    char name[WORD_BOOK_NAME_MAX];
+    char title[WORD_BOOK_TITLE_MAX];
+} book_pick_req_t;
+
+static void book_select_done_async(void *arg)
 {
     char *msg = (char *)arg;
     render_book_badge();
@@ -453,31 +470,186 @@ static void cycle_book_done_async(void *arg)
     }
 }
 
-static void cycle_book_worker(void *arg)
+static void book_select_worker(void *arg)
+{
+    book_pick_req_t *req = (book_pick_req_t *)arg;
+    char *msg = malloc(128);
+    if (req != NULL) {
+        (void)word_set_book(req->name);
+        if (msg != NULL) {
+            snprintf(msg, 128, "已切换词书：%s", req->title);
+        }
+        free(req);
+    }
+    (void)ui_run_async(book_select_done_async, msg);
+    vTaskDelete(NULL);
+}
+
+static void book_picker_backdrop_cb(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_book_picker_overlay) {
+        book_picker_close();
+    }
+}
+
+static void book_picker_close_cb(lv_event_t *e)
+{
+    (void)e;
+    book_picker_close();
+}
+
+static void book_picker_item_cb(lv_event_t *e)
+{
+    lv_obj_t *btn = lv_event_get_target(e);
+    const char *name = (const char *)lv_event_get_user_data(e);
+    if (name == NULL || name[0] == '\0') {
+        book_picker_close();
+        return;
+    }
+    const char *title = (const char *)lv_obj_get_user_data(btn);
+    if (strcmp(name, word_get_book()) == 0) {
+        book_picker_close();
+        return;
+    }
+    book_pick_req_t *req = calloc(1, sizeof(*req));
+    if (req != NULL) {
+        strlcpy(req->name, name, sizeof(req->name));
+        strlcpy(req->title, (title != NULL && title[0]) ? title : name, sizeof(req->title));
+        if (xTaskCreate(book_select_worker, "th_book_sel", 4096, req, 3, NULL) != pdPASS) {
+            free(req);
+            ui_toast("切换失败");
+        }
+    }
+    book_picker_close();
+}
+
+typedef struct {
+    word_book_info_t books[16];
+    size_t count;
+} book_list_payload_t;
+
+static EXT_RAM_BSS_ATTR book_list_payload_t s_picker_books;
+
+static void book_picker_open_async(void *arg)
 {
     (void)arg;
-    word_book_info_t *books = calloc(16, sizeof(word_book_info_t));
-    size_t count = 0;
-    char *msg = malloc(128);
-    if (books != NULL && word_list_books(books, 16, &count) == ESP_OK && count > 1) {
-        const char *cur = word_get_book();
-        size_t idx = 0;
-        for (size_t i = 0; i < count; i++) {
-            if (strcmp(books[i].name, cur) == 0) {
-                idx = i;
-                break;
-            }
-        }
-        const size_t next = (idx + 1) % count;
-        (void)word_set_book(books[next].name);
-        if (msg != NULL) {
-            snprintf(msg, 128, "切换词书：%s", books[next].title);
-        }
-    } else if (msg != NULL) {
-        snprintf(msg, 128, "当前仅有 1 本词书，可在手机 App 上传更多");
+    if (ui_page_current() != UI_PAGE_WORD) {
+        return;
     }
-    free(books);
-    (void)ui_run_async(cycle_book_done_async, msg);
+    book_picker_close();
+
+    if (s_picker_books.count == 0) {
+        ui_toast("暂无可用词书，请在手机 App 或网页端上传");
+        return;
+    }
+
+    s_book_picker_overlay = lv_obj_create(lv_layer_top());
+    if (s_book_picker_overlay == NULL) {
+        return;
+    }
+    lv_obj_remove_style_all(s_book_picker_overlay);
+    lv_obj_set_size(s_book_picker_overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_book_picker_overlay, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_book_picker_overlay, LV_OPA_70, 0);
+    lv_obj_add_flag(s_book_picker_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_book_picker_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_book_picker_overlay, book_picker_backdrop_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *modal = lv_obj_create(s_book_picker_overlay);
+    if (modal == NULL) {
+        book_picker_close();
+        return;
+    }
+    lv_obj_remove_style_all(modal);
+    lv_obj_set_size(modal, 520, 360);
+    lv_obj_center(modal);
+    page_style_surface(modal, UI_CARD_RADIUS);
+    lv_obj_set_style_border_color(modal, UI_COLOR_BORDER_STRONG, 0);
+    lv_obj_set_style_pad_all(modal, 16, 0);
+    lv_obj_set_style_pad_row(modal, 10, 0);
+    lv_obj_set_flex_flow(modal, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(modal, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hdr = lv_obj_create(modal);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *ttl = lv_label_create(hdr);
+    lv_label_set_text_fmt(ttl, "选择词书 (%u)", (unsigned)s_picker_books.count);
+    lv_obj_set_style_text_font(ttl, ui_font(UI_FONT_TITLE), 0);
+    lv_obj_set_style_text_color(ttl, UI_COLOR_TEXT, 0);
+
+    lv_obj_t *cls = lv_button_create(hdr);
+    lv_obj_set_size(cls, 68, 34);
+    page_style_button(cls, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB, true);
+    lv_obj_t *cl = lv_label_create(cls);
+    lv_label_set_text(cl, "关闭");
+    lv_obj_set_style_text_font(cl, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(cl, UI_COLOR_TEXT_SUB, 0);
+    lv_obj_center(cl);
+    lv_obj_add_event_cb(cls, book_picker_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *list = lv_obj_create(modal);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_width(list, LV_PCT(100));
+    lv_obj_set_flex_grow(list, 1);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(list, 8, 0);
+    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+
+    const char *cur = word_get_book();
+    for (size_t i = 0; i < s_picker_books.count; i++) {
+        const word_book_info_t *b = &s_picker_books.books[i];
+        const bool active = (strcmp(b->name, cur) == 0);
+
+        lv_obj_t *row = lv_button_create(list);
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_obj_set_height(row, 48);
+        page_style_button(row,
+                          active ? UI_COLOR_PRIMARY : UI_COLOR_PILL_BG,
+                          active ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT,
+                          false);
+        lv_obj_set_style_radius(row, 10, 0);
+        lv_obj_set_style_pad_hor(row, 14, 0);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_t *name_lbl = lv_label_create(row);
+        lv_label_set_text_fmt(name_lbl, "%s%s", active ? "✓ " : "",
+                              b->title[0] ? b->title : b->name);
+        lv_obj_set_flex_grow(name_lbl, 1);
+        lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_style_text_font(name_lbl, ui_font(UI_FONT_BODY), 0);
+        lv_obj_set_style_text_color(name_lbl,
+                                    active ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT, 0);
+
+        lv_obj_t *cnt_lbl = lv_label_create(row);
+        lv_label_set_text_fmt(cnt_lbl, "%u 词", (unsigned)b->word_count);
+        lv_obj_set_style_text_font(cnt_lbl, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(cnt_lbl,
+                                    active ? UI_COLOR_ON_PRIMARY : UI_COLOR_TEXT_MUTED, 0);
+
+        lv_obj_set_user_data(row, (void *)b->title);
+        lv_obj_add_event_cb(row, book_picker_item_cb, LV_EVENT_CLICKED, (void *)b->name);
+    }
+}
+
+static void list_books_worker(void *arg)
+{
+    (void)arg;
+    size_t count = 0;
+    if (word_list_books(s_picker_books.books, 16, &count) != ESP_OK) {
+        count = 0;
+    }
+    s_picker_books.count = count;
+    (void)ui_run_async(book_picker_open_async, NULL);
     vTaskDelete(NULL);
 }
 
@@ -506,12 +678,31 @@ static void grade_clicked_cb(lv_event_t *e)
     const word_review_result_t grade =
         (word_review_result_t)(uintptr_t)lv_event_get_user_data(e);
 
+    s_prev_word = s_word;
+    s_have_prev = true;
+
     if (s_is_pushed || s_word.id == 0) {
         (void)word_review_by_spelling(s_word.spelling, grade, 0);
     } else {
         (void)word_review(s_word.id, grade);
     }
     request_next_card();
+}
+
+static void prev_word_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_have_prev) {
+        ui_toast("还没有上一词");
+        return;
+    }
+    s_word = s_prev_word;
+    s_have_word = true;
+    s_revealed = true;
+    s_is_pushed = false;
+    s_have_prev = false;
+    render_card();
+    ui_toast("已返回上一词，可重新评分");
 }
 
 static void speak_clicked_cb(lv_event_t *e)
@@ -552,8 +743,8 @@ static void star_clicked_cb(lv_event_t *e)
 static void book_switch_cb(lv_event_t *e)
 {
     (void)e;
-    if (xTaskCreate(cycle_book_worker, "th_book_cy", 4096, NULL, 3, NULL) != pdPASS) {
-        ui_toast("切换失败");
+    if (xTaskCreate(list_books_worker, "th_book_ls", 4096, NULL, 3, NULL) != pdPASS) {
+        ui_toast("打开词书列表失败");
     }
 }
 
@@ -1014,13 +1205,34 @@ static esp_err_t word_create(lv_obj_t *parent)
     lv_obj_set_flex_grow(spacer, 1);
     lv_obj_remove_flag(spacer, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *rst_btn = lv_button_create(stats_card);
+    lv_obj_t *act_row = lv_obj_create(stats_card);
+    lv_obj_remove_style_all(act_row);
+    lv_obj_set_width(act_row, LV_PCT(100));
+    lv_obj_set_height(act_row, 40);
+    lv_obj_set_flex_flow(act_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(act_row, 8, 0);
+    lv_obj_remove_flag(act_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_prev_btn = lv_button_create(act_row);
+    if (s_prev_btn != NULL) {
+        lv_obj_set_flex_grow(s_prev_btn, 1);
+        lv_obj_set_height(s_prev_btn, 40);
+        page_style_button(s_prev_btn, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB, true);
+        lv_obj_t *pl = lv_label_create(s_prev_btn);
+        lv_label_set_text(pl, "上一词");
+        lv_obj_set_style_text_font(pl, ui_font(UI_FONT_SMALL), 0);
+        lv_obj_set_style_text_color(pl, UI_COLOR_TEXT_SUB, 0);
+        lv_obj_center(pl);
+        lv_obj_add_event_cb(s_prev_btn, prev_word_clicked_cb, LV_EVENT_CLICKED, NULL);
+    }
+
+    lv_obj_t *rst_btn = lv_button_create(act_row);
     if (rst_btn != NULL) {
-        lv_obj_set_width(rst_btn, LV_PCT(100));
+        lv_obj_set_flex_grow(rst_btn, 1);
         lv_obj_set_height(rst_btn, 40);
         page_style_button(rst_btn, UI_COLOR_SURFACE_ALT, UI_COLOR_TEXT_SUB, true);
         lv_obj_t *rl = lv_label_create(rst_btn);
-        lv_label_set_text(rl, "重头开始队列");
+        lv_label_set_text(rl, "重头队列");
         lv_obj_set_style_text_font(rl, ui_font(UI_FONT_SMALL), 0);
         lv_obj_set_style_text_color(rl, UI_COLOR_TEXT_SUB, 0);
         lv_obj_center(rl);
@@ -1056,6 +1268,7 @@ static esp_err_t word_on_show(void)
 
 static esp_err_t word_on_hide(void)
 {
+    book_picker_close();
     content_destroy();
     return ESP_OK;
 }

@@ -356,9 +356,11 @@ static void audio_init_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    s_init_result = (s_mic_ok || s_speaker_ok) ? ESP_OK : ESP_ERR_NOT_FOUND;
+    const esp_err_t res = (s_mic_ok || s_speaker_ok) ? ESP_OK : ESP_ERR_NOT_FOUND;
+    s_init_result = res;
     s_init_done = true;
     s_init_task_running = false;
+    (void)sys_event_post_to(VOICE_EVENT, VOICE_EVENT_AUDIO_READY, &res, sizeof(res));
     vTaskDelete(NULL);
 }
 
@@ -1610,40 +1612,36 @@ static esp_err_t voice_speak_post_handler(httpd_req_t *req)
     strlcpy(text_copy, text->valuestring, sizeof(text_copy));
 
     /* Optional TTS tuning (v2.2.0): tone / text_lang / split_method are passed
-     * through verbatim to the endpoint (the gateway maps them to GPT-SoVITS
-     * parameters). Unknown/missing keys are simply absent.
-     *
-     * 构造的是**完整 JSON 对象**（含花括号）——v2.2.0 首版是裸片段
-     * （"tone":…,…），speak_ex 里的 sys_json_parse 解析失败，字段全部
-     * 静默丢失（真机取证：extra_used=52 而 body 一个 extra 字段都没有）。 */
-    char extra[194] = "{";
-    size_t extra_used = 1;
-    static const char *const extra_keys[] = { "tone", "text_lang", "split_method" };
-    for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
-        const cJSON *f = cJSON_GetObjectItemCaseSensitive(root, extra_keys[i]);
-        if (!cJSON_IsString(f) || f->valuestring[0] == '\0') {
-            continue;
+     * through safely via cJSON serialization to prevent JSON injection. */
+    char *extra = NULL;
+    cJSON *extra_obj = cJSON_CreateObject();
+    if (extra_obj != NULL) {
+        static const char *const extra_keys[] = { "tone", "text_lang", "split_method" };
+        size_t added = 0;
+        for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
+            const cJSON *f = cJSON_GetObjectItemCaseSensitive(root, extra_keys[i]);
+            if (!cJSON_IsString(f) || f->valuestring[0] == '\0') {
+                continue;
+            }
+            if (cJSON_AddStringToObject(extra_obj, extra_keys[i], f->valuestring) != NULL) {
+                added++;
+            }
         }
-        const int n = snprintf(extra + extra_used, sizeof(extra) - extra_used,
-                               "%s\"%s\":\"%s\"", (extra_used > 1 ? "," : ""),
-                               extra_keys[i], f->valuestring);
-        if (n < 0 || (size_t)n >= sizeof(extra) - extra_used) {
-            break;   /* over-long input: keep what fits, drop the rest */
+        if (added > 0) {
+            extra = cJSON_PrintUnformatted(extra_obj);
         }
-        extra_used += (size_t)n;
-    }
-    if (extra_used > 1) {
-        extra[extra_used++] = '}';
-        extra[extra_used] = '\0';
+        cJSON_Delete(extra_obj);
     }
     cJSON_Delete(root);
 
     /* 取证日志保留（语音请求频率低）：区分「路由没提取到」和「合成端丢」。
      * 同样是 DEBUG —— 它把用户说的话原样写进串口。 */
-    SYS_LOGD(TAG, "speak req: text='%s' extra='%s'", text_copy, extra);
+    SYS_LOGD(TAG, "speak req: text='%s' extra='%s'", text_copy, extra != NULL ? extra : "{}");
 
-    const esp_err_t err = voice_service_speak_async_ex(text_copy,
-                                                       (extra_used > 1 ? extra : NULL));
+    const esp_err_t err = voice_service_speak_async_ex(text_copy, extra);
+    if (extra != NULL) {
+        cJSON_free(extra);
+    }
     if (err != ESP_OK) {
         return http_reply_esp_error(req, err, "start speak");
     }

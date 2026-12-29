@@ -28,6 +28,7 @@
 static lv_obj_t *s_wifi_dot;
 static lv_obj_t *s_wifi_label;
 static lv_obj_t *s_storage_label;
+static lv_obj_t *s_sys_pill;
 static lv_obj_t *s_sys_label;
 static lv_obj_t *s_time_label;
 static lv_obj_t *s_weather_pill;
@@ -35,6 +36,10 @@ static lv_obj_t *s_weather_label;
 static lv_obj_t *s_sync_pill;
 static lv_obj_t *s_sync_dot;
 static lv_obj_t *s_sync_label;
+
+static bool s_show_telemetry;
+static bool s_clock_seconds;
+static bool s_sys_visible;
 
 static char s_wifi_text[32];
 static lv_color_t s_wifi_color;
@@ -142,6 +147,29 @@ static void pill_set_visible_cached(lv_obj_t *pill, bool *cached, bool visible)
     }
 }
 
+static void statusbar_nav_cb(lv_event_t *e)
+{
+    const ui_page_id_t cur = ui_page_current();
+    if (cur == UI_PAGE_IDLE_FACE || cur == UI_PAGE_SPLASH) {
+        return;
+    }
+    const ui_page_id_t target = (ui_page_id_t)(intptr_t)lv_event_get_user_data(e);
+    if (target < UI_PAGE_MAX && target != cur) {
+        (void)ui_nav_push(target);
+    }
+}
+
+static void make_nav_clickable(lv_obj_t *obj, ui_page_id_t target)
+{
+    if (obj == NULL) {
+        return;
+    }
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(obj, 6);
+    lv_obj_set_style_border_color(obj, UI_COLOR_BORDER_STRONG, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(obj, statusbar_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)target);
+}
+
 lv_obj_t *ui_statusbar_create(lv_obj_t *parent)
 {
     lv_obj_t *bar = lv_obj_create(parent);
@@ -162,15 +190,23 @@ lv_obj_t *ui_statusbar_create(lv_obj_t *parent)
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Left cluster: WiFi status pill + storage pill + system telemetry pill */
+    s_show_telemetry = sys_config_get_bool_or(SYS_KEY_SHOW_TELEMETRY, false);
+    s_clock_seconds = sys_config_get_bool_or(SYS_KEY_CLOCK_SECONDS, false);
+
+    /* Left cluster: WiFi status pill + storage pill + optional system telemetry pill */
     lv_obj_t *left = make_cluster(bar);
     if (left != NULL) {
         lv_obj_set_style_pad_column(left, 6, 0);
-        (void)make_pill(left, true, &s_wifi_dot, &s_wifi_label);
+        lv_obj_t *wifi_pill = make_pill(left, true, &s_wifi_dot, &s_wifi_label);
+        make_nav_clickable(wifi_pill, UI_PAGE_WIFI);
         (void)make_pill(left, false, NULL, &s_storage_label);
-        lv_obj_t *sys_pill = make_pill(left, false, NULL, &s_sys_label);
-        if (sys_pill != NULL) {
-            lv_obj_set_style_pad_hor(sys_pill, 8, 0);
+        s_sys_pill = make_pill(left, false, NULL, &s_sys_label);
+        if (s_sys_pill != NULL) {
+            lv_obj_set_style_pad_hor(s_sys_pill, 8, 0);
+            s_sys_visible = s_show_telemetry;
+            if (!s_show_telemetry) {
+                lv_obj_add_flag(s_sys_pill, LV_OBJ_FLAG_HIDDEN);
+            }
         }
         lv_obj_align(left, LV_ALIGN_LEFT_MID, UI_PAGE_PAD, 0);
     }
@@ -179,13 +215,17 @@ lv_obj_t *ui_statusbar_create(lv_obj_t *parent)
     (void)esp_lv_adapter_fps_stats_enable(NULL, true);
 #endif
 
-    /* True optical centre: digital clock */
+    /* True optical centre: digital clock (tap -> Calendar) */
     s_time_label = lv_label_create(bar);
     if (s_time_label != NULL) {
         lv_obj_set_style_text_font(s_time_label, ui_font(UI_FONT_BODY), 0);
         lv_obj_set_style_text_color(s_time_label, UI_COLOR_TEXT_MUTED, 0);
         lv_label_set_text(s_time_label, UI_STATUS_TIME_UNSYNCED);
         lv_obj_align(s_time_label, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_add_flag(s_time_label, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(s_time_label, 10);
+        lv_obj_add_event_cb(s_time_label, statusbar_nav_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)UI_PAGE_CALENDAR);
     }
 
     /* Right cluster: compact weather pill + sync pill */
@@ -193,10 +233,16 @@ lv_obj_t *ui_statusbar_create(lv_obj_t *parent)
     if (right != NULL) {
         s_weather_pill = make_pill(right, false, NULL, &s_weather_label);
         if (s_weather_pill != NULL) {
+            if (s_weather_label != NULL) {
+                lv_obj_set_style_max_width(s_weather_label, 148, 0);
+                lv_label_set_long_mode(s_weather_label, LV_LABEL_LONG_MODE_DOTS);
+            }
+            make_nav_clickable(s_weather_pill, UI_PAGE_WEATHER);
             lv_obj_add_flag(s_weather_pill, LV_OBJ_FLAG_HIDDEN);
         }
         s_sync_pill = make_pill(right, true, &s_sync_dot, &s_sync_label);
         if (s_sync_pill != NULL) {
+            make_nav_clickable(s_sync_pill, UI_PAGE_TODO);
             lv_obj_add_flag(s_sync_pill, LV_OBJ_FLAG_HIDDEN);
         }
         lv_obj_align(right, LV_ALIGN_RIGHT_MID, -UI_PAGE_PAD, 0);
@@ -270,43 +316,46 @@ esp_err_t ui_statusbar_refresh(void)
         s_storage_init = true;
     }
 
-    /* ---- System telemetry (internal RAM free / CPU load / FPS) ---- */
-    if (s_sys_label != NULL) {
-        const int64_t now_ms = sys_time_ms();
-        if (!s_sys_init || (now_ms - s_sys_last_ms) >= 1000) {
-            s_sys_last_ms = now_ms;
+    /* ---- System telemetry (internal RAM free / CPU load / FPS, opt-in) ---- */
+    if (s_sys_pill != NULL && s_sys_label != NULL) {
+        pill_set_visible_cached(s_sys_pill, &s_sys_visible, s_show_telemetry);
+        if (s_show_telemetry) {
+            const int64_t now_ms = sys_time_ms();
+            if (!s_sys_init || (now_ms - s_sys_last_ms) >= 1000) {
+                s_sys_last_ms = now_ms;
 
-            const size_t free_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u;
-            const uint32_t idle_pct = lv_timer_get_idle();
-            const uint32_t cpu_pct = (idle_pct <= 100u) ? (100u - idle_pct) : 0u;
-            uint32_t fps = 0;
+                const size_t free_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u;
+                const uint32_t idle_pct = lv_timer_get_idle();
+                const uint32_t cpu_pct = (idle_pct <= 100u) ? (100u - idle_pct) : 0u;
+                uint32_t fps = 0;
 #if CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS
-            (void)esp_lv_adapter_get_fps(NULL, &fps);
+                (void)esp_lv_adapter_get_fps(NULL, &fps);
 #endif
-            char text[32];
-            snprintf(text, sizeof(text), "%uK · %u%% · %ufps",
-                     (unsigned)free_kb, (unsigned)cpu_pct, (unsigned)fps);
+                char text[32];
+                snprintf(text, sizeof(text), "%uK · %u%% · %ufps",
+                         (unsigned)free_kb, (unsigned)cpu_pct, (unsigned)fps);
 
-            lv_color_t color = UI_COLOR_TEXT_SUB;
-            if (free_kb < 20u) {
-                color = UI_COLOR_DANGER;
-            } else if (free_kb < 35u) {
-                color = UI_COLOR_WARNING;
-            }
+                lv_color_t color = UI_COLOR_TEXT_SUB;
+                if (free_kb < 20u) {
+                    color = UI_COLOR_DANGER;
+                } else if (free_kb < 35u) {
+                    color = UI_COLOR_WARNING;
+                }
 
-            if (!s_sys_init || strcmp(text, s_sys_text) != 0) {
-                strlcpy(s_sys_text, text, sizeof(s_sys_text));
-                lv_label_set_text(s_sys_label, s_sys_text);
+                if (!s_sys_init || strcmp(text, s_sys_text) != 0) {
+                    strlcpy(s_sys_text, text, sizeof(s_sys_text));
+                    lv_label_set_text(s_sys_label, s_sys_text);
+                }
+                if (!s_sys_init || !lv_color_eq(color, s_sys_color)) {
+                    s_sys_color = color;
+                    lv_obj_set_style_text_color(s_sys_label, color, 0);
+                }
+                s_sys_init = true;
             }
-            if (!s_sys_init || !lv_color_eq(color, s_sys_color)) {
-                s_sys_color = color;
-                lv_obj_set_style_text_color(s_sys_label, color, 0);
-            }
-            s_sys_init = true;
         }
     }
 
-    /* ---- Clock ---- */
+    /* ---- Clock (HH:MM by default to avoid 1 Hz TRIPLE_FULL repaints) ---- */
     if (s_time_label != NULL) {
         if (!sys_time_synced() || st.now_ts <= 0) {
             if (s_clock_synced) {
@@ -318,10 +367,18 @@ esp_err_t ui_statusbar_refresh(void)
             const time_t now = (time_t)st.now_ts;
             struct tm tm_local;
             if (localtime_r(&now, &tm_local) != NULL) {
-                if (!s_clock_synced || tm_local.tm_sec != s_last_sec ||
-                    tm_local.tm_min != s_last_min || tm_local.tm_hour != s_last_hour) {
-                    lv_label_set_text_fmt(s_time_label, "%02d:%02d:%02d",
-                                          tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+                const bool need_update = !s_clock_synced ||
+                                         tm_local.tm_min != s_last_min ||
+                                         tm_local.tm_hour != s_last_hour ||
+                                         (s_clock_seconds && tm_local.tm_sec != s_last_sec);
+                if (need_update) {
+                    if (s_clock_seconds) {
+                        lv_label_set_text_fmt(s_time_label, "%02d:%02d:%02d",
+                                              tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+                    } else {
+                        lv_label_set_text_fmt(s_time_label, "%02d:%02d",
+                                              tm_local.tm_hour, tm_local.tm_min);
+                    }
                     s_last_sec = tm_local.tm_sec;
                     s_last_min = tm_local.tm_min;
                     s_last_hour = tm_local.tm_hour;
@@ -394,4 +451,15 @@ esp_err_t ui_statusbar_refresh(void)
 
     ui_unlock();
     return ESP_OK;
+}
+
+void ui_statusbar_reload_config(void)
+{
+    s_show_telemetry = sys_config_get_bool_or(SYS_KEY_SHOW_TELEMETRY, false);
+    s_clock_seconds = sys_config_get_bool_or(SYS_KEY_CLOCK_SECONDS, false);
+    s_sys_init = false;
+    s_last_sec = -1;
+    s_last_min = -1;
+    s_last_hour = -1;
+    (void)ui_statusbar_refresh();
 }

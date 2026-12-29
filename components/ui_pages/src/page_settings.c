@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "ai_service.h"
+#include "cloud_relay.h"
 #include "idle_face.h"
 #include "schedule_service.h"
 #include "calendar_service.h"
@@ -90,6 +91,8 @@ static lv_obj_t *s_idle_timeout_slider;
 static lv_obj_t *s_idle_timeout_val;
 static lv_obj_t *s_night_toggle_btn;
 static lv_obj_t *s_night_brt_btn;
+static lv_obj_t *s_night_start_btn;
+static lv_obj_t *s_night_end_btn;
 static lv_obj_t *s_idle_style_btn;
 static lv_obj_t *s_idle_theme_btn;
 static lv_obj_t *s_idle_info_btn;
@@ -99,6 +102,10 @@ static lv_obj_t *s_idle_voice_btn;
 static lv_obj_t *s_idle_hide_time_btn;
 static lv_obj_t *s_sched_wknd_btn;
 static bool s_sched_wknd_cache;
+static lv_obj_t *s_show_telem_btn;
+static lv_obj_t *s_clk_sec_btn;
+static bool s_show_telem_cache;
+static bool s_clk_sec_cache;
 
 /* ---- AI & Voice card ---- */
 static const char *const s_ai_models[2] = { "deepseek-chat", "deepseek-reasoner" };
@@ -132,8 +139,10 @@ static char s_word_stats_text[96];
 /* ---- Security card ---- */
 static lv_obj_t *s_auth_label;
 static lv_obj_t *s_url_label;
+static lv_obj_t *s_relay_label;
 static char s_url_text[128];
 static char s_auth_text[96];
+static char s_relay_text[160];
 
 /* ---- Device info card ---- */
 #define INFO_ROW_COUNT 8
@@ -346,7 +355,7 @@ static setting_slider_t s_brightness = {
 };
 static setting_slider_t s_idle_bright = {
     .title = "待机亮度",
-    .min = 0,
+    .min = 5,
     .max = 100,
     .on_change = idle_brightness_changed,
 };
@@ -631,6 +640,8 @@ static void never_sleep_toggle_cb(lv_event_t *e)
 
 static bool s_night_en_cache;
 static int32_t s_night_brt_cache = 20;
+static int32_t s_night_start_cache = 23;
+static int32_t s_night_end_cache = 7;
 static volatile bool s_night_write_pending;
 
 typedef struct {
@@ -638,6 +649,10 @@ typedef struct {
     bool en;
     bool set_brt;
     int32_t brt;
+    bool set_start;
+    int32_t start_h;
+    bool set_end;
+    int32_t end_h;
 } night_write_req_t;
 
 static void night_buttons_sync(void)
@@ -645,13 +660,17 @@ static void night_buttons_sync(void)
     if (!s_night_write_pending) {
         s_night_en_cache = sys_config_get_bool_or(SYS_KEY_NIGHT_EN, false);
         s_night_brt_cache = sys_config_get_i32_or(SYS_KEY_NIGHT_BRT, 20);
+        s_night_start_cache = sys_config_get_i32_or(SYS_KEY_NIGHT_START, 23);
+        s_night_end_cache = sys_config_get_i32_or(SYS_KEY_NIGHT_END, 7);
     }
     const bool en = s_night_en_cache;
     const int32_t brt = s_night_brt_cache;
     if (s_night_toggle_btn != NULL) {
         lv_obj_t *l = lv_obj_get_child(s_night_toggle_btn, 0);
         if (l != NULL) {
-            lv_label_set_text(l, en ? "夜间护眼 23-07：开" : "夜间护眼 23-07：关");
+            lv_label_set_text_fmt(l, "夜间护眼 %02ld-%02ld：%s",
+                                  (long)s_night_start_cache, (long)s_night_end_cache,
+                                  en ? "开" : "关");
         }
         set_button_color(s_night_toggle_btn, en ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
     }
@@ -659,6 +678,18 @@ static void night_buttons_sync(void)
         lv_obj_t *l = lv_obj_get_child(s_night_brt_btn, 0);
         if (l != NULL) {
             lv_label_set_text_fmt(l, "夜间亮度：%ld%%", (long)brt);
+        }
+    }
+    if (s_night_start_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_night_start_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text_fmt(l, "护眼开始：%02ld:00", (long)s_night_start_cache);
+        }
+    }
+    if (s_night_end_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_night_end_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text_fmt(l, "护眼结束：%02ld:00", (long)s_night_end_cache);
         }
     }
 }
@@ -693,6 +724,77 @@ static void sched_wknd_toggle_cb(lv_event_t *e)
     ui_toast(s_sched_wknd_cache ? "课表已开启周末显示（7天）" : "课表已隐藏周末（仅工作日）");
 }
 
+static void statusbar_prefs_btn_sync(void)
+{
+    if (s_show_telem_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_show_telem_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text(l, s_show_telem_cache ? "状态栏遥测：开" : "状态栏遥测：关");
+        }
+        set_button_color(s_show_telem_btn,
+                         s_show_telem_cache ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+    }
+    if (s_clk_sec_btn != NULL) {
+        lv_obj_t *l = lv_obj_get_child(s_clk_sec_btn, 0);
+        if (l != NULL) {
+            lv_label_set_text(l, s_clk_sec_cache ? "时钟显示秒：开" : "时钟显示秒：关");
+        }
+        set_button_color(s_clk_sec_btn,
+                         s_clk_sec_cache ? UI_COLOR_PRIMARY : UI_COLOR_SURFACE_ALT);
+    }
+}
+
+typedef struct {
+    bool is_sec;
+    bool value;
+} sb_pref_req_t;
+
+static void statusbar_pref_save_task(void *arg)
+{
+    sb_pref_req_t *req = (sb_pref_req_t *)arg;
+    if (req != NULL) {
+        (void)sys_config_set_bool(req->is_sec ? SYS_KEY_CLOCK_SECONDS : SYS_KEY_SHOW_TELEMETRY,
+                                  req->value);
+        free(req);
+    }
+    ui_statusbar_reload_config();
+    (void)sys_notify("control_changed", NULL);
+    vTaskDelete(NULL);
+}
+
+static void statusbar_pref_submit(bool is_sec, bool value)
+{
+    sb_pref_req_t *req = calloc(1, sizeof(*req));
+    if (req == NULL) {
+        ui_toast("设置失败：内存不足");
+        return;
+    }
+    req->is_sec = is_sec;
+    req->value = value;
+    if (xTaskCreate(statusbar_pref_save_task, "th_sb_cfg", 3072, req, 3, NULL) != pdPASS) {
+        free(req);
+        ui_toast("设置失败：无法创建任务");
+    }
+}
+
+static void show_telem_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_show_telem_cache = !s_show_telem_cache;
+    statusbar_prefs_btn_sync();
+    statusbar_pref_submit(false, s_show_telem_cache);
+    ui_toast(s_show_telem_cache ? "已开启状态栏系统遥测" : "已关闭状态栏遥测（更省电流畅）");
+}
+
+static void clk_sec_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_clk_sec_cache = !s_clk_sec_cache;
+    statusbar_prefs_btn_sync();
+    statusbar_pref_submit(true, s_clk_sec_cache);
+    ui_toast(s_clk_sec_cache ? "状态栏时钟将显示秒" : "状态栏时钟仅显示时分（每分钟刷新）");
+}
+
 static void night_write_done_async(void *arg)
 {
     (void)arg;
@@ -711,13 +813,21 @@ static void night_write_task(void *arg)
         if (req->set_brt) {
             (void)sys_config_set_i32(SYS_KEY_NIGHT_BRT, req->brt);
         }
+        if (req->set_start) {
+            (void)sys_config_set_i32(SYS_KEY_NIGHT_START, req->start_h);
+        }
+        if (req->set_end) {
+            (void)sys_config_set_i32(SYS_KEY_NIGHT_END, req->end_h);
+        }
         free(req);
     }
+    (void)sys_notify("control_changed", NULL);
     (void)ui_run_async(night_write_done_async, NULL);
     vTaskDelete(NULL);
 }
 
-static void night_write_submit(bool set_en, bool en, bool set_brt, int32_t brt)
+static void night_write_submit_ex(bool set_en, bool en, bool set_brt, int32_t brt,
+                                  bool set_start, int32_t start_h, bool set_end, int32_t end_h)
 {
     s_night_write_pending = true;
     night_write_req_t *req = calloc(1, sizeof(*req));
@@ -730,6 +840,10 @@ static void night_write_submit(bool set_en, bool en, bool set_brt, int32_t brt)
     req->en = en;
     req->set_brt = set_brt;
     req->brt = brt;
+    req->set_start = set_start;
+    req->start_h = start_h;
+    req->set_end = set_end;
+    req->end_h = end_h;
     if (xTaskCreate(night_write_task, "th_night_set", 3072, req, 3, NULL) != pdPASS) {
         free(req);
         s_night_write_pending = false;
@@ -743,8 +857,9 @@ static void night_toggle_cb(lv_event_t *e)
     const bool next = !s_night_en_cache;
     s_night_en_cache = next;
     night_buttons_sync();
-    night_write_submit(true, next, false, 0);
-    ui_toast(next ? "已开启夜间自动护眼 (23:00-07:00)" : "已关闭夜间自动护眼");
+    night_write_submit_ex(true, next, false, 0, false, 0, false, 0);
+    ui_toast(next ? "已开启夜间自动护眼 (%02ld:00-%02ld:00)" : "已关闭夜间自动护眼",
+             (long)s_night_start_cache, (long)s_night_end_cache);
 }
 
 static void night_brt_cycle_cb(lv_event_t *e)
@@ -761,8 +876,42 @@ static void night_brt_cycle_cb(lv_event_t *e)
     }
     s_night_brt_cache = next;
     night_buttons_sync();
-    night_write_submit(false, false, true, next);
+    night_write_submit_ex(false, false, true, next, false, 0, false, 0);
     ui_toast("夜间亮度已设为 %ld%%", (long)next);
+}
+
+static void night_start_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    static const int32_t steps[] = { 21, 22, 23, 0, 1 };
+    int32_t next = steps[0];
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i] == s_night_start_cache) {
+            next = steps[(i + 1) % (sizeof(steps) / sizeof(steps[0]))];
+            break;
+        }
+    }
+    s_night_start_cache = next;
+    night_buttons_sync();
+    night_write_submit_ex(false, false, false, 0, true, next, false, 0);
+    ui_toast("护眼开始时间：%02ld:00", (long)next);
+}
+
+static void night_end_cycle_cb(lv_event_t *e)
+{
+    (void)e;
+    static const int32_t steps[] = { 6, 7, 8, 9 };
+    int32_t next = steps[0];
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i] == s_night_end_cache) {
+            next = steps[(i + 1) % (sizeof(steps) / sizeof(steps[0]))];
+            break;
+        }
+    }
+    s_night_end_cache = next;
+    night_buttons_sync();
+    night_write_submit_ex(false, false, false, 0, false, 0, true, next);
+    ui_toast("护眼结束时间：%02ld:00", (long)next);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1123,11 +1272,11 @@ static void auth_enable_cb(lv_event_t *e)
 
     if (err == ESP_OK) {
         ui_dialog_secret("HTTP 鉴权已开启",
-                         "把下面的 token 填进网页控制台的「访问令牌」。",
+                         "把下面的 token 填进网页控制台或 App 的「访问令牌」。",
                          token,
-                         "串口日志里也有；随时可在这里重新生成。",
+                         "请妥善保存；如需更换随时可在这里重新生成。",
                          "知道了");
-        SYS_LOGW(TAG, "new HTTP auth token: %s", token);
+        SYS_LOGI(TAG, "HTTP auth token rotated");
     } else {
         ui_toast("开启失败：%s", esp_err_to_name(err));
     }
@@ -1155,15 +1304,30 @@ static void reboot_tick(lv_timer_t *timer)
     esp_restart();
 }
 
-static void reboot_cb(lv_event_t *e)
+static void reboot_confirm_cb(lv_event_t *e)
 {
-    (void)e;
+    lv_obj_t *mbox = (lv_obj_t *)lv_event_get_user_data(e);
     ui_toast("重启中…");
     lv_timer_t *timer = lv_timer_create(reboot_tick, 300, NULL);
     if (timer != NULL) {
         lv_timer_set_repeat_count(timer, 1);
     } else {
         esp_restart();
+    }
+    if (mbox != NULL) {
+        lv_msgbox_close(mbox);
+    }
+}
+
+static void reboot_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_obj_t *mbox = ui_dialog_confirm("重启设备",
+                                       "确认立即重启 ToDoHelper？",
+                                       "重启", "取消",
+                                       reboot_confirm_cb, NULL);
+    if (mbox == NULL) {
+        ui_toast("无法打开确认框");
     }
 }
 
@@ -1181,15 +1345,33 @@ static void ai_prompt_summary(const char *prompt, char *out, size_t out_size)
         snprintf(out, out_size, "%s", "");
         return;
     }
-    size_t n = 0;
-    while (p[n] != '\0' && n < 120) {
-        if (((unsigned char)p[n] & 0xC0u) == 0x80u) {
-            break;
+    size_t n = strlen(p);
+    bool truncated = false;
+    if (n > 120) {
+        n = 120;
+        truncated = true;
+        size_t pos = n;
+        while (pos > 0 && (((unsigned char)p[pos - 1] & 0xC0u) == 0x80u)) {
+            pos--;
         }
-        n++;
+        if (pos > 0) {
+            const unsigned char lead = (unsigned char)p[pos - 1];
+            size_t expected = 1;
+            if ((lead & 0x80u) == 0x00u) {
+                expected = 1;
+            } else if ((lead & 0xE0u) == 0xC0u) {
+                expected = 2;
+            } else if ((lead & 0xF0u) == 0xE0u) {
+                expected = 3;
+            } else if ((lead & 0xF8u) == 0xF0u) {
+                expected = 4;
+            }
+            if (n - (pos - 1) < expected) {
+                n = pos - 1;
+            }
+        }
     }
     size_t end = n;
-    bool truncated = true;
     for (size_t i = 0; i < n; i++) {
         if (p[i] == '!' || p[i] == '?') {
             end = i + 1;
@@ -1339,7 +1521,7 @@ static void format_server_url(char *out, size_t out_size)
 
 static void refresh_security_card(void)
 {
-    if (s_url_label == NULL && s_auth_label == NULL) {
+    if (s_url_label == NULL && s_auth_label == NULL && s_relay_label == NULL) {
         return;
     }
     char url[128];
@@ -1351,6 +1533,24 @@ static void refresh_security_card(void)
         snprintf(auth, sizeof(auth), "鉴权：%s · 浏览器打开上方地址访问控制台",
                  sync_server_auth_required() ? "已开启（网页需填 token）" : "未开启");
         label_set_cached(s_auth_label, s_auth_text, sizeof(s_auth_text), auth);
+    }
+
+    if (s_relay_label != NULL) {
+        char rurl[96] = { 0 };
+        (void)sys_config_get_str(SYS_KEY_RELAY_URL, rurl, sizeof(rurl));
+        const bool cfg = cloud_relay_is_configured();
+        const bool conn = cloud_relay_is_connected();
+        char relay_buf[160];
+        if (!cfg) {
+            snprintf(relay_buf, sizeof(relay_buf),
+                     "公网中继：未配置（可在网页或 App 设置 wss:// 地址与密钥）");
+        } else {
+            snprintf(relay_buf, sizeof(relay_buf), "公网中继：%s · %s",
+                     conn ? "已连接" : "重连中", rurl[0] ? rurl : "(已配置)");
+        }
+        label_set_cached(s_relay_label, s_relay_text, sizeof(s_relay_text), relay_buf);
+        lv_obj_set_style_text_color(s_relay_label,
+                                    conn ? UI_COLOR_SUCCESS : UI_COLOR_TEXT_MUTED, 0);
     }
 }
 
@@ -1407,6 +1607,8 @@ static void settings_state_reset(void)
     s_idle_timeout_val = NULL;
     s_night_toggle_btn = NULL;
     s_night_brt_btn = NULL;
+    s_night_start_btn = NULL;
+    s_night_end_btn = NULL;
     s_idle_style_btn = NULL;
     s_idle_theme_btn = NULL;
     s_idle_info_btn = NULL;
@@ -1415,6 +1617,8 @@ static void settings_state_reset(void)
     s_idle_voice_btn = NULL;
     s_idle_hide_time_btn = NULL;
     s_sched_wknd_btn = NULL;
+    s_show_telem_btn = NULL;
+    s_clk_sec_btn = NULL;
 
     s_wake_btn = NULL;
     s_wake_btn_state = -1;
@@ -1433,6 +1637,7 @@ static void settings_state_reset(void)
 
     s_auth_label = NULL;
     s_url_label = NULL;
+    s_relay_label = NULL;
 
     for (int i = 0; i < INFO_ROW_COUNT; i++) {
         s_info_value[i] = NULL;
@@ -1456,6 +1661,7 @@ static void settings_state_reset(void)
     memset(s_info_cache, 0, sizeof(s_info_cache));
     memset(s_url_text, 0, sizeof(s_url_text));
     memset(s_auth_text, 0, sizeof(s_auth_text));
+    memset(s_relay_text, 0, sizeof(s_relay_text));
 }
 
 static void settings_content_destroy(void)
@@ -1715,6 +1921,12 @@ static void build_tab_display(lv_obj_t *pane)
                                     NULL, UI_COLOR_SURFACE_ALT);
     s_night_brt_btn = add_button(night_row, "夜间亮度：20%", night_brt_cycle_cb,
                                  NULL, UI_COLOR_SURFACE_ALT);
+
+    lv_obj_t *night_time_row = add_row(display);
+    s_night_start_btn = add_button(night_time_row, "护眼开始：23:00", night_start_cycle_cb,
+                                   NULL, UI_COLOR_SURFACE_ALT);
+    s_night_end_btn = add_button(night_time_row, "护眼结束：07:00", night_end_cycle_cb,
+                                 NULL, UI_COLOR_SURFACE_ALT);
     night_buttons_sync();
 
     lv_obj_t *idle_row1 = add_row(display);
@@ -1747,6 +1959,15 @@ static void build_tab_display(lv_obj_t *pane)
     s_sched_wknd_btn = add_button(sched_row, "课表周末：隐藏 (5天)", sched_wknd_toggle_cb,
                                   NULL, UI_COLOR_SURFACE_ALT);
     sched_wknd_btn_sync();
+
+    lv_obj_t *sb_row = add_row(display);
+    s_show_telem_cache = sys_config_get_bool_or(SYS_KEY_SHOW_TELEMETRY, false);
+    s_clk_sec_cache = sys_config_get_bool_or(SYS_KEY_CLOCK_SECONDS, false);
+    s_show_telem_btn = add_button(sb_row, "状态栏遥测：关", show_telem_toggle_cb,
+                                  NULL, UI_COLOR_SURFACE_ALT);
+    s_clk_sec_btn = add_button(sb_row, "时钟显示秒：关", clk_sec_toggle_cb,
+                               NULL, UI_COLOR_SURFACE_ALT);
+    statusbar_prefs_btn_sync();
 }
 
 static void build_tab_ai_voice(lv_obj_t *pane)
@@ -1907,6 +2128,12 @@ static void build_tab_security(lv_obj_t *pane)
     lv_obj_t *sec_row = add_row(sec_card);
     add_button(sec_row, "生成并开启 token", auth_enable_cb, NULL, UI_COLOR_PRIMARY);
     add_button(sec_row, "关闭鉴权", auth_disable_cb, NULL, UI_COLOR_SURFACE_ALT);
+
+    s_relay_label = lv_label_create(sec_card);
+    lv_obj_set_width(s_relay_label, LV_PCT(100));
+    lv_label_set_long_mode(s_relay_label, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_font(s_relay_label, ui_font(UI_FONT_SMALL), 0);
+    lv_obj_set_style_text_color(s_relay_label, UI_COLOR_TEXT_MUTED, 0);
 }
 
 static void build_tab_device(lv_obj_t *pane)
@@ -2010,6 +2237,9 @@ static esp_err_t settings_create(lv_obj_t *parent)
 
     s_pending.brightness = sys_config_get_i32_or(SYS_KEY_BRIGHTNESS, 100);
     s_pending.idle_brightness = sys_config_get_i32_or(SYS_KEY_IDLE_BRIGHT, 100);
+    if (s_pending.idle_brightness < 5) {
+        s_pending.idle_brightness = 5;
+    }
     s_pending.idle_timeout = sys_config_get_i32_or(SYS_KEY_IDLE_TIMEOUT, 30);
     if (s_pending.idle_timeout < 0) {
         s_pending.idle_timeout = 0;

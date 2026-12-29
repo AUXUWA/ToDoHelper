@@ -524,6 +524,12 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         return httpd_resp_send(req, NULL, 0);
     }
 
+    char ae[64];
+    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", ae, sizeof(ae)) == ESP_OK &&
+        strstr(ae, "gzip") == NULL) {
+        SYS_LOGD(TAG, "GET / without gzip Accept-Encoding ('%s'); serving embedded gzip", ae);
+    }
+
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     return httpd_resp_send(req, (const char *)index_html_gz_start, len);
@@ -628,10 +634,11 @@ static esp_err_t device_status_get_handler(httpd_req_t *req)
     const char *url = sync_server_url();
     const char *static_ip = wifi_manager_get_static_ip();
 
-    char json[416];
+    char json[512];
     const int n = snprintf(
         json, sizeof(json),
         "{\"uptime_s\":%lld,\"free_heap\":%u,\"min_free_heap\":%u,\"free_psram\":%u,"
+        "\"internal_free_heap\":%u,\"internal_largest_block\":%u,"
         "\"routes\":%u,\"sse_clients\":%u,\"wifi_rssi\":%d,\"wifi_connected\":%s,"
         "\"time_synced\":%s,\"server_ts\":%lld,\"url\":\"%s\",\"url_ip\":\"%s\","
         "\"ip\":\"%s\",\"static_ip\":\"%s\"}",
@@ -639,6 +646,8 @@ static esp_err_t device_status_get_handler(httpd_req_t *req)
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
         (unsigned)esp_get_minimum_free_heap_size(),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
         (unsigned)http_router_count(),
         (unsigned)sync_server_sse_clients(),
         (int)st.wifi_rssi,
@@ -690,7 +699,7 @@ static esp_err_t device_auth_post_handler(httpd_req_t *req)
         return http_reply_bad_request(req, "missing body");
     }
 
-    cJSON *root = cJSON_Parse(body);
+    cJSON *root = sys_json_parse(body, 8);
     free(body);
     if (root == NULL) {
         return http_reply_bad_request(req, "invalid json");
@@ -798,8 +807,10 @@ static esp_err_t reply_control_state(httpd_req_t *req, ui_page_id_t page, bool i
     const int32_t idle_mood = sys_config_get_i32_or(SYS_KEY_IDLE_MOOD, 1);
     const bool idle_voice = sys_config_get_bool_or(SYS_KEY_IDLE_VOICE, true);
     const bool idle_hide_time = sys_config_get_bool_or(SYS_KEY_IDLE_HIDE_TIME, false);
+    const bool show_telemetry = sys_config_get_bool_or(SYS_KEY_SHOW_TELEMETRY, false);
+    const bool clock_seconds = sys_config_get_bool_or(SYS_KEY_CLOCK_SECONDS, false);
 
-    char json[512];
+    char json[576];
     snprintf(json, sizeof(json),
              "{\"page\":\"%s\",\"page_id\":%d,\"brightness\":%u,\"idle\":%s,"
              "\"idle_timeout\":%ld,\"idle_bright\":%ld,"
@@ -807,7 +818,7 @@ static esp_err_t reply_control_state(httpd_req_t *req, ui_page_id_t page, bool i
              "\"night_bright\":%ld,\"night_quiet\":%s,"
              "\"idle_style\":%ld,\"idle_theme\":%ld,\"idle_info\":%ld,"
              "\"idle_touch\":%s,\"idle_mood\":%ld,\"idle_voice\":%s,"
-             "\"idle_hide_time\":%s}",
+             "\"idle_hide_time\":%s,\"show_telemetry\":%s,\"clock_seconds\":%s}",
              page_id_to_name(page), (int)page, (unsigned)brightness,
              idle ? "true" : "false", (long)idle_timeout, (long)idle_bright,
              night_en ? "true" : "false", (long)night_start, (long)night_end,
@@ -815,7 +826,9 @@ static esp_err_t reply_control_state(httpd_req_t *req, ui_page_id_t page, bool i
              (long)idle_style, (long)idle_theme, (long)idle_info,
              idle_touch ? "true" : "false", (long)idle_mood,
              idle_voice ? "true" : "false",
-             idle_hide_time ? "true" : "false");
+             idle_hide_time ? "true" : "false",
+             show_telemetry ? "true" : "false",
+             clock_seconds ? "true" : "false");
     return http_reply_ok(req, json);
 }
 
@@ -841,6 +854,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
     ui_page_id_t reported_page = ui_page_current();
     bool has_idle_override = false;
     bool idle_override = false;
+    bool notify_control = false;
 
     /* 1. Brightness (5..100). Persists to NVS unless "persist": false. */
     const cJSON *j_bright = cJSON_GetObjectItemCaseSensitive(root, "brightness");
@@ -855,6 +869,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
         const bool persist = !cJSON_IsFalse(j_persist);
         if (persist) {
             (void)sys_config_set_i32(SYS_KEY_BRIGHTNESS, val);
+            notify_control = true;
         }
         ui_night_mode_note_manual_brightness();
         (void)th_bsp_set_brightness((uint8_t)val);
@@ -887,6 +902,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
     }
     if (night_changed) {
         ui_night_mode_refresh();
+        notify_control = true;
     }
 
     /* 2. Standby timeout & idle brightness preferences. */
@@ -900,6 +916,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
         }
         (void)sys_config_set_i32(SYS_KEY_IDLE_TIMEOUT, val);
         (void)th_bsp_idle_init();
+        notify_control = true;
     }
 
     const cJSON *j_idle_bright = cJSON_GetObjectItemCaseSensitive(root, "idle_bright");
@@ -911,6 +928,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
             val = 100;
         }
         (void)sys_config_set_i32(SYS_KEY_IDLE_BRIGHT, val);
+        notify_control = true;
     }
 
     /* 2.5 Idle face style, theme, info layer, touch, mood & in-place voice. */
@@ -952,11 +970,30 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
     }
     if (idle_cfg_changed) {
         idle_face_reload_config();
+        notify_control = true;
+    }
+
+    /* 2.6 Status bar preferences (telemetry pill & clock seconds). */
+    bool statusbar_cfg_changed = false;
+    const cJSON *j_telem = cJSON_GetObjectItemCaseSensitive(root, "show_telemetry");
+    if (cJSON_IsBool(j_telem)) {
+        (void)sys_config_set_bool(SYS_KEY_SHOW_TELEMETRY, cJSON_IsTrue(j_telem));
+        statusbar_cfg_changed = true;
+    }
+    const cJSON *j_clksec = cJSON_GetObjectItemCaseSensitive(root, "clock_seconds");
+    if (cJSON_IsBool(j_clksec)) {
+        (void)sys_config_set_bool(SYS_KEY_CLOCK_SECONDS, cJSON_IsTrue(j_clksec));
+        statusbar_cfg_changed = true;
+    }
+    if (statusbar_cfg_changed) {
+        ui_statusbar_reload_config();
+        notify_control = true;
     }
 
     /* 3. Explicit standby toggle. */
     const cJSON *j_idle = cJSON_GetObjectItemCaseSensitive(root, "idle");
     if (cJSON_IsBool(j_idle)) {
+        notify_control = true;
         if (cJSON_IsTrue(j_idle)) {
             (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
             reported_page = UI_PAGE_IDLE_FACE;
@@ -983,6 +1020,7 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
             cJSON_Delete(root);
             return http_reply_bad_request(req, "unknown page");
         }
+        notify_control = true;
         if (target == UI_PAGE_IDLE_FACE) {
             (void)sys_events_post(SYS_EVENT_IDLE_TIMEOUT, NULL, 0);
             reported_page = UI_PAGE_IDLE_FACE;
@@ -1009,6 +1047,9 @@ static esp_err_t device_control_post_handler(httpd_req_t *req)
     }
 
     cJSON_Delete(root);
+    if (notify_control) {
+        (void)sys_notify("control_changed", NULL);
+    }
     return reply_control_state(req, reported_page, idle_override, has_idle_override);
 }
 

@@ -1,7 +1,7 @@
 name: todohelper_mobile
 description: "ToDoHelper companion app with FlClash / Orchestella-Studio Prism UI optical Liquid Glass."
 publish_to: 'none'
-version: 2.6.0+1
+version: 2.7.0+1
 
 environment:
   sdk: '>=3.10.0 <4.0.0'

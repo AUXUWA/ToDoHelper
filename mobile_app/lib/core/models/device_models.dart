@@ -100,6 +100,8 @@ class DeviceStatus {
     this.freeHeap = 0,
     this.minFreeHeap = 0,
     this.freePsram = 0,
+    this.internalFreeHeap = 0,
+    this.internalLargestBlock = 0,
     this.routes = 0,
     this.sseClients = 0,
     this.wifiRssi = 0,
@@ -116,6 +118,8 @@ class DeviceStatus {
   final int freeHeap;
   final int minFreeHeap;
   final int freePsram;
+  final int internalFreeHeap;
+  final int internalLargestBlock;
   final int routes;
   final int sseClients;
   final int wifiRssi;
@@ -132,6 +136,8 @@ class DeviceStatus {
     freeHeap: _asInt(json['free_heap']),
     minFreeHeap: _asInt(json['min_free_heap']),
     freePsram: _asInt(json['free_psram']),
+    internalFreeHeap: _asInt(json['internal_free_heap']),
+    internalLargestBlock: _asInt(json['internal_largest_block']),
     routes: _asInt(json['routes']),
     sseClients: _asInt(json['sse_clients']),
     wifiRssi: _asInt(json['wifi_rssi']),
@@ -159,6 +165,15 @@ class DeviceControlState {
     this.nightEnd = 7,
     this.nightBright = 20,
     this.nightQuiet = false,
+    this.idleStyle = 0,
+    this.idleTheme = 0,
+    this.idleInfo = 1,
+    this.idleTouch = true,
+    this.idleMood = 1,
+    this.idleVoice = true,
+    this.idleHideTime = false,
+    this.showTelemetry = false,
+    this.clockSeconds = false,
   });
 
   final String page;
@@ -172,6 +187,15 @@ class DeviceControlState {
   final int nightEnd;
   final int nightBright;
   final bool nightQuiet;
+  final int idleStyle;
+  final int idleTheme;
+  final int idleInfo;
+  final bool idleTouch;
+  final int idleMood;
+  final bool idleVoice;
+  final bool idleHideTime;
+  final bool showTelemetry;
+  final bool clockSeconds;
 
   DeviceControlState copyWith({
     String? page,
@@ -185,6 +209,15 @@ class DeviceControlState {
     int? nightEnd,
     int? nightBright,
     bool? nightQuiet,
+    int? idleStyle,
+    int? idleTheme,
+    int? idleInfo,
+    bool? idleTouch,
+    int? idleMood,
+    bool? idleVoice,
+    bool? idleHideTime,
+    bool? showTelemetry,
+    bool? clockSeconds,
   }) => DeviceControlState(
     page: page ?? this.page,
     pageId: pageId ?? this.pageId,
@@ -197,6 +230,15 @@ class DeviceControlState {
     nightEnd: nightEnd ?? this.nightEnd,
     nightBright: nightBright ?? this.nightBright,
     nightQuiet: nightQuiet ?? this.nightQuiet,
+    idleStyle: idleStyle ?? this.idleStyle,
+    idleTheme: idleTheme ?? this.idleTheme,
+    idleInfo: idleInfo ?? this.idleInfo,
+    idleTouch: idleTouch ?? this.idleTouch,
+    idleMood: idleMood ?? this.idleMood,
+    idleVoice: idleVoice ?? this.idleVoice,
+    idleHideTime: idleHideTime ?? this.idleHideTime,
+    showTelemetry: showTelemetry ?? this.showTelemetry,
+    clockSeconds: clockSeconds ?? this.clockSeconds,
   );
 
   factory DeviceControlState.fromJson(Map<String, dynamic> json) =>
@@ -206,12 +248,21 @@ class DeviceControlState {
         brightness: _asInt(json['brightness'], 100).clamp(5, 100),
         idle: json['idle'] == true,
         idleTimeout: _asInt(json['idle_timeout'], 30),
-        idleBright: _asInt(json['idle_bright'], 100),
+        idleBright: _asInt(json['idle_bright'], 100).clamp(5, 100),
         nightEnabled: json['night_enabled'] == true,
-        nightStart: _asInt(json['night_start'], 23),
-        nightEnd: _asInt(json['night_end'], 7),
-        nightBright: _asInt(json['night_bright'], 20),
+        nightStart: _asInt(json['night_start'], 23).clamp(0, 23),
+        nightEnd: _asInt(json['night_end'], 7).clamp(0, 23),
+        nightBright: _asInt(json['night_bright'], 20).clamp(5, 100),
         nightQuiet: json['night_quiet'] == true,
+        idleStyle: _asInt(json['idle_style']).clamp(0, 3),
+        idleTheme: _asInt(json['idle_theme']).clamp(0, 4),
+        idleInfo: _asInt(json['idle_info'], 1).clamp(0, 2),
+        idleTouch: json['idle_touch'] != false,
+        idleMood: _asInt(json['idle_mood'], 1).clamp(0, 2),
+        idleVoice: json['idle_voice'] != false,
+        idleHideTime: json['idle_hide_time'] == true,
+        showTelemetry: json['show_telemetry'] == true,
+        clockSeconds: json['clock_seconds'] == true,
       );
 }
 
@@ -295,6 +346,7 @@ class TodoItem {
     this.priority = 0,
     this.repeat = 'none',
     this.updatedAt = 0,
+    this.syncState = 'ok',
   });
 
   final int id;
@@ -305,6 +357,7 @@ class TodoItem {
   final int priority; // 0 normal, 1 important, 2 urgent
   final String repeat; // none | daily | weekdays | weekly
   final int updatedAt;
+  final String syncState; // none | pending | ok | failed
 
   TodoItem copyWith({
     int? id,
@@ -315,6 +368,7 @@ class TodoItem {
     int? priority,
     String? repeat,
     int? updatedAt,
+    String? syncState,
   }) => TodoItem(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -324,6 +378,7 @@ class TodoItem {
     priority: priority ?? this.priority,
     repeat: repeat ?? this.repeat,
     updatedAt: updatedAt ?? this.updatedAt,
+    syncState: syncState ?? this.syncState,
   );
 
   factory TodoItem.fromJson(Map<String, dynamic> json) => TodoItem(
@@ -335,6 +390,7 @@ class TodoItem {
     priority: _asInt(json['priority']).clamp(0, 2),
     repeat: (json['repeat'] ?? 'none').toString(),
     updatedAt: _asInt(json['updated_at']),
+    syncState: (json['sync_state'] ?? 'ok').toString(),
   );
 }
 

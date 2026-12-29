@@ -74,7 +74,7 @@
         "status todo conf"
         "status site site";
     }
-    #list{max-height:360px;overflow-y:auto;padding-right:4px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
+    #list{max-height:min(62vh,640px);overflow-y:auto;padding-right:4px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.16) transparent}
   }
 
   /* ---------- 顶栏（磨砂暗色画廊） ---------- */
@@ -301,8 +301,6 @@
   .row-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
   .grid2>*{min-width:0}
-  #mm-token-guide .grid2{grid-template-columns:1fr}
-  #mm-token-guide code{white-space:normal;word-break:break-all;min-width:0}
   .inline-check{display:flex;align-items:center;gap:10px;min-height:var(--touch);color:var(--text-sub);font-size:13.5px}
   .inline-check input{width:18px;height:18px;accent-color:var(--primary)}
 
@@ -336,7 +334,18 @@
   }
   .seg button:hover{color:var(--text)}
   .seg button.active{background:var(--primary);color:var(--on-primary);font-weight:650}
-  .search{flex:1;min-width:140px;min-height:36px!important;padding:6px 11px!important;font-size:13px!important}
+  .search{flex:1;min-width:120px;min-height:36px!important;padding:6px 11px!important;font-size:13px!important}
+  .search-wrap{display:flex;align-items:center;gap:4px;flex:1;min-width:140px}
+  .ai-chat-log{max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:12px;background:var(--bg);border:1px solid var(--border)}
+  .ai-msg{max-width:86%;padding:8px 12px;border-radius:12px;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word}
+  .ai-msg.user{align-self:flex-end;background:var(--primary);color:var(--on-primary)}
+  .ai-msg.assistant{align-self:flex-start;background:var(--surface-alt);color:var(--text);border:1px solid var(--border)}
+  .w-fc{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
+  .w-fc-day{padding:6px 8px;border-radius:9px;background:var(--bg);border:1px solid var(--border);font-size:11.5px;display:flex;flex-direction:column;gap:2px}
+  .sched-grid{display:grid;gap:3px;margin-top:8px;font-size:11px;overflow-x:auto}
+  .sched-gcell{padding:4px 5px;border-radius:7px;background:var(--bg);border:1px solid var(--border);min-height:32px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
+  .sched-gcell.head{background:transparent;border:none;color:var(--muted);text-align:center;min-height:20px;font-weight:600}
+  .sched-gcell.hit{border-left:3px solid var(--primary);background:var(--surface-alt)}
   .counts{font-size:12px;color:var(--muted);margin-bottom:9px;font-variant-numeric:tabular-nums}
   .toolbar select{flex:0 1 auto;width:auto;min-width:108px;min-height:36px;padding:0 10px;font-size:12.5px}
 
@@ -465,7 +474,7 @@
   .shell-term .hint{color:#71717a}
   .shell-term .row{display:block;border:0;background:transparent;padding:0;margin:0}
 
-  /* ---------- 墨墨 & AI 子分区 ---------- */
+  /* ---------- 词库 & AI 子分区 ---------- */
   .ai-out{
     margin:8px 0 0;padding:11px 13px;background:#08080a;border:1px solid var(--line);
     border-radius:var(--radius-sm);white-space:pre-wrap;word-break:break-word;
@@ -649,9 +658,89 @@
       </div>
 
       <div class="row-actions" style="margin-top:7px;justify-content:space-between">
-        <span class="small muted">夜间自动护眼（23:00–07:00）</span>
+        <span class="small muted" id="rc-night-lbl">夜间自动护眼（23:00–07:00）</span>
         <button class="btn small" type="button" id="rc-night-btn">护眼：关</button>
       </div>
+
+      <details class="more" id="rc-adv" style="margin-top:6px">
+        <summary>待机与护眼高级设置（小眼睛 / 时段 / 状态栏）</summary>
+        <div class="fields" style="padding-top:8px">
+          <div class="grid2">
+            <label class="field"><span>待机超时</span>
+              <select id="rc-idle-timeout">
+                <option value="0">永不休眠</option>
+                <option value="15">15 秒</option>
+                <option value="30">30 秒</option>
+                <option value="60">60 秒</option>
+                <option value="180">3 分钟</option>
+                <option value="300">5 分钟</option>
+              </select></label>
+            <label class="field"><span>待机亮度（5–100%）</span>
+              <input type="number" id="rc-idle-bright" min="5" max="100" value="100"></label>
+          </div>
+          <div class="grid2">
+            <label class="field"><span>护眼开始（时）</span>
+              <input type="number" id="rc-night-start" min="0" max="23" value="23"></label>
+            <label class="field"><span>护眼结束（时）</span>
+              <input type="number" id="rc-night-end" min="0" max="23" value="7"></label>
+          </div>
+          <label class="field"><span>夜间护眼亮度（5–100%）</span>
+            <input type="number" id="rc-night-bright" min="5" max="100" value="20"></label>
+          <div class="grid2">
+            <label class="field"><span>眼型</span>
+              <select id="rc-idle-style">
+                <option value="0">经典线框</option><option value="1">胶囊眼</option>
+                <option value="2">像素风</option><option value="3">猫眼</option>
+              </select></label>
+            <label class="field"><span>配色</span>
+              <select id="rc-idle-theme">
+                <option value="0">纯白</option><option value="1">冰蓝</option>
+                <option value="2">暖琥珀</option><option value="3">薄荷绿</option>
+                <option value="4">智能随动</option>
+              </select></label>
+          </div>
+          <div class="grid2">
+            <label class="field"><span>待机信息层</span>
+              <select id="rc-idle-info">
+                <option value="0">纯净眼睛</option><option value="1">时钟专注</option>
+                <option value="2">极简仪表</option>
+              </select></label>
+            <label class="field"><span>性格</span>
+              <select id="rc-idle-mood">
+                <option value="0">安静</option><option value="1">灵动</option><option value="2">整活</option>
+              </select></label>
+          </div>
+          <div class="row-actions" style="gap:12px">
+            <label class="inline-check" style="min-height:28px;font-size:12px"><input type="checkbox" id="rc-idle-touch"><span>触控互动</span></label>
+            <label class="inline-check" style="min-height:28px;font-size:12px"><input type="checkbox" id="rc-idle-voice"><span>原位语音</span></label>
+            <label class="inline-check" style="min-height:28px;font-size:12px"><input type="checkbox" id="rc-idle-hidetime"><span>隐藏时间</span></label>
+            <label class="inline-check" style="min-height:28px;font-size:12px"><input type="checkbox" id="rc-show-telem"><span>状态栏遥测</span></label>
+            <label class="inline-check" style="min-height:28px;font-size:12px"><input type="checkbox" id="rc-clk-sec"><span>时钟显示秒</span></label>
+          </div>
+          <div class="row-actions" style="margin-top:6px">
+            <button class="btn small primary" type="button" id="rc-adv-save">保存高级配置</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 天气 Bento 卡片 -->
+    <section class="card" id="weather-card" aria-labelledby="w-title">
+      <div class="card-head" style="margin-bottom:6px">
+        <h2 id="w-title">天气</h2>
+        <span class="rc-state-pill" id="w-city">—</span>
+        <span class="spacer"></span>
+        <button class="btn small" type="button" id="w-locate" title="按 IP 自动定位城市">定位</button>
+        <button class="btn small" type="button" id="w-refresh">刷新</button>
+        <button class="btn small" type="button" id="w-cast">上屏</button>
+      </div>
+      <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+        <span class="mono" id="w-temp" style="font-size:28px;font-weight:700;line-height:1">--°</span>
+        <span id="w-cond" style="font-size:14px;font-weight:600">未同步</span>
+        <span class="small muted" id="w-meta"></span>
+      </div>
+      <p class="small muted" id="w-advice" style="margin:5px 0 0" hidden></p>
+      <div class="w-fc" id="w-forecast"></div>
     </section>
 
     <!-- 番茄专注 Bento 卡片 -->
@@ -701,6 +790,35 @@
             <button class="btn small danger" type="button" id="dev-static-ip-clear">改回 DHCP</button>
           </div>
         </details>
+
+        <details class="more" id="relay-box" style="margin-top:6px">
+          <summary>公网中继（cloud_relay）<span class="stamp" id="relay-state" style="margin-left:6px">未读取</span></summary>
+          <div class="fields" style="padding-top:6px">
+            <input type="url" id="relay-url" placeholder="wss://relay.example.com/tunnel" aria-label="中继地址">
+            <input type="password" id="relay-key" placeholder="Device Key（留空不改）" aria-label="设备密钥" style="margin-top:6px">
+            <div class="row-actions" style="margin-top:6px">
+              <button class="btn small primary" type="button" id="relay-save">保存中继</button>
+              <button class="btn small danger" type="button" id="relay-clear">停用</button>
+              <button class="btn small" type="button" id="relay-refresh">刷新</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="more" id="wifi-box" style="margin-top:6px">
+          <summary>Wi-Fi 扫描配网</summary>
+          <div class="fields" style="padding-top:6px">
+            <div class="row-actions">
+              <button class="btn small primary" type="button" id="wifi-scan-btn">扫描附近热点</button>
+              <span class="small muted" id="wifi-scan-note"></span>
+            </div>
+            <ul class="ap-list" id="wifi-ap-list" style="margin-top:6px"></ul>
+            <div class="pass-wrap" id="wifi-conn-box" style="margin-top:6px" hidden>
+              <input type="text" id="wifi-ssid" placeholder="SSID" readonly style="flex:0 1 160px">
+              <input type="password" id="wifi-pass" placeholder="Wi-Fi 密码（开放网络留空）">
+              <button class="btn small primary" type="button" id="wifi-conn-btn">连接</button>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
     </div><!-- /col-status -->
@@ -744,9 +862,13 @@
         <div class="seg" id="filters" role="group" aria-label="筛选">
           <button type="button" class="active" data-filter="all">全部</button>
           <button type="button" data-filter="open">未完成</button>
+          <button type="button" data-filter="today">今日到期</button>
           <button type="button" data-filter="done">已完成</button>
         </div>
-        <input class="search" type="text" id="search" placeholder="搜索标题或备注…" aria-label="搜索待办">
+        <div class="search-wrap">
+          <input class="search" type="text" id="search" placeholder="搜索标题或备注…" aria-label="搜索待办">
+          <button class="btn small" type="button" id="search-clear" title="清空搜索" hidden>×</button>
+        </div>
         <select id="sort" aria-label="排序方式" title="只影响本页显示顺序，不改设备上的数据">
           <option value="device">设备顺序</option>
           <option value="due">按到期</option>
@@ -764,7 +886,10 @@
       </div>
       <div class="counts" id="counts"></div>
       <div class="bulk" id="bulk" role="status" aria-live="polite" hidden>
-        <div class="bulk-title" id="bulk-title"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div class="bulk-title" id="bulk-title"></div>
+          <button class="btn small" type="button" id="bulk-close" title="关闭横幅" style="min-height:24px;padding:0 7px">×</button>
+        </div>
         <ul class="bulk-list" id="bulk-list"></ul>
       </div>
       <ul class="list" id="list"></ul>
@@ -882,6 +1007,7 @@
           <input type="file" id="sched-file-input" accept=".wakeup_schedule,.ics,.json,.txt,text/calendar,application/json,text/plain" hidden>
           <button class="btn small" type="button" id="sched-paste-toggle">粘贴导入</button>
           <button class="btn small" type="button" id="sched-cast-btn">上屏</button>
+          <button class="btn small" type="button" id="sched-view-toggle">周网格</button>
           <button class="btn small" type="button" id="sched-refresh-btn">刷新</button>
         </div>
         <div id="sched-paste-box" hidden style="margin-top:8px">
@@ -944,6 +1070,7 @@
           </div>
         </details>
 
+        <div class="sched-grid" id="sched-grid" hidden></div>
         <ul class="sched-list" id="sched-list"></ul>
       </div>
     </details>
@@ -995,6 +1122,25 @@
         <span class="stamp" id="ai-state">状态未知</span>
       </summary>
       <div class="fields" style="padding-top:10px">
+
+        <!-- 子块 0：多轮流式对话台 -->
+        <details class="sub" open>
+          <summary>多轮流式对话台（DeepSeek）</summary>
+          <div class="fields">
+            <div class="ai-chat-log" id="ai-chat-log">
+              <div class="small muted">展开后自动同步历史对话，直接提问即可流式回复。</div>
+            </div>
+            <div class="add-row">
+              <input type="text" id="ai-chat-input" maxlength="1000" placeholder="输入问题或指令，Enter 发送…" aria-label="AI 对话输入">
+              <button class="btn small primary" type="button" id="ai-chat-send">发送</button>
+              <button class="btn small danger" type="button" id="ai-chat-stop" hidden>停止</button>
+            </div>
+            <div class="row-actions">
+              <button class="btn small" type="button" id="ai-chat-reload">同步历史</button>
+              <button class="btn small danger" type="button" id="ai-chat-clear">清空历史</button>
+            </div>
+          </div>
+        </details>
 
         <!-- 子块 1：AI 对话设置 -->
         <details class="sub">
@@ -1052,6 +1198,8 @@
         <details class="sub" open>
           <summary>本地语音服务（电脑网关）<span class="pill" id="voice-gw-pill" style="cursor:default"><i class="dot"></i><span id="voice-gw-state">未检测</span></span></summary>
           <div class="fields">
+            <label class="field"><span>网关地址（IP:端口）</span>
+              <input type="text" id="voice-gw-host" placeholder="192.168.1.100:8081"></label>
             <div class="row-actions">
               <button class="btn small" type="button" id="voice-gw-check">检测</button>
               <button class="btn small primary" type="button" id="voice-gw-apply" title="把网关的 /asr 与 /tts 填进语音端点并保存">一键填写</button>
@@ -1225,7 +1373,8 @@ var PUSH_TODO = { todo_changed: 1, todo_done: 1, sync_started: 1, sync_done: 1 }
 var PUSH_NET = { net_online: 1, net_offline: 1, wifi_connected: 1, wifi_failed: 1 };
 var PUSH_ALL = ["todo_changed", "todo_done", "todo_due", "sync_started", "sync_done",
                 "net_online", "net_offline", "wifi_connected", "wifi_failed",
-                "weather_changed", "word_reviewed", "word_updated", "focus_changed", "focus_done", "schedule_changed"];
+                "weather_changed", "word_reviewed", "word_updated", "focus_changed", "focus_done",
+                "schedule_changed", "site_changed", "control_changed"];
 var REPEAT_TEXT = { none: "", daily: "每日", weekdays: "工作日", weekly: "每周" };
 /* 推送看门狗：设备每 15 s 发一次 ": keepalive" 注释（见 sync_server.c），
    所以超过 30 s 一个字节都没收到，就说明连接已经半开或断了 —— 必须重连并恢复轮询兜底，
@@ -1323,8 +1472,7 @@ function setPill(id, state, text) {
    ======================================================================== */
 
 var queue = Promise.resolve();
-/* 墨墨的「保存并校验」「探测能力」「拉取今日词表」会真的绕到外网，最长 60 秒。
-   它们如果挤在公共队列里，整页其它请求会被一起堵死，所以单独给一条链。 */
+/* 长耗时请求（AI/词库大文件/记忆导入）：走独立队列，不阻塞常规操作。 */
 var slowQueue = Promise.resolve();
 
 /* 设备只开 5 个 socket（SSE 常占 1 个），普通请求一律排队，避免把自己挤掉。 */
@@ -1335,7 +1483,7 @@ function api(path, options) {
   return result;
 }
 
-/* 长耗时请求（墨墨）：走独立的队列，不阻塞列表/勾选这些常规操作。 */
+/* 长耗时请求：走独立的队列，不阻塞列表/勾选这些常规操作。 */
 function apiSlow(path, options) {
   var run = function () { return request(path, options || {}); };
   var result = slowQueue.then(run, run);
@@ -1354,7 +1502,6 @@ var MSG_TEXT = {
   "no TTS endpoint configured (POST /api/v1/voice/config)": "没配置语音合成端点",
   "invalid json": "请求内容不是合法 JSON",
   "internal error": "设备内部错误",
-  "invalid json": "请求内容不是合法 JSON",
   "not found": "设备上找不到这一项",
   "unauthorized": "未通过身份令牌校验",
   "bad request": "请求不合法",
@@ -1673,10 +1820,18 @@ function renderDevice(err) {
             : ((info.sd_available ? "SD " : "Flash ") + fmtBytes(info.storage_free_bytes));
   addRow("存储", stVal, info.storage_available ? (!info.storage_free_bytes ? "warn" : "") : "err");
 
-  /* 5. 内存 / 运行 */
+  /* 5. 内存 / 运行（优先展示真实内部 RAM 与最大连续块） */
   if (status) {
-    var memVal = "堆 " + fmtBytes(status.free_heap) + " / PSRAM " + fmtBytes(status.free_psram) +
-                 " · " + fmtDuration(status.uptime_s);
+    var memVal;
+    if (typeof status.internal_free_heap === "number") {
+      memVal = "内部 " + fmtBytes(status.internal_free_heap) +
+               (typeof status.internal_largest_block === "number" ? " (块 " + fmtBytes(status.internal_largest_block) + ")" : "") +
+               " / PSRAM " + fmtBytes(status.free_psram) +
+               " · " + fmtDuration(status.uptime_s);
+    } else {
+      memVal = "堆 " + fmtBytes(status.free_heap) + " / PSRAM " + fmtBytes(status.free_psram) +
+               " · " + fmtDuration(status.uptime_s);
+    }
     addRow("内存/运行", memVal);
   } else {
     addRow("内存/运行", "状态未取到", "warn");
@@ -1827,9 +1982,18 @@ function loadAll() {
 
 function visibleItems() {
   var key = keyword.trim().toLowerCase();
+  var now = new Date();
+  var ty = now.getFullYear(), tm = now.getMonth(), td = now.getDate();
   var list = items.filter(function (item) {
     if (filter === "open" && item.done) { return false; }
     if (filter === "done" && !item.done) { return false; }
+    if (filter === "today") {
+      if (item.done) { return false; }
+      var due = Number(item.due_ts) || 0;
+      if (due <= 0) { return false; }
+      var d = new Date(due * 1000);
+      if (d.getFullYear() !== ty || d.getMonth() !== tm || d.getDate() !== td) { return false; }
+    }
     if (key) {
       var hay = ((item.title || "") + " " + (item.desc || "")).toLowerCase();
       if (hay.indexOf(key) < 0) { return false; }
@@ -2206,14 +2370,14 @@ var armedBulkTimer = 0;
 function bulkButtonReset() {
   var done = $("bulk-done");
   var clear = $("bulk-clear");
-  done.textContent = "全部标记完成";
+  done.textContent = "全完成";
   done.classList.remove("armed");
-  clear.textContent = "清除已完成";
+  clear.textContent = "清已完成";
   clear.classList.remove("armed");
 }
 function armBulk(kind) {
   var btn = $(kind === "done" ? "bulk-done" : "bulk-clear");
-  var idle = kind === "done" ? "全部标记完成" : "清除已完成";
+  var idle = kind === "done" ? "全完成" : "清已完成";
   if (armedBulk === kind) {
     armedBulk = "";
     clearTimeout(armedBulkTimer);
@@ -2385,7 +2549,7 @@ $("sync-all").addEventListener("click", function (event) {
   });
 });
 
-$("reload").addEventListener("click", function () { loadAll(); loadDevice(); loadMaimemo(); });
+$("reload").addEventListener("click", function () { loadAll(); loadDevice(); loadWordbook(); });
 $("dev-refresh").addEventListener("click", function () { loadDevice(); });
 $("banner-retry").addEventListener("click", function () {
   hideBanner();
@@ -2474,8 +2638,26 @@ $("filters").addEventListener("click", function (event) {
 
 $("search").addEventListener("input", function (event) {
   keyword = event.target.value;
+  if ($("search-clear")) { $("search-clear").hidden = !keyword; }
   renderList();
 });
+
+if ($("search-clear")) {
+  $("search-clear").addEventListener("click", function () {
+    keyword = "";
+    $("search").value = "";
+    $("search-clear").hidden = true;
+    renderList();
+    $("search").focus();
+  });
+}
+
+if ($("bulk-close")) {
+  $("bulk-close").addEventListener("click", function () {
+    bulk.shown = false;
+    bulkRender();
+  });
+}
 
 $("empty-action").addEventListener("click", function (event) {
   var act = event.currentTarget.dataset.act;
@@ -2737,14 +2919,25 @@ $("wb-up-go").addEventListener("click", function () {
   var title = $("wb-up-title").value.trim() || rawName;
   if (!rawName) { toast("请输入合法的词书代号", "warn"); return; }
   mmSetBusy("wb-up-go", true, "转换并上传中…", "上传到 SD 卡");
+  var ctrl = new AbortController();
+  var upTimer = setTimeout(function () { ctrl.abort(); }, 90000);
   file.text().then(function (txt) {
     var jsonl = wbConvertToJsonl(txt, file.name, title);
     var headers = { "Content-Type": "application/x-ndjson" };
     if (token) { headers["X-Auth-Token"] = token; }
     return fetch("/api/v1/words/books/upload?name=" + encodeURIComponent(rawName) + "&activate=1", {
-      method: "POST", headers: headers, body: jsonl
+      method: "POST", headers: headers, body: jsonl, signal: ctrl.signal
     });
-  }).then(function (r) { return r.json(); }).then(function (res) {
+  }).then(function (r) {
+    return r.text().then(function (bodyText) {
+      var res = null;
+      try { res = JSON.parse(bodyText); } catch (e) { /* non-json */ }
+      if (!r.ok) {
+        throw new Error((res && res.msg) || ("HTTP " + r.status));
+      }
+      return res;
+    });
+  }).then(function (res) {
     if (res && res.code === 0) {
       setText($("wb-up-note"), "上传成功：" + rawName + "（" + ((res.data && res.data.lines) || 0) + " 行，已自动切换）");
       toast("词书上传成功", "ok");
@@ -2753,9 +2946,11 @@ $("wb-up-go").addEventListener("click", function () {
       throw new Error((res && res.msg) || "上传失败");
     }
   }).catch(function (err) {
-    setText($("wb-up-note"), "上传失败：" + err.message);
-    toast("上传失败：" + err.message, "err");
+    var msg = (err && err.name === "AbortError") ? "上传超时" : ((err && err.message) || String(err));
+    setText($("wb-up-note"), "上传失败：" + msg);
+    toast("上传失败：" + msg, "err");
   }).then(function () {
+    clearTimeout(upTimer);
     mmSetBusy("wb-up-go", false, "", "上传到 SD 卡");
   });
 });
@@ -2794,10 +2989,14 @@ $("wb-nb-push").addEventListener("click", function () {
 $("wb-export-mem").addEventListener("click", function () {
   api("/api/v1/words/memory", { timeoutMs: 15000 }).then(function (data) {
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = "todohelper-word-memory-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
     a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
     toast("已导出记忆档案", "ok");
   }).catch(function (err) { reportError(err, "导出记忆"); });
 });
@@ -2954,10 +3153,24 @@ $("ai-test").addEventListener("click", function () {
 /* ---------- 本地语音服务（电脑网关）与文本转语音（v2.1.0） ---------- */
 
 var VOICE_GW_KEY = "voice_gw_host";
-function voiceGwBase() {
-  var host = localStorage.getItem(VOICE_GW_KEY);
-  return "http://" + (host || "192.168.1.100:8081");
+function voiceGwHost() {
+  var inp = $("voice-gw-host");
+  var fromInp = inp ? inp.value.trim() : "";
+  var host = fromInp || (localStorage.getItem(VOICE_GW_KEY) || "192.168.1.100:8081");
+  return host.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
 }
+function voiceGwBase() {
+  return "http://" + voiceGwHost();
+}
+(function initVoiceGwInput() {
+  var inp = $("voice-gw-host");
+  if (!inp) { return; }
+  try { inp.value = localStorage.getItem(VOICE_GW_KEY) || "192.168.1.100:8081"; } catch (e) {}
+  inp.addEventListener("change", function () {
+    var v = inp.value.trim();
+    try { if (v) { localStorage.setItem(VOICE_GW_KEY, v); } } catch (e) {}
+  });
+})();
 
 function voiceGwSetState(text, cls) {
   var pill = $("voice-gw-pill");
@@ -2967,13 +3180,17 @@ function voiceGwSetState(text, cls) {
 }
 
 $("voice-gw-check").addEventListener("click", function () {
-  var host = prompt("网关地址（电脑IP:端口）", localStorage.getItem(VOICE_GW_KEY) || "192.168.1.100:8081");
-  if (host === null) { return; }
-  host = host.trim();
-  if (host) { localStorage.setItem(VOICE_GW_KEY, host); }
+  var host = voiceGwHost();
+  if (!host) { toast("请先输入网关地址（IP:端口）", "warn"); return; }
+  try { localStorage.setItem(VOICE_GW_KEY, host); } catch (e) {}
   voiceGwSetState("检测中…");
-  fetch(voiceGwBase() + "/health", { signal: (new AbortController()).signal })
-    .then(function (r) { return r.json(); })
+  var ctrl = new AbortController();
+  var t = setTimeout(function () { ctrl.abort(); }, 5000);
+  fetch(voiceGwBase() + "/health", { signal: ctrl.signal })
+    .then(function (r) {
+      if (!r.ok) { throw new Error("HTTP " + r.status); }
+      return r.json();
+    })
     .then(function (h) {
       if (h.ok && h.gptsovits) {
         voiceGwSetState("在线（模型已加载）", "ok");
@@ -2983,9 +3200,10 @@ $("voice-gw-check").addEventListener("click", function () {
         voiceGwSetState("异常", "err");
       }
     })
-    .catch(function () {
-      voiceGwSetState("离线（电脑侧服务没起？）", "err");
-    });
+    .catch(function (err) {
+      voiceGwSetState((err && err.name === "AbortError") ? "检测超时（5s）" : "离线（电脑侧服务没起？）", "err");
+    })
+    .then(function () { clearTimeout(t); });
 });
 
 $("voice-gw-apply").addEventListener("click", function () {
@@ -3110,9 +3328,12 @@ $("ai-voice-clear").addEventListener("click", function () {
     $("ai-asr").value = "";
     $("ai-tts").value = "";
     if (state) {
-      $("ai-voice-state").textContent =
-        (state.asr_configured ? "识别端点已配" : "识别端点未配") + " · " +
-        (state.tts_configured ? "合成端点已配" : "合成端点未配");
+      var bits = [];
+      bits.push(state.microphone ? "麦克风已就绪" : "无麦克风");
+      bits.push(state.speaker ? "扬声器已就绪" : "无扬声器");
+      bits.push(state.asr_configured ? "识别端点已配" : "识别端点未配");
+      bits.push(state.tts_configured ? "合成端点已配" : "合成端点未配");
+      $("ai-voice-state").textContent = bits.join(" · ");
     }
     toast("已清除识别与合成端点", "ok");
   }).catch(function (err) {
@@ -3167,9 +3388,11 @@ function loadOta() {
 
 /* 设备真正写进去多少字节 —— 比浏览器「已经交给 socket 多少」准。 */
 var otaPollTimer = null;
+var otaDeviceWriting = false;
 function otaPollProgress() {
   loadOta().then(function (state) {
-    if (!state || state.total === 0 || state.state !== "writing") { return; }
+    if (!state || state.total === 0 || state.state !== "writing" || !(state.written > 0)) { return; }
+    otaDeviceWriting = true;
     var pct = Math.round((state.written / state.total) * 100);
     otaSetProgress(pct, pct + "%（设备已写入 " +
                    Math.round(state.written / 1024) + " KB）");
@@ -3189,6 +3412,7 @@ $("ota-upload").addEventListener("click", function () {
   }
 
   otaSetState("上传中");
+  otaDeviceWriting = false;
   otaSetProgress(0, "0%");
   setText($("ota-result"), "");
   $("ota-upload").disabled = true;
@@ -3199,15 +3423,14 @@ $("ota-upload").addEventListener("click", function () {
   xhr.setRequestHeader("Content-Type", "application/octet-stream");
   if (token) { xhr.setRequestHeader("X-Auth-Token", token); }
 
-  /* 浏览器的 onprogress 只说明「字节交给了 socket」；设备把固件写进 flash
-   * 还要好几秒，那段时间进度条会一直停在 100%。所以同时轮询设备自己的
-   * 写入进度（/ota/status 里的 written/total）。 */
+  /* 先用 XHR 上传进度展示 0%~95%，等设备端 /ota/status 返回真实写入字节后无缝接管。 */
   if (otaPollTimer) { clearInterval(otaPollTimer); }
   otaPollTimer = setInterval(otaPollProgress, 1000);
 
   xhr.upload.onprogress = function (e) {
-    if (e.lengthComputable && !otaPollTimer) {
-      otaSetProgress((e.loaded / e.total) * 100, Math.round((e.loaded / e.total) * 100) + "%");
+    if (e.lengthComputable && !otaDeviceWriting) {
+      var upPct = Math.min(95, (e.loaded / e.total) * 95);
+      otaSetProgress(upPct, "上传中 " + Math.round(upPct) + "%");
     }
   };
   xhr.onload = function () {
@@ -3521,10 +3744,8 @@ function mmRenderHistory(data, err) {
   } else if (count > MM_HIST_MAX_ROWS) {
     note = "共 " + count + " 条，这里显示最近 " + MM_HIST_MAX_ROWS + " 条。";
   } else {
-    note = "共 " + count + " 条（设备端记录，最新在前）。";
+    note = "共 " + count + " 条（设备端 SSP-MMC 复习记录，最新在前）。";
   }
-  note += " 墨墨开放 API 没有提交评分的接口，所以这些记录不会让墨墨 App 的「今日 N/M」增加；" +
-          "开启上面的回传开关后，设备会用 advance_study 把学过的词排回复习计划。";
   setText($("mm-hist-note"), note);
 }
 
@@ -3781,6 +4002,9 @@ function sseHandle(name) {
   if (name === "focus_changed") { loadFocus(); return; }
   if (name === "word_updated" || name === "word_reviewed") { if ($("wordbook") && $("wordbook").open) { loadWordbook(); } return; }
   if (name === "schedule_changed") { loadSchedule(); return; }
+  if (name === "site_changed") { loadSite(); return; }
+  if (name === "control_changed") { loadControl(); return; }
+  if (name === "weather_changed" && typeof loadWeather === "function") { loadWeather(); return; }
   if (PUSH_TODO[name]) { scheduleRefresh(); return; }
   if (PUSH_NET[name]) { scheduleDeviceRefresh(); return; }
 }
@@ -3835,7 +4059,14 @@ var RC_PAGE_NAME = {
   word: "单词", ai: "AI 对话", settings: "设置", idle: "待机中", focus: "番茄专注",
   site: "站点动态"
 };
-var rcState = { page: "home", brightness: 100, idle: false, night_enabled: false, night_bright: 20 };
+var rcState = {
+  page: "home", brightness: 100, idle: false,
+  idle_timeout: 30, idle_bright: 100,
+  night_enabled: false, night_start: 23, night_end: 7, night_bright: 20,
+  idle_style: 0, idle_theme: 0, idle_info: 1, idle_touch: true,
+  idle_mood: 1, idle_voice: true, idle_hide_time: false,
+  show_telemetry: false, clock_seconds: false
+};
 var fcState = { state: "idle", phase: "work", remaining_sec: 1500, today_sessions: 0, today_minutes: 0, label: "专注时光" };
 var rcBrightTimer = 0;
 
@@ -3855,6 +4086,9 @@ function renderControl() {
     nightBtn.textContent = rcState.night_enabled ? ("护眼：开 (" + rcState.night_bright + "%)") : "护眼：关";
     nightBtn.className = "btn small" + (rcState.night_enabled ? " primary" : "");
   }
+  if ($("rc-night-lbl")) {
+    $("rc-night-lbl").textContent = "夜间自动护眼（" + pad2(rcState.night_start) + ":00–" + pad2(rcState.night_end) + ":00）";
+  }
   var slider = $("rc-bright");
   var val = $("rc-bright-val");
   if (slider && document.activeElement !== slider) { slider.value = String(rcState.brightness); }
@@ -3867,6 +4101,22 @@ function renderControl() {
       btns[i].classList.toggle("active", active);
     }
   }
+  var syncVal = function (id, v) { var n = $(id); if (n && document.activeElement !== n) { n.value = String(v); } };
+  var syncChk = function (id, v) { var n = $(id); if (n) { n.checked = !!v; } };
+  syncVal("rc-idle-timeout", rcState.idle_timeout);
+  syncVal("rc-idle-bright", rcState.idle_bright);
+  syncVal("rc-night-start", rcState.night_start);
+  syncVal("rc-night-end", rcState.night_end);
+  syncVal("rc-night-bright", rcState.night_bright);
+  syncVal("rc-idle-style", rcState.idle_style);
+  syncVal("rc-idle-theme", rcState.idle_theme);
+  syncVal("rc-idle-info", rcState.idle_info);
+  syncVal("rc-idle-mood", rcState.idle_mood);
+  syncChk("rc-idle-touch", rcState.idle_touch);
+  syncChk("rc-idle-voice", rcState.idle_voice);
+  syncChk("rc-idle-hidetime", rcState.idle_hide_time);
+  syncChk("rc-show-telem", rcState.show_telemetry);
+  syncChk("rc-clk-sec", rcState.clock_seconds);
 }
 
 function renderFocus() {
@@ -3923,17 +4173,33 @@ setInterval(function () {
   }
 }, 1000);
 
+function applyControlData(data) {
+  if (!data || typeof data !== "object") { return; }
+  rcState.page = data.page || rcState.page;
+  if (typeof data.brightness === "number") { rcState.brightness = data.brightness; }
+  rcState.idle = !!data.idle;
+  if (typeof data.idle_timeout === "number") { rcState.idle_timeout = data.idle_timeout; }
+  if (typeof data.idle_bright === "number") { rcState.idle_bright = data.idle_bright; }
+  rcState.night_enabled = !!data.night_enabled;
+  if (typeof data.night_start === "number") { rcState.night_start = data.night_start; }
+  if (typeof data.night_end === "number") { rcState.night_end = data.night_end; }
+  if (typeof data.night_bright === "number") { rcState.night_bright = data.night_bright; }
+  if (typeof data.idle_style === "number") { rcState.idle_style = data.idle_style; }
+  if (typeof data.idle_theme === "number") { rcState.idle_theme = data.idle_theme; }
+  if (typeof data.idle_info === "number") { rcState.idle_info = data.idle_info; }
+  if (typeof data.idle_touch === "boolean") { rcState.idle_touch = data.idle_touch; }
+  if (typeof data.idle_mood === "number") { rcState.idle_mood = data.idle_mood; }
+  if (typeof data.idle_voice === "boolean") { rcState.idle_voice = data.idle_voice; }
+  if (typeof data.idle_hide_time === "boolean") { rcState.idle_hide_time = data.idle_hide_time; }
+  if (typeof data.show_telemetry === "boolean") { rcState.show_telemetry = data.show_telemetry; }
+  if (typeof data.clock_seconds === "boolean") { rcState.clock_seconds = data.clock_seconds; }
+  renderControl();
+}
+
 async function loadControl() {
   try {
     var data = await api("/api/v1/device/control");
-    if (data && typeof data === "object") {
-      rcState.page = data.page || rcState.page;
-      if (typeof data.brightness === "number") { rcState.brightness = data.brightness; }
-      rcState.idle = !!data.idle;
-      rcState.night_enabled = !!data.night_enabled;
-      if (typeof data.night_bright === "number") { rcState.night_bright = data.night_bright; }
-      renderControl();
-    }
+    applyControlData(data);
   } catch (e) { /* 旧固件或鉴权未填时静默，主状态横幅会提示 */ }
 }
 
@@ -3943,18 +4209,32 @@ async function postControl(payload, okMsg) {
       method: "POST",
       body: JSON.stringify(payload)
     });
-    if (data && typeof data === "object") {
-      rcState.page = data.page || rcState.page;
-      if (typeof data.brightness === "number") { rcState.brightness = data.brightness; }
-      rcState.idle = !!data.idle;
-      rcState.night_enabled = !!data.night_enabled;
-      if (typeof data.night_bright === "number") { rcState.night_bright = data.night_bright; }
-      renderControl();
-    }
+    applyControlData(data);
     if (okMsg) { toast(okMsg, "ok"); }
   } catch (e) {
     reportError(e, "远程控制");
   }
+}
+
+if ($("rc-adv-save")) {
+  $("rc-adv-save").addEventListener("click", function () {
+    postControl({
+      idle_timeout: parseInt($("rc-idle-timeout").value, 10) || 0,
+      idle_bright: Math.max(5, Math.min(100, parseInt($("rc-idle-bright").value, 10) || 100)),
+      night_start: Math.max(0, Math.min(23, parseInt($("rc-night-start").value, 10) || 0)),
+      night_end: Math.max(0, Math.min(23, parseInt($("rc-night-end").value, 10) || 0)),
+      night_bright: Math.max(5, Math.min(100, parseInt($("rc-night-bright").value, 10) || 20)),
+      idle_style: parseInt($("rc-idle-style").value, 10) || 0,
+      idle_theme: parseInt($("rc-idle-theme").value, 10) || 0,
+      idle_info: parseInt($("rc-idle-info").value, 10) || 0,
+      idle_mood: parseInt($("rc-idle-mood").value, 10) || 1,
+      idle_touch: !!$("rc-idle-touch").checked,
+      idle_voice: !!$("rc-idle-voice").checked,
+      idle_hide_time: !!$("rc-idle-hidetime").checked,
+      show_telemetry: !!$("rc-show-telem").checked,
+      clock_seconds: !!$("rc-clk-sec").checked
+    }, "高级待机与护眼配置已保存");
+  });
 }
 
 if ($("rc-idle-btn")) {
@@ -4134,6 +4414,7 @@ function renderSite() {
     }
 
     var selText = "点击方格查看日期与等级";
+    var selCellEl = null;
     for (var col = 0; col < 52; col++) {
       for (var row = 0; row < 7; row++) {
         var pos = col * 7 + row;
@@ -4148,14 +4429,21 @@ function renderSite() {
           cell.className = "site-cell" + (lvl ? (" l" + lvl) : "") + (idx === siteSelectedIdx ? " sel" : "");
           cell.title = tip;
           cell.setAttribute("aria-label", tip);
-          if (idx === siteSelectedIdx) { selText = tip; }
-          (function (pickedIdx, pickedTip) {
-            cell.addEventListener("click", function () {
+          if (idx === siteSelectedIdx) {
+            selText = tip;
+            selCellEl = cell;
+          }
+          (function (btnEl, pickedIdx, pickedTip) {
+            btnEl.addEventListener("click", function () {
+              if (selCellEl && selCellEl !== btnEl) {
+                selCellEl.classList.remove("sel");
+              }
+              btnEl.classList.add("sel");
+              selCellEl = btnEl;
               siteSelectedIdx = pickedIdx;
-              renderSite();
               if ($("site-hm-detail")) { setText($("site-hm-detail"), pickedTip); }
             });
-          })(idx, tip);
+          })(cell, idx, tip);
         } else {
           cell.className = "site-cell empty";
           cell.disabled = true;
@@ -4645,13 +4933,62 @@ function parseScheduleText(rawText) {
   throw new Error("不支持的文件格式（需 WakeUp 5行文本或 JSON）");
 }
 
+var schedGridMode = false;
+
+function renderScheduleGrid(list) {
+  var grid = $("sched-grid");
+  if (!grid) { return; }
+  grid.textContent = "";
+  var days = (schedData && schedData.show_weekend) ? 7 : 5;
+  var curW = (schedData && schedData.current_week > 0) ? schedData.current_week : 1;
+  var maxNode = 10;
+  var active = list.filter(function (it) {
+    if (it.start_week && curW < it.start_week) { return false; }
+    if (it.end_week && curW > it.end_week) { return false; }
+    if (it.week_type === 1 && curW % 2 === 0) { return false; }
+    if (it.week_type === 2 && curW % 2 === 1) { return false; }
+    var end = (it.start_node || 1) + (it.step || 1) - 1;
+    if (end > maxNode) { maxNode = Math.min(12, end); }
+    return (it.day || 1) <= days;
+  });
+  grid.style.gridTemplateColumns = "26px repeat(" + days + ", minmax(0, 1fr))";
+  grid.append(el("div", "sched-gcell head", "节"));
+  for (var d = 0; d < days; d++) {
+    grid.append(el("div", "sched-gcell head", SCHED_DAYS[d] || ("周" + (d + 1))));
+  }
+  for (var n = 1; n <= maxNode; n++) {
+    grid.append(el("div", "sched-gcell head", String(n)));
+    for (var day = 1; day <= days; day++) {
+      var hit = null;
+      for (var k = 0; k < active.length; k++) {
+        var c = active[k];
+        if (c.day === day && n >= c.start_node && n < c.start_node + (c.step || 1)) {
+          hit = c; break;
+        }
+      }
+      var cell = el("div", "sched-gcell" + (hit ? " hit" : ""));
+      if (hit) {
+        cell.style.borderLeftColor = SCHED_COLORS[(hit.color_idx || 0) % 8];
+        if (n === hit.start_node) {
+          cell.append(el("div", "", hit.name));
+          if (hit.room) { cell.append(el("div", "muted", hit.room)); }
+        } else {
+          cell.append(el("div", "muted", "↳"));
+        }
+      }
+      grid.append(cell);
+    }
+  }
+}
+
 function renderSchedule() {
-  var stEl = $("sched-state"), listEl = $("sched-list");
+  var stEl = $("sched-state"), listEl = $("sched-list"), gridEl = $("sched-grid");
   if (!stEl || !listEl) { return; }
   listEl.textContent = "";
 
   if (!schedData) {
     setText(stEl, "未读取");
+    if (gridEl) { gridEl.hidden = true; }
     return;
   }
 
@@ -4667,6 +5004,12 @@ function renderSchedule() {
   if ($("sched-start-date") && document.activeElement !== $("sched-start-date")) { $("sched-start-date").value = schedData.start_date || ""; }
   if ($("sched-max-week") && document.activeElement !== $("sched-max-week")) { $("sched-max-week").value = String(schedData.max_week || 20); }
   if ($("sched-weekend")) { $("sched-weekend").checked = !!schedData.show_weekend; }
+
+  if (gridEl) {
+    gridEl.hidden = !schedGridMode;
+    listEl.hidden = schedGridMode;
+    if (schedGridMode) { renderScheduleGrid(list); }
+  }
 
   if (list.length === 0) {
     listEl.append(el("li", "muted small", "暂无课程，可导入 WakeUp 或手动添加"));
@@ -4790,6 +5133,13 @@ if ($("sched-cast-btn")) {
     postControl({ page: "calendar" }, "桌面已切至日历/课表");
   });
 }
+if ($("sched-view-toggle")) {
+  $("sched-view-toggle").addEventListener("click", function () {
+    schedGridMode = !schedGridMode;
+    $("sched-view-toggle").textContent = schedGridMode ? "列表" : "周网格";
+    renderSchedule();
+  });
+}
 if ($("sched-refresh-btn")) {
   $("sched-refresh-btn").addEventListener("click", function () { loadSchedule(); });
 }
@@ -4879,8 +5229,323 @@ if ($("sched-add-btn")) {
   });
 }
 
+/* ========================================================================
+   13.8 天气 Bento / 公网中继 / Wi-Fi 扫描配网 / AI 多轮流式对话台
+   ======================================================================== */
+
+function renderWeather(w) {
+  if (!w || !w.valid) {
+    if ($("w-city")) { setText($("w-city"), "未同步"); }
+    if ($("w-temp")) { setText($("w-temp"), "--°"); }
+    if ($("w-cond")) { setText($("w-cond"), "暂无数据"); }
+    return;
+  }
+  if ($("w-city")) { setText($("w-city"), w.city || "当前城市"); }
+  if ($("w-temp")) { setText($("w-temp"), (typeof w.temp === "number" ? Math.round(w.temp) + "°" : "--°")); }
+  if ($("w-cond")) { setText($("w-cond"), w.condition || ""); }
+  var meta = [];
+  if (typeof w.feels_like === "number") { meta.push("体感 " + Math.round(w.feels_like) + "°"); }
+  if (typeof w.humidity === "number") { meta.push("湿度 " + w.humidity + "%"); }
+  if ($("w-meta")) { setText($("w-meta"), meta.join(" · ")); }
+  if ($("w-advice")) {
+    $("w-advice").hidden = !w.advice;
+    setText($("w-advice"), w.advice || "");
+  }
+  var fcEl = $("w-forecast");
+  if (fcEl) {
+    fcEl.textContent = "";
+    var fc = Array.isArray(w.forecast) ? w.forecast : [];
+    var days = fc.length >= 4 ? fc.slice(1, 4) : fc.slice(0, 3);
+    for (var i = 0; i < days.length; i++) {
+      var d = days[i];
+      var box = el("div", "w-fc-day");
+      box.append(el("span", "muted", (d.date || "").slice(5)));
+      box.append(el("strong", "", d.condition || "—"));
+      box.append(el("span", "mono", Math.round(d.temp_min) + "°~" + Math.round(d.temp_max) + "°"));
+      fcEl.append(box);
+    }
+  }
+}
+
+async function loadWeather() {
+  try {
+    var w = await api("/api/v1/weather", { timeoutMs: 8000 });
+    renderWeather(w);
+  } catch (e) {}
+}
+
+if ($("w-refresh")) {
+  $("w-refresh").addEventListener("click", async function () {
+    $("w-refresh").disabled = true;
+    try {
+      var w = await api("/api/v1/weather/refresh", { method: "POST", timeoutMs: 18000 });
+      renderWeather(w);
+      toast("天气已更新", "ok");
+    } catch (e) { reportError(e, "刷新天气"); }
+    $("w-refresh").disabled = false;
+  });
+}
+if ($("w-locate")) {
+  $("w-locate").addEventListener("click", async function () {
+    $("w-locate").disabled = true;
+    try {
+      var w = await api("/api/v1/weather/locate", { method: "POST", timeoutMs: 18000 });
+      renderWeather(w);
+      toast("已定位并更新天气", "ok");
+    } catch (e) { reportError(e, "定位天气"); }
+    $("w-locate").disabled = false;
+  });
+}
+if ($("w-cast")) {
+  $("w-cast").addEventListener("click", function () {
+    postControl({ page: "weather" }, "桌面已切至天气屏");
+  });
+}
+
+/* ---- 公网中继 ---- */
+async function loadRelay() {
+  try {
+    var r = await api("/api/v1/relay/status", { timeoutMs: 8000 });
+    if (!r) { return; }
+    if ($("relay-state")) {
+      setText($("relay-state"), r.connected ? "已连接" : (r.configured ? ("重连中(" + (r.reconnects || 0) + ")") : "未配置"));
+    }
+    if ($("relay-url") && document.activeElement !== $("relay-url") && r.url) {
+      $("relay-url").value = r.url;
+    }
+  } catch (e) {
+    if ($("relay-state")) { setText($("relay-state"), "读取失败"); }
+  }
+}
+if ($("relay-box")) {
+  $("relay-box").addEventListener("toggle", function () { if ($("relay-box").open) { loadRelay(); } });
+}
+if ($("relay-refresh")) { $("relay-refresh").addEventListener("click", loadRelay); }
+if ($("relay-save")) {
+  $("relay-save").addEventListener("click", async function () {
+    var url = ($("relay-url") && $("relay-url").value.trim()) || "";
+    var key = ($("relay-key") && $("relay-key").value.trim()) || "";
+    var body = { url: url };
+    if (key) { body.device_key = key; }
+    try {
+      await api("/api/v1/relay/config", { method: "POST", body: JSON.stringify(body) });
+      if ($("relay-key")) { $("relay-key").value = ""; }
+      toast("中继配置已保存", "ok");
+      loadRelay();
+    } catch (e) { reportError(e, "保存中继"); }
+  });
+}
+if ($("relay-clear")) {
+  $("relay-clear").addEventListener("click", async function () {
+    try {
+      await api("/api/v1/relay/config", { method: "POST", body: JSON.stringify({ url: "", device_key: "" }) });
+      if ($("relay-url")) { $("relay-url").value = ""; }
+      if ($("relay-key")) { $("relay-key").value = ""; }
+      toast("公网中继已停用", "ok");
+      loadRelay();
+    } catch (e) { reportError(e, "停用中继"); }
+  });
+}
+
+/* ---- Wi-Fi 扫描配网 ---- */
+if ($("wifi-scan-btn")) {
+  $("wifi-scan-btn").addEventListener("click", async function () {
+    var btn = $("wifi-scan-btn");
+    btn.disabled = true;
+    if ($("wifi-scan-note")) { setText($("wifi-scan-note"), "扫描中…"); }
+    try {
+      await api("/api/v1/wifi/scan", { method: "POST" });
+      await new Promise(function (r) { setTimeout(r, 2500); });
+      var data = await api("/api/v1/wifi/scan", { timeoutMs: 8000 });
+      var aps = (data && Array.isArray(data.items)) ? data.items : [];
+      var list = $("wifi-ap-list");
+      list.textContent = "";
+      for (var i = 0; i < aps.length; i++) {
+        var ap = aps[i];
+        var li = el("li", "ap");
+        li.append(el("span", "ssid", ap.ssid || "(隐藏)"));
+        li.append(el("span", "sec", ap.open ? "开放" : (ap.authmode || "加密")));
+        var lvl = ap.rssi > -55 ? 4 : (ap.rssi > -68 ? 3 : (ap.rssi > -80 ? 2 : 1));
+        var bars = el("span", "bars");
+        for (var b = 1; b <= 4; b++) {
+          var bi = document.createElement("i");
+          if (b <= lvl) { bi.className = "on"; }
+          bars.append(bi);
+        }
+        li.append(bars);
+        (function (ssid) {
+          li.addEventListener("click", function () {
+            if ($("wifi-ssid")) { $("wifi-ssid").value = ssid; }
+            if ($("wifi-conn-box")) { $("wifi-conn-box").hidden = false; }
+            if ($("wifi-pass")) { $("wifi-pass").focus(); }
+          });
+        })(ap.ssid || "");
+        list.append(li);
+      }
+      if ($("wifi-scan-note")) { setText($("wifi-scan-note"), "发现 " + aps.length + " 个热点"); }
+    } catch (e) {
+      reportError(e, "扫描 Wi-Fi");
+      if ($("wifi-scan-note")) { setText($("wifi-scan-note"), "扫描失败"); }
+    }
+    btn.disabled = false;
+  });
+}
+if ($("wifi-conn-btn")) {
+  $("wifi-conn-btn").addEventListener("click", async function () {
+    var ssid = ($("wifi-ssid") && $("wifi-ssid").value.trim()) || "";
+    var pass = ($("wifi-pass") && $("wifi-pass").value) || "";
+    if (!ssid) { toast("请先选择热点", "warn"); return; }
+    $("wifi-conn-btn").disabled = true;
+    try {
+      await api("/api/v1/wifi/connect", { method: "POST", body: JSON.stringify({ ssid: ssid, password: pass }) });
+      if ($("wifi-pass")) { $("wifi-pass").value = ""; }
+      toast("正在连接 " + ssid + "…", "ok");
+    } catch (e) { reportError(e, "连接 Wi-Fi"); }
+    $("wifi-conn-btn").disabled = false;
+  });
+}
+
+/* ---- AI 多轮流式对话台 ---- */
+var aiChatBusy = false;
+
+function aiChatAppend(role, text) {
+  var log = $("ai-chat-log");
+  if (!log) { return null; }
+  var div = el("div", "ai-msg " + (role === "user" ? "user" : "assistant"), text || "");
+  log.append(div);
+  log.scrollTop = log.scrollHeight;
+  return div;
+}
+
+async function loadAiHistory() {
+  var log = $("ai-chat-log");
+  if (!log) { return; }
+  try {
+    var data = await api("/api/v1/ai/history", { timeoutMs: 8000 });
+    var msgs = (data && (data.messages || data.items)) || [];
+    log.textContent = "";
+    var shown = 0;
+    for (var i = 0; i < msgs.length; i++) {
+      if (msgs[i].role === "system") { continue; }
+      aiChatAppend(msgs[i].role, msgs[i].content);
+      shown++;
+    }
+    if (!shown) {
+      log.append(el("div", "small muted", "暂无历史对话，输入问题开始交流。"));
+    }
+  } catch (e) {}
+}
+
+async function sendAiStream() {
+  var inp = $("ai-chat-input");
+  var text = inp ? inp.value.trim() : "";
+  if (!text || aiChatBusy) { return; }
+  inp.value = "";
+  aiChatBusy = true;
+  if ($("ai-chat-send")) { $("ai-chat-send").disabled = true; }
+  if ($("ai-chat-stop")) { $("ai-chat-stop").hidden = false; }
+
+  var log = $("ai-chat-log");
+  if (log && log.firstElementChild && log.firstElementChild.classList.contains("muted")) {
+    log.textContent = "";
+  }
+  aiChatAppend("user", text);
+  var replyNode = aiChatAppend("assistant", "思考中…");
+  var acc = "";
+
+  try {
+    var headers = { "Content-Type": "application/json", "Accept": "text/event-stream" };
+    if (token) { headers["X-Auth-Token"] = token; }
+    var res = await fetch("/api/v1/ai/chat/stream", {
+      method: "POST", headers: headers, body: JSON.stringify({ text: text })
+    });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      var fallback = await apiSlow("/api/v1/ai/chat", {
+        method: "POST", body: JSON.stringify({ text: text }), timeoutMs: 60000
+      });
+      replyNode.textContent = (fallback && (fallback.reply || fallback.text)) || "（无回复）";
+    } else if (!res.ok || !res.body) {
+      throw new Error("HTTP " + res.status);
+    } else {
+      var reader = res.body.getReader();
+      var dec = new TextDecoder("utf-8");
+      var buf = "";
+      for (;;) {
+        var step = await reader.read();
+        if (step.done) { break; }
+        buf += dec.decode(step.value, { stream: true });
+        var idx = buf.indexOf("\n\n");
+        while (idx >= 0) {
+          var frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          var evName = "message", lines = [];
+          frame.split("\n").forEach(function (ln) {
+            ln = ln.replace(/\r$/, "");
+            if (!ln || ln.charAt(0) === ":") { return; }
+            var c = ln.indexOf(":");
+            var k = c < 0 ? ln : ln.slice(0, c);
+            var v = c < 0 ? "" : ln.slice(c + 1).replace(/^ /, "");
+            if (k === "event") { evName = v; } else if (k === "data") { lines.push(v); }
+          });
+          var raw = lines.join("\n");
+          if (evName === "chunk" || evName === "delta" || evName === "message") {
+            var piece = raw;
+            try {
+              var obj = JSON.parse(raw);
+              if (obj && typeof obj === "object") { piece = obj.text || obj.chunk || obj.delta || obj.reply || ""; }
+            } catch (e) {}
+            if (piece) {
+              acc += piece;
+              replyNode.textContent = acc;
+              if (log) { log.scrollTop = log.scrollHeight; }
+            }
+          } else if (evName === "error") {
+            var emsg = raw;
+            try { var eo = JSON.parse(raw); if (eo && eo.msg) { emsg = eo.msg; } } catch (e) {}
+            if (!acc) { replyNode.textContent = "错误：" + emsg; }
+          }
+          idx = buf.indexOf("\n\n");
+        }
+      }
+      if (!acc && replyNode.textContent === "思考中…") { replyNode.textContent = "（已完成）"; }
+    }
+  } catch (e) {
+    if (!acc) { replyNode.textContent = "请求失败：" + (e && e.message ? e.message : e); }
+  } finally {
+    aiChatBusy = false;
+    if ($("ai-chat-send")) { $("ai-chat-send").disabled = false; }
+    if ($("ai-chat-stop")) { $("ai-chat-stop").hidden = true; }
+  }
+}
+
+if ($("ai-chat-send")) { $("ai-chat-send").addEventListener("click", sendAiStream); }
+if ($("ai-chat-input")) {
+  $("ai-chat-input").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); sendAiStream(); }
+  });
+}
+if ($("ai-chat-stop")) {
+  $("ai-chat-stop").addEventListener("click", function () {
+    api("/api/v1/ai/abort", { method: "POST" }).then(function () { toast("已请求停止生成", "ok"); }).catch(function () {});
+  });
+}
+if ($("ai-chat-reload")) { $("ai-chat-reload").addEventListener("click", loadAiHistory); }
+if ($("ai-chat-clear")) {
+  $("ai-chat-clear").addEventListener("click", function () {
+    api("/api/v1/ai/history", { method: "DELETE" }).then(function () {
+      toast("已清空对话历史", "ok");
+      loadAiHistory();
+    }).catch(function (e) { reportError(e, "清空历史"); });
+  });
+}
+if ($("ai")) {
+  $("ai").addEventListener("toggle", function () {
+    if ($("ai").open) { loadAiHistory(); }
+  });
+}
+
 /* 首屏：先渲染“正在读取…”，再取数据，最后连推送。
-   墨墨面板是折叠的，等用户展开或点刷新时再问设备，避免首屏多占一个 socket。 */
+   词库与 AI 面板默认折叠，等用户展开或点刷新时再问设备，避免首屏多占 socket。 */
 renderList();
 renderControl();
 renderFocus();
@@ -4889,6 +5554,7 @@ loadAll();
 loadDevice();
 loadControl();
 loadFocus();
+loadWeather();
 loadSite();
 loadSchedule();
 sseStart();

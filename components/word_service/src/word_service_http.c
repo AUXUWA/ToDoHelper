@@ -20,6 +20,8 @@
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "http_router.h"
 #include "storage_manager.h"
@@ -28,9 +30,12 @@
 
 static const char *TAG = "word_http";
 
-#define WORD_UPLOAD_MAX_BYTES (6 * 1024 * 1024)
-#define WORD_UPLOAD_CHUNK_SZ  4096
-#define WORD_MEM_IMPORT_MAX   (512 * 1024)
+#define WORD_UPLOAD_MAX_BYTES    (6 * 1024 * 1024)
+#define WORD_UPLOAD_CHUNK_SZ     4096
+#define WORD_UPLOAD_IDLE_MAX_MS  15000
+#define WORD_UPLOAD_WALL_MAX_MS  180000
+#define WORD_MEM_IMPORT_MAX      (512 * 1024)
+#define WORD_MEM_IMPORT_WALL_MS  60000
 
 /* ------------------------------------------------------------------------ */
 /* JSON helpers                                                              */
@@ -456,58 +461,52 @@ static esp_err_t books_select_handler(httpd_req_t *req)
     return http_reply_ok(req, resp);
 }
 
-/**
- * POST /api/v1/words/books/upload?name=<slug>[&format=jsonl|json][&activate=1]
- * Streams up to 6 MB directly to SD card in 4 KB chunks (zero internal RAM bloat).
- */
-static esp_err_t books_upload_handler(httpd_req_t *req)
+typedef struct {
+    httpd_req_t *req;
+    char name[WORD_BOOK_NAME_MAX];
+    char abspath[192];
+    char abspath_tmp[200];
+    size_t total;
+    int64_t activate;
+} book_upload_ctx_t;
+
+static void book_upload_worker(void *arg)
 {
-    if (!storage_available()) {
-        return http_reply_unavailable(req, "storage unavailable");
-    }
-
-    char name[WORD_BOOK_NAME_MAX] = { 0 };
-    if (!http_query_get(req, "name", name, sizeof(name)) || !word_book_name_valid(name)) {
-        return http_reply_bad_request(req, "query ?name=<a-z0-9_-> required");
-    }
-
-    char fmt[16] = "jsonl";
-    (void)http_query_get(req, "format", fmt, sizeof(fmt));
-    const bool is_json = (strcmp(fmt, "json") == 0);
-
-    const size_t total = req->content_len;
-    if (total == 0 || total > WORD_UPLOAD_MAX_BYTES) {
-        return http_reply_bad_request(req, "file empty or exceeds 6 MB limit");
-    }
-
-    (void)storage_mkdir_p("words");
-    char rel[96], rel_tmp[104], abspath[192], abspath_tmp[200];
-    snprintf(rel, sizeof(rel), "words/%s.%s", name, is_json ? "json" : "jsonl");
-    snprintf(rel_tmp, sizeof(rel_tmp), "words/%s.%s.new", name, is_json ? "json" : "jsonl");
-    if (storage_abspath(rel, abspath, sizeof(abspath)) != ESP_OK ||
-        storage_abspath(rel_tmp, abspath_tmp, sizeof(abspath_tmp)) != ESP_OK) {
-        return http_reply_esp_error(req, ESP_FAIL, "upload path");
-    }
+    book_upload_ctx_t *ctx = (book_upload_ctx_t *)arg;
+    httpd_req_t *req = ctx->req;
 
     char *chunk = heap_caps_malloc_prefer(WORD_UPLOAD_CHUNK_SZ, 2,
                                           MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
     if (chunk == NULL) {
-        return http_reply_esp_error(req, ESP_ERR_NO_MEM, "upload buffer");
+        (void)http_reply_esp_error(req, ESP_ERR_NO_MEM, "upload buffer");
+        goto done;
     }
 
-    FILE *fp = fopen(abspath_tmp, "wb");
+    FILE *fp = fopen(ctx->abspath_tmp, "wb");
     if (fp == NULL) {
         heap_caps_free(chunk);
-        return http_reply_esp_error(req, ESP_FAIL, "open temp file");
+        (void)http_reply_esp_error(req, ESP_FAIL, "open temp file");
+        goto done;
     }
 
+    const int64_t start_ms = sys_time_ms();
+    int64_t last_rx_ms = start_ms;
     size_t received = 0;
     size_t lines = 0;
     bool first_byte_ok = false;
     bool io_err = false;
-    while (received < total) {
-        const size_t want = (total - received > WORD_UPLOAD_CHUNK_SZ)
-                                ? WORD_UPLOAD_CHUNK_SZ : (total - received);
+    bool timed_out = false;
+
+    while (received < ctx->total) {
+        const int64_t now_ms = sys_time_ms();
+        if ((now_ms - start_ms) > WORD_UPLOAD_WALL_MAX_MS ||
+            (now_ms - last_rx_ms) > WORD_UPLOAD_IDLE_MAX_MS) {
+            timed_out = true;
+            io_err = true;
+            break;
+        }
+        const size_t want = (ctx->total - received > WORD_UPLOAD_CHUNK_SZ)
+                                ? WORD_UPLOAD_CHUNK_SZ : (ctx->total - received);
         const int got = httpd_req_recv(req, chunk, want);
         if (got <= 0) {
             if (got == HTTPD_SOCK_ERR_TIMEOUT) {
@@ -516,6 +515,7 @@ static esp_err_t books_upload_handler(httpd_req_t *req)
             io_err = true;
             break;
         }
+        last_rx_ms = sys_time_ms();
         if (!first_byte_ok) {
             for (int i = 0; i < got; i++) {
                 const unsigned char c = (unsigned char)chunk[i];
@@ -543,25 +543,27 @@ static esp_err_t books_upload_handler(httpd_req_t *req)
     fclose(fp);
     heap_caps_free(chunk);
 
-    if (io_err || received != total) {
-        (void)remove(abspath_tmp);
-        return http_reply_bad_request(req, first_byte_ok ? "upload interrupted" : "invalid JSON/JSONL content");
+    if (io_err || received != ctx->total) {
+        (void)remove(ctx->abspath_tmp);
+        const char *msg = timed_out ? "upload timed out"
+                                    : (first_byte_ok ? "upload interrupted" : "invalid JSON/JSONL content");
+        (void)http_reply_bad_request(req, msg);
+        goto done;
     }
 
-    (void)remove(abspath);
-    if (rename(abspath_tmp, abspath) != 0) {
-        (void)remove(abspath_tmp);
-        return http_reply_esp_error(req, ESP_FAIL, "promote uploaded wordbook");
+    (void)remove(ctx->abspath);
+    if (rename(ctx->abspath_tmp, ctx->abspath) != 0) {
+        (void)remove(ctx->abspath_tmp);
+        (void)http_reply_esp_error(req, ESP_FAIL, "promote uploaded wordbook");
+        goto done;
     }
 
     SYS_LOGI(TAG, "uploaded wordbook '%s' (%u bytes, ~%u lines)",
-             name, (unsigned)received, (unsigned)lines);
+             ctx->name, (unsigned)received, (unsigned)lines);
 
-    int64_t activate = 0;
-    (void)http_query_get_i64(req, "activate", &activate);
-    if (activate > 0) {
-        (void)word_set_book(name);
-    } else if (strcmp(name, word_get_book()) == 0) {
+    if (ctx->activate > 0) {
+        (void)word_set_book(ctx->name);
+    } else if (strcmp(ctx->name, word_get_book()) == 0) {
         (void)word_reload_async();
     }
     (void)sys_event_post_to(WORD_EVENT, WORD_EVENT_BOOKS_CHANGED, NULL, 0);
@@ -569,8 +571,71 @@ static esp_err_t books_upload_handler(httpd_req_t *req)
 
     char resp[160];
     snprintf(resp, sizeof(resp), "{\"name\":\"%s\",\"bytes\":%u,\"lines\":%u,\"activated\":%s}",
-             name, (unsigned)received, (unsigned)lines, (activate > 0) ? "true" : "false");
-    return http_reply_ok(req, resp);
+             ctx->name, (unsigned)received, (unsigned)lines, (ctx->activate > 0) ? "true" : "false");
+    (void)http_reply_ok(req, resp);
+
+done:
+    (void)httpd_req_async_handler_complete(req);
+    free(ctx);
+    vTaskDelete(NULL);
+}
+
+/**
+ * POST /api/v1/words/books/upload?name=<slug>[&format=jsonl|json][&activate=1]
+ * Streams up to 6 MB directly to SD card in an async task so httpd stays responsive.
+ */
+static esp_err_t books_upload_handler(httpd_req_t *req)
+{
+    if (!storage_available()) {
+        return http_reply_unavailable(req, "storage unavailable");
+    }
+
+    char name[WORD_BOOK_NAME_MAX] = { 0 };
+    if (!http_query_get(req, "name", name, sizeof(name)) || !word_book_name_valid(name)) {
+        return http_reply_bad_request(req, "query ?name=<a-z0-9_-> required");
+    }
+
+    char fmt[16] = "jsonl";
+    (void)http_query_get(req, "format", fmt, sizeof(fmt));
+    const bool is_json = (strcmp(fmt, "json") == 0);
+
+    const size_t total = req->content_len;
+    if (total == 0 || total > WORD_UPLOAD_MAX_BYTES) {
+        return http_reply_bad_request(req, "file empty or exceeds 6 MB limit");
+    }
+
+    (void)storage_mkdir_p("words");
+    char rel[96], rel_tmp[104];
+    snprintf(rel, sizeof(rel), "words/%s.%s", name, is_json ? "json" : "jsonl");
+    snprintf(rel_tmp, sizeof(rel_tmp), "words/%s.%s.new", name, is_json ? "json" : "jsonl");
+
+    book_upload_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return http_reply_esp_error(req, ESP_ERR_NO_MEM, "upload ctx");
+    }
+    strlcpy(ctx->name, name, sizeof(ctx->name));
+    ctx->total = total;
+    (void)http_query_get_i64(req, "activate", &ctx->activate);
+
+    if (storage_abspath(rel, ctx->abspath, sizeof(ctx->abspath)) != ESP_OK ||
+        storage_abspath(rel_tmp, ctx->abspath_tmp, sizeof(ctx->abspath_tmp)) != ESP_OK) {
+        free(ctx);
+        return http_reply_esp_error(req, ESP_FAIL, "upload path");
+    }
+
+    if (httpd_req_async_handler_begin(req, &ctx->req) != ESP_OK) {
+        free(ctx);
+        return http_reply_unavailable(req, "async upload unavailable");
+    }
+
+    if (xTaskCreate(book_upload_worker, "th_wb_up", 5120, ctx, 4, NULL) != pdPASS) {
+        (void)http_reply_unavailable(ctx->req, "no memory for upload task");
+        (void)httpd_req_async_handler_complete(ctx->req);
+        free(ctx);
+        return ESP_OK;
+    }
+
+    return ESP_OK;
 }
 
 static esp_err_t books_delete_handler(httpd_req_t *req)
@@ -729,40 +794,92 @@ static esp_err_t memory_export_handler(httpd_req_t *req)
     return err;
 }
 
-static esp_err_t memory_import_handler(httpd_req_t *req)
+typedef struct {
+    httpd_req_t *req;
+    size_t total;
+} mem_import_ctx_t;
+
+static void memory_import_worker(void *arg)
 {
-    const size_t total = req->content_len;
-    if (total == 0 || total > WORD_MEM_IMPORT_MAX) {
-        return http_reply_bad_request(req, "memory payload empty or > 512 KB");
-    }
-    char *buf = heap_caps_malloc_prefer(total + 1, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+    mem_import_ctx_t *ctx = (mem_import_ctx_t *)arg;
+    httpd_req_t *req = ctx->req;
+
+    char *buf = heap_caps_malloc_prefer(ctx->total + 1, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
     if (buf == NULL) {
-        return http_reply_esp_error(req, ESP_ERR_NO_MEM, "import memory");
+        (void)http_reply_esp_error(req, ESP_ERR_NO_MEM, "import memory");
+        goto done;
     }
+
+    const int64_t start_ms = sys_time_ms();
+    int64_t last_rx_ms = start_ms;
     size_t got_total = 0;
-    while (got_total < total) {
-        const int got = httpd_req_recv(req, buf + got_total, total - got_total);
-        if (got <= 0) {
-            if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;
+    while (got_total < ctx->total) {
+        const int64_t now_ms = sys_time_ms();
+        if ((now_ms - start_ms) > WORD_MEM_IMPORT_WALL_MS ||
+            (now_ms - last_rx_ms) > WORD_UPLOAD_IDLE_MAX_MS) {
             heap_caps_free(buf);
-            return http_reply_bad_request(req, "receive failed");
+            (void)http_reply_bad_request(req, "receive timed out");
+            goto done;
         }
+        const int got = httpd_req_recv(req, buf + got_total, ctx->total - got_total);
+        if (got <= 0) {
+            if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+                continue;
+            }
+            heap_caps_free(buf);
+            (void)http_reply_bad_request(req, "receive failed");
+            goto done;
+        }
+        last_rx_ms = sys_time_ms();
         got_total += (size_t)got;
     }
     buf[got_total] = '\0';
 
     size_t merged = 0;
-    esp_err_t err = word_memory_import_json(buf, &merged);
+    const esp_err_t err = word_memory_import_json(buf, &merged);
     heap_caps_free(buf);
     if (err != ESP_OK) {
-        return http_reply_bad_request(req, "invalid memory JSON");
+        (void)http_reply_bad_request(req, "invalid memory JSON");
+        goto done;
     }
     (void)word_save_progress_async();
     (void)sys_notify("word_updated", "{\"reason\":\"memory_import\"}");
 
     char resp[64];
     snprintf(resp, sizeof(resp), "{\"merged\":%u}", (unsigned)merged);
-    return http_reply_ok(req, resp);
+    (void)http_reply_ok(req, resp);
+
+done:
+    (void)httpd_req_async_handler_complete(req);
+    free(ctx);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t memory_import_handler(httpd_req_t *req)
+{
+    const size_t total = req->content_len;
+    if (total == 0 || total > WORD_MEM_IMPORT_MAX) {
+        return http_reply_bad_request(req, "memory payload empty or > 512 KB");
+    }
+
+    mem_import_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        return http_reply_esp_error(req, ESP_ERR_NO_MEM, "import memory");
+    }
+    ctx->total = total;
+
+    if (httpd_req_async_handler_begin(req, &ctx->req) != ESP_OK) {
+        free(ctx);
+        return http_reply_unavailable(req, "async import unavailable");
+    }
+
+    if (xTaskCreate(memory_import_worker, "th_wb_mem", 6144, ctx, 4, NULL) != pdPASS) {
+        (void)http_reply_unavailable(ctx->req, "no memory for import task");
+        (void)httpd_req_async_handler_complete(ctx->req);
+        free(ctx);
+        return ESP_OK;
+    }
+    return ESP_OK;
 }
 
 static esp_err_t push_card_handler(httpd_req_t *req)

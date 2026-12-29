@@ -61,6 +61,15 @@ static lv_obj_t *s_input_area;
 static bool s_waiting_reply;
 static bool s_visible;
 static bool s_mic_rec_ui;
+static bool s_pending_voice_todo;
+
+typedef enum {
+    AI_AUDIO_ACT_NONE = 0,
+    AI_AUDIO_ACT_MIC,
+    AI_AUDIO_ACT_SPEAK,
+} ai_audio_action_t;
+
+static ai_audio_action_t s_pending_audio_action = AI_AUDIO_ACT_NONE;
 
 typedef enum {
     AI_INTRO_NONE = 0,
@@ -98,8 +107,21 @@ static void label_set_if_diff(lv_obj_t *label, const char *text)
 
 static lv_obj_t *bubble_create(bool from_user, lv_obj_t **out_label)
 {
-    lv_obj_t *bubble = lv_obj_create(s_scroll);
+    lv_obj_t *row = lv_obj_create(s_scroll);
+    if (row == NULL) {
+        return NULL;
+    }
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, from_user ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *bubble = lv_obj_create(row);
     if (bubble == NULL) {
+        lv_obj_delete(row);
         return NULL;
     }
     lv_obj_remove_style_all(bubble);
@@ -120,11 +142,10 @@ static lv_obj_t *bubble_create(bool from_user, lv_obj_t **out_label)
     lv_obj_set_style_pad_hor(bubble, 14, 0);
     lv_obj_set_style_pad_ver(bubble, 10, 0);
     lv_obj_remove_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_align(bubble, from_user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, 0);
 
     lv_obj_t *label = lv_label_create(bubble);
     if (label == NULL) {
-        lv_obj_delete(bubble);
+        lv_obj_delete(row);
         return NULL;
     }
     lv_label_set_text(label, "");
@@ -136,7 +157,7 @@ static lv_obj_t *bubble_create(bool from_user, lv_obj_t **out_label)
     if (out_label != NULL) {
         *out_label = label;
     }
-    return bubble;
+    return row;
 }
 
 static void bubble_scroll_to(lv_obj_t *bubble, bool animate)
@@ -201,7 +222,9 @@ static bool shows_text(const char *text)
     }
     const uint32_t count = lv_obj_get_child_count(s_scroll);
     for (uint32_t i = 0; i < count; i++) {
-        lv_obj_t *bubble = lv_obj_get_child(s_scroll, i);
+        lv_obj_t *row = lv_obj_get_child(s_scroll, i);
+        if (row == NULL) continue;
+        lv_obj_t *bubble = lv_obj_get_child(row, 0);
         if (bubble == NULL) continue;
         lv_obj_t *label = lv_obj_get_child(bubble, 0);
         if (label == NULL) continue;
@@ -614,28 +637,22 @@ static void abort_clicked_cb(lv_event_t *e)
     ui_toast("已请求中断");
 }
 
-static void mic_clicked_cb(lv_event_t *e)
+static void start_mic_recording(bool for_todo)
 {
-    (void)e;
-    if (voice_service_is_recording()) {
-        (void)voice_service_stop_record();
-        render_state();
-        ui_toast("录音已停止，正在识别…");
-        return;
-    }
-
     if (!voice_service_asr_configured()) {
         ui_toast("请先配置 DeepSeek API Key 或自定义 ASR 端点");
         return;
     }
 
     if (!voice_service_audio_ready()) {
+        s_pending_audio_action = AI_AUDIO_ACT_MIC;
         const esp_err_t init_err = voice_service_ensure_audio_async();
         if (init_err != ESP_OK) {
+            s_pending_audio_action = AI_AUDIO_ACT_NONE;
             ui_toast("麦克风启动失败：%s", esp_err_to_name(init_err));
             return;
         }
-        ui_toast("正在打开麦克风…稍等一下再点一次");
+        ui_toast(for_todo ? "正在打开麦克风，就绪后自动开始录音…" : "正在打开麦克风，就绪后自动录音…");
         return;
     }
     if (!voice_service_microphone_available()) {
@@ -649,12 +666,11 @@ static void mic_clicked_cb(lv_event_t *e)
         return;
     }
     render_state();
-    ui_toast("录音中…说完停顿自动结束");
+    ui_toast(for_todo ? "请说出要添加的待办（如：明天9点交报告）…" : "录音中…说完停顿自动结束");
 }
 
-static void speak_clicked_cb(lv_event_t *e)
+static void start_tts_speak(void)
 {
-    (void)e;
     if (!voice_service_tts_configured()) {
         ui_toast("尚未配置语音合成（TTS）端点");
         return;
@@ -666,12 +682,14 @@ static void speak_clicked_cb(lv_event_t *e)
     }
 
     if (!voice_service_audio_ready()) {
+        s_pending_audio_action = AI_AUDIO_ACT_SPEAK;
         const esp_err_t init_err = voice_service_ensure_audio_async();
         if (init_err != ESP_OK) {
+            s_pending_audio_action = AI_AUDIO_ACT_NONE;
             ui_toast("扬声器启动失败：%s", esp_err_to_name(init_err));
             return;
         }
-        ui_toast("正在打开扬声器…稍等一下再点一次");
+        ui_toast("正在打开扬声器，就绪后自动朗读…");
         return;
     }
     if (!voice_service_speaker_available()) {
@@ -683,6 +701,29 @@ static void speak_clicked_cb(lv_event_t *e)
     if (err != ESP_OK) {
         ui_toast("朗读启动失败：%s", esp_err_to_name(err));
     }
+}
+
+void page_ai_chat_request_voice_todo(void)
+{
+    s_pending_voice_todo = true;
+}
+
+static void mic_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    if (voice_service_is_recording()) {
+        (void)voice_service_stop_record();
+        render_state();
+        ui_toast("录音已停止，正在识别…");
+        return;
+    }
+    start_mic_recording(false);
+}
+
+static void speak_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    start_tts_speak();
 }
 
 /* ------------------------------------------------------------------------ */
@@ -780,6 +821,24 @@ static esp_err_t voice_event_cb(int32_t event_id, void *data)
             ui_toast("朗读失败：%s", esp_err_to_name(*err));
         } else {
             ui_toast("朗读完成");
+        }
+        break;
+    }
+    case VOICE_EVENT_AUDIO_READY: {
+        const ai_audio_action_t act = s_pending_audio_action;
+        s_pending_audio_action = AI_AUDIO_ACT_NONE;
+        if (act == AI_AUDIO_ACT_NONE || !s_visible) {
+            break;
+        }
+        const esp_err_t *err = (const esp_err_t *)data;
+        if (err != NULL && *err != ESP_OK) {
+            ui_toast("音频硬件未就绪");
+            break;
+        }
+        if (act == AI_AUDIO_ACT_MIC) {
+            start_mic_recording(false);
+        } else if (act == AI_AUDIO_ACT_SPEAK) {
+            start_tts_speak();
         }
         break;
     }
@@ -1028,6 +1087,8 @@ static esp_err_t ai_chat_create(lv_obj_t *parent)
     (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_PLAY_DONE, sizeof(esp_err_t),
                              voice_event_cb);
     (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_WAKE, 0, voice_event_cb);
+    (void)ui_event_subscribe(VOICE_EVENT, VOICE_EVENT_AUDIO_READY, sizeof(esp_err_t),
+                             voice_event_cb);
 
     SYS_LOGD(TAG, "ai chat 2-column Bento page built");
     return ESP_OK;
@@ -1047,6 +1108,12 @@ static esp_err_t ai_chat_on_show(void)
     }
 
     render_state();
+    if (s_pending_voice_todo) {
+        s_pending_voice_todo = false;
+        if (!voice_service_is_recording()) {
+            start_mic_recording(true);
+        }
+    }
     return ESP_OK;
 }
 

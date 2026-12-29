@@ -42,13 +42,31 @@ class DeviceClient {
   String _token = '';
   Future<void> _fastQueue = Future<void>.value();
   Future<void> _slowQueue = Future<void>.value();
+  HttpClient? _httpClient;
 
   String get baseUrl => _baseUrl;
   String get token => _token;
 
+  HttpClient _ensureClient() {
+    return _httpClient ??= (HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 25)
+      ..maxConnectionsPerHost = 2);
+  }
+
   void configure(String baseUrl, String token) {
-    _baseUrl = normalizeBaseUrl(baseUrl);
+    final nextUrl = normalizeBaseUrl(baseUrl);
+    if (nextUrl != _baseUrl) {
+      _httpClient?.close(force: true);
+      _httpClient = null;
+    }
+    _baseUrl = nextUrl;
     _token = token.trim();
+  }
+
+  void dispose() {
+    _httpClient?.close(force: true);
+    _httpClient = null;
   }
 
   Future<T> _enqueue<T>(bool slow, Future<T> Function() fn) {
@@ -77,12 +95,13 @@ class DeviceClient {
     bool slow = false,
   }) {
     return _enqueue(slow, () async {
-      final client = HttpClient()..connectionTimeout = timeout;
+      final client = _ensureClient();
       try {
         final uri = Uri.parse('$_baseUrl$path');
         final req = await client.openUrl(method, uri).timeout(timeout);
         req.headers.set(HttpHeaders.acceptHeader, 'application/json');
         req.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+        req.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
         if (_token.isNotEmpty) {
           req.headers.set('X-Auth-Token', _token);
         }
@@ -140,8 +159,6 @@ class DeviceClient {
         );
       } on HttpException catch (e) {
         throw ApiError('网络异常：${e.message}', ApiErrorKind.offline);
-      } finally {
-        client.close(force: true);
       }
     });
   }
@@ -173,6 +190,34 @@ class DeviceClient {
 
   Future<void> reboot() async {
     await request('/api/v1/device/reboot', method: 'POST', body: const {});
+  }
+
+  Future<void> setAuthToken(String token) async {
+    await request(
+      '/api/v1/device/auth',
+      method: 'POST',
+      body: {'token': token},
+    );
+  }
+
+  Future<Map<String, dynamic>> getRelayStatus() async {
+    return _asMap(await request('/api/v1/relay/status'));
+  }
+
+  Future<Map<String, dynamic>> setRelayConfig({
+    String? url,
+    String? deviceKey,
+  }) async {
+    return _asMap(
+      await request(
+        '/api/v1/relay/config',
+        method: 'POST',
+        body: {
+          'url': ?url,
+          'device_key': ?deviceKey,
+        },
+      ),
+    );
   }
 
   // ---- Focus / Pomodoro ----
@@ -318,6 +363,15 @@ class DeviceClient {
     await request('/api/v1/todos/$id', method: 'DELETE');
   }
 
+  Future<void> ackTodos(List<int> ids) async {
+    if (ids.isEmpty) return;
+    await request(
+      '/api/v1/todos/ack',
+      method: 'POST',
+      body: {'ids': ids},
+    );
+  }
+
   // ---- Words & Spaced Repetition ----
   Future<WordStats> getWordStats() async {
     final data = await request('/api/v1/words/stats');
@@ -452,7 +506,152 @@ class DeviceClient {
     );
   }
 
+  Future<List<Map<String, dynamic>>> getWordHistory({int limit = 50}) async {
+    final data = _asMap(
+      await request('/api/v1/words/history?limit=$limit'),
+    );
+    final raw = data['items'];
+    if (raw is! List) return const [];
+    return raw.whereType<Map<String, dynamic>>().toList();
+  }
+
   // ---- AI & Voice ----
+  Future<Map<String, dynamic>> getAiConfig() async {
+    return _asMap(await request('/api/v1/ai/config'));
+  }
+
+  Future<Map<String, dynamic>> setAiConfig(Map<String, dynamic> body) async {
+    return _asMap(
+      await request('/api/v1/ai/config', method: 'POST', body: body),
+    );
+  }
+
+  Future<Map<String, dynamic>> getVoiceStatus() async {
+    return _asMap(await request('/api/v1/voice/status'));
+  }
+
+  Future<Map<String, dynamic>> setVoiceConfig(Map<String, dynamic> body) async {
+    return _asMap(
+      await request('/api/v1/voice/config', method: 'POST', body: body),
+    );
+  }
+
+  Future<void> abortAi() async {
+    await request('/api/v1/ai/abort', method: 'POST', body: const {});
+  }
+
+  Future<String> streamAiChat(
+    String message, {
+    required void Function(String chunk) onChunk,
+  }) {
+    return _enqueue(true, () async {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+      final acc = StringBuffer();
+      try {
+        final uri = Uri.parse('$_baseUrl/api/v1/ai/chat/stream');
+        final req = await client
+            .postUrl(uri)
+            .timeout(const Duration(seconds: 12));
+        req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        req.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+        req.headers.contentType = ContentType.json;
+        if (_token.isNotEmpty) {
+          req.headers.set('X-Auth-Token', _token);
+        }
+        final bytes = utf8.encode(jsonEncode({'text': message}));
+        req.contentLength = bytes.length;
+        req.add(bytes);
+
+        final res = await req.close().timeout(const Duration(seconds: 60));
+        if (res.statusCode == 401) {
+          throw const ApiError('需要身份令牌（X-Auth-Token）', ApiErrorKind.auth, 401);
+        }
+        if (res.statusCode == 404 || res.statusCode == 405 || res.statusCode == 501) {
+          throw ApiError('流式接口不可用', ApiErrorKind.http, res.statusCode);
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw ApiError('HTTP ${res.statusCode}', ApiErrorKind.http, res.statusCode);
+        }
+
+        final buf = StringBuffer();
+        String? streamErr;
+        await for (final part in res.transform(utf8.decoder)) {
+          buf.write(part);
+          var text = buf.toString();
+          var idx = text.indexOf('\n\n');
+          while (idx >= 0) {
+            final frame = text.substring(0, idx);
+            text = text.substring(idx + 2);
+            var ev = 'message';
+            final dataLines = <String>[];
+            for (final rawLine in frame.split('\n')) {
+              final line = rawLine.replaceFirst(RegExp(r'\r$'), '');
+              if (line.isEmpty || line.startsWith(':')) continue;
+              final colon = line.indexOf(':');
+              final field = colon < 0 ? line : line.substring(0, colon);
+              final val = colon < 0
+                  ? ''
+                  : line.substring(colon + 1).replaceFirst(RegExp(r'^ '), '');
+              if (field == 'event') {
+                ev = val;
+              } else if (field == 'data') {
+                dataLines.add(val);
+              }
+            }
+            final payload = dataLines.join('\n');
+            if (ev == 'chunk' || ev == 'delta' || ev == 'message') {
+              String piece = payload;
+              try {
+                final decoded = jsonDecode(payload);
+                if (decoded is Map<String, dynamic>) {
+                  piece = (decoded['text'] ??
+                          decoded['chunk'] ??
+                          decoded['delta'] ??
+                          decoded['reply'] ??
+                          '')
+                      .toString();
+                } else if (decoded is String) {
+                  piece = decoded;
+                }
+              } catch (_) {}
+              if (piece.isNotEmpty) {
+                acc.write(piece);
+                onChunk(piece);
+              }
+            } else if (ev == 'error') {
+              streamErr = payload;
+              try {
+                final decoded = jsonDecode(payload);
+                if (decoded is Map<String, dynamic> && decoded['msg'] != null) {
+                  streamErr = decoded['msg'].toString();
+                }
+              } catch (_) {}
+            } else if (ev == 'done') {
+              try {
+                final decoded = jsonDecode(payload);
+                if (decoded is Map<String, dynamic> &&
+                    acc.isEmpty &&
+                    decoded['reply'] != null) {
+                  final r = decoded['reply'].toString();
+                  acc.write(r);
+                  onChunk(r);
+                }
+              } catch (_) {}
+            }
+            idx = text.indexOf('\n\n');
+          }
+          buf.clear();
+          buf.write(text);
+        }
+        if (streamErr != null && acc.isEmpty) {
+          throw ApiError(streamErr, ApiErrorKind.http);
+        }
+        return acc.isNotEmpty ? acc.toString() : '（无回复内容）';
+      } finally {
+        client.close(force: true);
+      }
+    });
+  }
   Future<List<AiMessage>> getAiHistory() async {
     final data = _asMap(await request('/api/v1/ai/history'));
     final raw = data['items'] ?? data['messages'];
@@ -472,7 +671,7 @@ class DeviceClient {
       await request(
         '/api/v1/ai/chat',
         method: 'POST',
-        body: {'message': message},
+        body: {'text': message},
         timeout: const Duration(seconds: 60),
         slow: true,
       ),
@@ -489,7 +688,12 @@ class DeviceClient {
     await request(
       '/api/v1/voice/speak',
       method: 'POST',
-      body: {'text': text, 'tone': tone, 'lang': lang, 'split': split},
+      body: {
+        'text': text,
+        'tone': tone,
+        'text_lang': lang,
+        'split_method': split,
+      },
       timeout: const Duration(seconds: 30),
       slow: true,
     );
@@ -513,6 +717,10 @@ class DeviceClient {
       method: 'POST',
       body: {'ssid': ssid, 'password': password},
     );
+  }
+
+  Future<Map<String, dynamic>> getWifiStatus() async {
+    return _asMap(await request('/api/v1/wifi/status'));
   }
 
   // ---- Personal Site ----
@@ -560,26 +768,40 @@ class DeviceClient {
   }) {
     var stopped = false;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    Timer? watchdog;
+
+    void resetWatchdog() {
+      watchdog?.cancel();
+      if (stopped) return;
+      // Firmware sends ": keepalive\n\n" every 15s; 35s silence means stale socket.
+      watchdog = Timer(const Duration(seconds: 35), () {
+        if (!stopped) {
+          client.close(force: true);
+        }
+      });
+    }
 
     Future<void> run() async {
       try {
         final uri = Uri.parse('$_baseUrl/api/v1/events');
-        final req = await client.getUrl(uri);
+        final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
         req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
         req.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
         if (_token.isNotEmpty) {
           req.headers.set('X-Auth-Token', _token);
         }
-        final res = await req.close();
+        final res = await req.close().timeout(const Duration(seconds: 10));
         if (res.statusCode < 200 || res.statusCode >= 300) {
           if (!stopped) onClose?.call();
           return;
         }
+        resetWatchdog();
         if (!stopped) onOpen?.call();
 
         final buffer = StringBuffer();
         await for (final chunk in res.transform(utf8.decoder)) {
           if (stopped) break;
+          resetWatchdog();
           buffer.write(chunk);
           var text = buffer.toString();
           var idx = text.indexOf('\n\n');
@@ -615,6 +837,7 @@ class DeviceClient {
       } catch (_) {
         // disconnected or aborted
       } finally {
+        watchdog?.cancel();
         client.close(force: true);
         if (!stopped) onClose?.call();
       }
@@ -623,6 +846,7 @@ class DeviceClient {
     unawaited(run());
     return () {
       stopped = true;
+      watchdog?.cancel();
       client.close(force: true);
     };
   }

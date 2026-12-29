@@ -32,7 +32,8 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
   final _nameCtrl = TextEditingController();
   final _urlCtrl = TextEditingController();
   final _tokenCtrl = TextEditingController();
-  bool _adding = false;
+  bool _formOpen = false;
+  String? _editingId;
 
   @override
   void dispose() {
@@ -42,28 +43,59 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
     super.dispose();
   }
 
-  void _saveNew() {
+  void _openNew() {
+    HapticFeedback.selectionClick();
+    if (_formOpen && _editingId == null) {
+      setState(() => _formOpen = false);
+      return;
+    }
+    _editingId = null;
+    _nameCtrl.clear();
+    _urlCtrl.clear();
+    _tokenCtrl.clear();
+    setState(() => _formOpen = true);
+  }
+
+  void _openEdit(DeviceProfile p) {
+    HapticFeedback.selectionClick();
+    _editingId = p.id;
+    _nameCtrl.text = p.name;
+    _urlCtrl.text = p.baseUrl;
+    _tokenCtrl.text = p.token;
+    setState(() => _formOpen = true);
+  }
+
+  void _saveProfile() {
     if (_urlCtrl.text.trim().isEmpty) return;
     HapticFeedback.mediumImpact();
     final url = normalizeBaseUrl(_urlCtrl.text);
     final name = _nameCtrl.text.trim().isEmpty
         ? url.replaceFirst(RegExp(r'^https?://'), '')
         : _nameCtrl.text.trim();
-    final id = 'dev_${DateTime.now().millisecondsSinceEpoch}';
-    final next = [
-      ...widget.controller.profiles,
-      DeviceProfile(
-        id: id,
-        name: name,
-        baseUrl: url,
-        token: _tokenCtrl.text.trim(),
-      ),
-    ];
-    widget.controller.saveProfiles(next, selectId: id);
+    final tok = _tokenCtrl.text.trim();
+
+    if (_editingId != null) {
+      final editId = _editingId!;
+      final next = [
+        for (final p in widget.controller.profiles)
+          p.id == editId
+              ? p.copyWith(name: name, baseUrl: url, token: tok)
+              : p,
+      ];
+      widget.controller.saveProfiles(next, selectId: editId);
+    } else {
+      final id = 'dev_${DateTime.now().millisecondsSinceEpoch}';
+      final next = [
+        ...widget.controller.profiles,
+        DeviceProfile(id: id, name: name, baseUrl: url, token: tok),
+      ];
+      widget.controller.saveProfiles(next, selectId: id);
+    }
+    _editingId = null;
     _nameCtrl.clear();
     _urlCtrl.clear();
     _tokenCtrl.clear();
-    setState(() => _adding = false);
+    setState(() => _formOpen = false);
     Navigator.of(context).pop();
   }
 
@@ -90,12 +122,9 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
           title: const Text('设备'),
           actions: [
             SmallActionButton(
-              label: _adding ? '收起' : '新增',
-              glyph: _adding ? Glyphs.close : AppGlyphs.plus,
-              onPressed: () {
-                HapticFeedback.selectionClick();
-                setState(() => _adding = !_adding);
-              },
+              label: _formOpen ? '收起' : '新增',
+              glyph: _formOpen ? Glyphs.close : AppGlyphs.plus,
+              onPressed: _openNew,
             ),
             const SizedBox(width: 12),
           ],
@@ -110,7 +139,7 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
               duration: const Duration(milliseconds: 280),
               curve: Curves.easeOutCubic,
               alignment: Alignment.topCenter,
-              child: _adding
+              child: _formOpen
                   ? Padding(
                       padding: const EdgeInsets.only(bottom: 14),
                       child: SectionCard(
@@ -118,6 +147,13 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
+                            Text(
+                              _editingId != null ? '编辑设备档案' : '新增设备档案',
+                              style: AppTextStyle.footnote
+                                  .of(context, emphasized: true)
+                                  .copyWith(color: cs.primary),
+                            ),
+                            const SizedBox(height: 10),
                             TextField(
                               controller: _nameCtrl,
                               decoration: const InputDecoration(
@@ -140,8 +176,10 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
                             ),
                             const SizedBox(height: 14),
                             FilledButton(
-                              onPressed: _saveNew,
-                              child: const Text('保存并连接'),
+                              onPressed: _saveProfile,
+                              child: Text(
+                                _editingId != null ? '保存修改并重连' : '保存并连接',
+                              ),
                             ),
                           ],
                         ),
@@ -204,12 +242,18 @@ class _DeviceManagerSheetState extends State<_DeviceManagerSheet> {
                             padding: EdgeInsets.only(right: 6),
                             child: SelectionCheck(),
                           ),
-                        if (profiles.length > 1)
+                        SmallActionButton(
+                          glyph: AppGlyphs.edit,
+                          onPressed: () => _openEdit(p),
+                        ),
+                        if (profiles.length > 1) ...[
+                          const SizedBox(width: 6),
                           SmallActionButton(
                             glyph: AppGlyphs.trash,
                             destructive: true,
                             onPressed: () => _remove(p.id),
                           ),
+                        ],
                       ],
                     ),
                   ),

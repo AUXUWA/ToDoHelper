@@ -58,7 +58,7 @@ static const char *TAG = "bsp";
 
 static bool s_ready;
 static lv_display_t *s_display;
-static lv_obj_t *s_dim;          /* software dimming overlay on lv_layer_top() */
+static lv_obj_t *s_dim;          /* software dimming overlay on lv_layer_sys() */
 static uint8_t s_brightness = 100;
 
 /* ------------------------------------------------------------------------- */
@@ -86,7 +86,7 @@ static esp_err_t dim_ensure_locked(void)
         return ESP_OK;
     }
 
-    s_dim = lv_obj_create(lv_layer_top());
+    s_dim = lv_obj_create(lv_layer_sys());
     if (s_dim == NULL) {
         return ESP_ERR_NO_MEM;
     }

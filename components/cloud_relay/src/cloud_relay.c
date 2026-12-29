@@ -42,7 +42,7 @@
 
 static const char *TAG = "cloud_relay";
 
-#define RELAY_TASK_STACK   6144
+#define RELAY_TASK_STACK   8192
 #define RELAY_TASK_PRIO    3
 #define RELAY_CHUNK_SZ     4096
 #define RELAY_EVT_Q_LEN    16
@@ -451,6 +451,7 @@ static bool local_finish_and_relay_response(esp_tls_t *tls, uint32_t id, uint8_t
 
     int status = 502;
     char ct[96] = "application/json; charset=utf-8";
+    char ce[32] = { 0 };
     bool chunked = false;
     int64_t content_len = -1;
 
@@ -468,6 +469,13 @@ static bool local_finish_and_relay_response(esp_tls_t *tls, uint32_t id, uint8_t
                 if (vl >= sizeof(ct)) vl = sizeof(ct) - 1;
                 memcpy(ct, v, vl);
                 ct[vl] = '\0';
+            } else if (strncasecmp(p, "Content-Encoding:", 17) == 0) {
+                const char *v = p + 17;
+                while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                size_t vl = (size_t)(eol - v);
+                if (vl >= sizeof(ce)) vl = sizeof(ce) - 1;
+                memcpy(ce, v, vl);
+                ce[vl] = '\0';
             } else if (strncasecmp(p, "Content-Length:", 15) == 0) {
                 const char *v = p + 15;
                 while (v < eol && (*v == ' ' || *v == '\t')) v++;
@@ -480,10 +488,16 @@ static bool local_finish_and_relay_response(esp_tls_t *tls, uint32_t id, uint8_t
         }
     }
 
-    char res_hdr[224];
-    snprintf(res_hdr, sizeof(res_hdr),
-             "{\"t\":\"res\",\"id\":%lu,\"s\":%d,\"ct\":\"%s\"}",
-             (unsigned long)id, status, ct);
+    char res_hdr[288];
+    if (ce[0] != '\0') {
+        snprintf(res_hdr, sizeof(res_hdr),
+                 "{\"t\":\"res\",\"id\":%lu,\"s\":%d,\"ct\":\"%s\",\"ce\":\"%s\"}",
+                 (unsigned long)id, status, ct, ce);
+    } else {
+        snprintf(res_hdr, sizeof(res_hdr),
+                 "{\"t\":\"res\",\"id\":%lu,\"s\":%d,\"ct\":\"%s\"}",
+                 (unsigned long)id, status, ct);
+    }
     if (!ws_send_text(tls, res_hdr)) {
         local_close();
         return false;
@@ -777,7 +791,20 @@ static void relay_task(void *arg)
         xSemaphoreGive(s_lock);
 
         s_reconnect_req = false;
-        if (!s_online || url[0] == '\0' || key[0] == '\0') {
+        if (url[0] == '\0' || key[0] == '\0') {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_url[0] == '\0' || s_key[0] == '\0') {
+                s_task = NULL;
+                xSemaphoreGive(s_lock);
+                heap_caps_free(io_buf);
+                SYS_LOGI(TAG, "relay task stopped (unconfigured)");
+                vTaskDelete(NULL);
+                return;
+            }
+            xSemaphoreGive(s_lock);
+            continue;
+        }
+        if (!s_online) {
             vTaskDelay(pdMS_TO_TICKS(1000));
             backoff_ms = 2000;
             continue;
@@ -898,13 +925,12 @@ esp_err_t cloud_relay_set_config(const char *url, const char *device_key)
         (void)sys_config_set_str(SYS_KEY_RELAY_KEY, s_key);
     }
     const bool start = (s_url[0] != '\0' && s_key[0] != '\0');
-    xSemaphoreGive(s_lock);
-
     s_reconnect_req = true;
     if (start && s_task == NULL) {
         (void)xTaskCreate(relay_task, "th_relay", RELAY_TASK_STACK, NULL,
                           RELAY_TASK_PRIO, &s_task);
     }
+    xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 

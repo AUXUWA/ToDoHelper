@@ -33,7 +33,11 @@ class AppController extends ChangeNotifier {
   DeviceInfo? info;
   DeviceStatus? status;
   DeviceControlState control = const DeviceControlState();
-  FocusState focus = const FocusState();
+  final ValueNotifier<FocusState> focusNotifier = ValueNotifier<FocusState>(
+    const FocusState(),
+  );
+  FocusState get focus => focusNotifier.value;
+  set focus(FocusState next) => focusNotifier.value = next;
   List<TodoItem> todos = const [];
   WeatherData? weather;
   SiteSummary? siteSummary;
@@ -46,7 +50,10 @@ class AppController extends ChangeNotifier {
   Timer? _pollTimer;
   Timer? _focusTickTimer;
   Timer? _happyTimer;
+  Timer? _todoAckTimer;
+  final Set<int> _pendingAckIds = <int>{};
   bool _started = false;
+  bool _paused = false;
   bool _disposed = false;
 
   void Function(String msg, BannerLevel level)? onBanner;
@@ -76,17 +83,42 @@ class AppController extends ChangeNotifier {
   void start() {
     if (_started) return;
     _started = true;
+    _paused = false;
     unawaited(syncAll());
+    _startTimersAndSse();
+  }
+
+  void _startTimersAndSse() {
     _startSse();
+    _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 25), (_) {
       unawaited(pollStatus());
     });
+    _focusTickTimer?.cancel();
     _focusTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (focus.state == 'running' && focus.remainingSec > 0) {
-        focus = focus.copyWith(remainingSec: focus.remainingSec - 1);
-        notifyListeners();
+      final f = focusNotifier.value;
+      if (f.state == 'running' && f.remainingSec > 0) {
+        // Only notify focusNotifier to prevent rebuilding the entire HomeShell every second.
+        focusNotifier.value = f.copyWith(remainingSec: f.remainingSec - 1);
       }
     });
+  }
+
+  void pauseBackground() {
+    if (!_started || _paused || _disposed) return;
+    _paused = true;
+    _sseUnsub?.call();
+    _sseUnsub = null;
+    _sseReconnectTimer?.cancel();
+    _pollTimer?.cancel();
+    _focusTickTimer?.cancel();
+  }
+
+  void resumeBackground() {
+    if (!_started || !_paused || _disposed) return;
+    _paused = false;
+    _startTimersAndSse();
+    unawaited(syncAll());
   }
 
   Future<void> syncAll() async {
@@ -116,6 +148,7 @@ class AppController extends ChangeNotifier {
       weather = results[3] as WeatherData?;
       siteSummary = results[4] as SiteSummary?;
       schedule = results[5] as ScheduleData?;
+      _scheduleTodoAck(todos);
       notifyListeners();
     } on ApiError catch (e) {
       if (_disposed) return;
@@ -146,7 +179,34 @@ class AppController extends ChangeNotifier {
 
   Future<void> reloadTodos() async {
     todos = await client.getTodos();
+    _scheduleTodoAck(todos);
     notifyListeners();
+  }
+
+  void _scheduleTodoAck(List<TodoItem> items) {
+    for (final item in items) {
+      if (item.syncState == 'pending' && item.id > 0) {
+        _pendingAckIds.add(item.id);
+      }
+    }
+    if (_pendingAckIds.isEmpty) return;
+    _todoAckTimer?.cancel();
+    _todoAckTimer = Timer(const Duration(milliseconds: 600), () {
+      if (_disposed || _pendingAckIds.isEmpty) return;
+      final ids = _pendingAckIds.toList();
+      _pendingAckIds.clear();
+      unawaited(
+        client.ackTodos(ids).then((_) {
+          if (_disposed) return;
+          final ackedSet = ids.toSet();
+          todos = [
+            for (final t in todos)
+              ackedSet.contains(t.id) ? t.copyWith(syncState: 'ok') : t,
+          ];
+          notifyListeners();
+        }).catchError((_) {}),
+      );
+    });
   }
 
   Future<void> reloadSite() async {
@@ -206,7 +266,6 @@ class AppController extends ChangeNotifier {
   }) async {
     try {
       focus = await action();
-      notifyListeners();
       if (okMessage != null) {
         notify(okMessage, level: BannerLevel.success);
       }
@@ -283,20 +342,42 @@ class AppController extends ChangeNotifier {
   }
 
   void _handleSseEvent(String name, String data) {
-    if (name == 'todo' || name == 'todos') {
+    if (name == 'todo_changed' ||
+        name == 'todo_done' ||
+        name == 'todo_due' ||
+        name == 'sync_started' ||
+        name == 'sync_done' ||
+        name == 'todo' ||
+        name == 'todos') {
+      if (name == 'todo_due') {
+        String title = '';
+        try {
+          final parsed = jsonDecode(data);
+          if (parsed is Map<String, dynamic>) {
+            title = (parsed['title'] ?? '').toString();
+          }
+        } catch (_) {}
+        notify(
+          title.isNotEmpty ? '待办到期：$title' : '有待办已到期',
+          level: BannerLevel.info,
+        );
+      }
       unawaited(reloadTodos());
       return;
     }
-    if (name == 'words' || name == 'word') {
+    if (name == 'word_reviewed' ||
+        name == 'word_updated' ||
+        name == 'words' ||
+        name == 'word') {
       wordSyncTick++;
       notifyListeners();
       return;
     }
-    if (name == 'site') {
+    if (name == 'site_changed' || name == 'site') {
       unawaited(reloadSite());
       return;
     }
-    if (name == 'schedule') {
+    if (name == 'schedule_changed' || name == 'schedule') {
       unawaited(
         client
             .getSchedule()
@@ -309,7 +390,9 @@ class AppController extends ChangeNotifier {
       );
       return;
     }
-    if (name == 'weather') {
+    if (name == 'weather_changed' ||
+        name == 'weather_located' ||
+        name == 'weather') {
       unawaited(
         client
             .getWeather()
@@ -322,24 +405,75 @@ class AppController extends ChangeNotifier {
       );
       return;
     }
-    if (name == 'control') {
-      try {
-        final parsed = jsonDecode(data);
-        if (parsed is Map<String, dynamic>) {
-          control = DeviceControlState.fromJson(parsed);
-          notifyListeners();
-        }
-      } catch (_) {}
+    if (name == 'control_changed' || name == 'control') {
+      var parsedOk = false;
+      if (data.trim().isNotEmpty) {
+        try {
+          final parsed = jsonDecode(data);
+          if (parsed is Map<String, dynamic> &&
+              (parsed.containsKey('page') || parsed.containsKey('brightness'))) {
+            control = DeviceControlState.fromJson(parsed);
+            notifyListeners();
+            parsedOk = true;
+          }
+        } catch (_) {}
+      }
+      if (!parsedOk) {
+        unawaited(
+          client
+              .getControl()
+              .then((c) {
+                if (_disposed) return;
+                control = c;
+                notifyListeners();
+              })
+              .catchError((_) {}),
+        );
+      }
       return;
     }
-    if (name == 'focus') {
-      try {
-        final parsed = jsonDecode(data);
-        if (parsed is Map<String, dynamic>) {
-          focus = FocusState.fromJson(parsed);
-          notifyListeners();
-        }
-      } catch (_) {}
+    if (name == 'focus_changed' || name == 'focus_done' || name == 'focus') {
+      if (name == 'focus_done') {
+        String phase = 'work';
+        try {
+          final parsed = jsonDecode(data);
+          if (parsed is Map<String, dynamic>) {
+            phase = (parsed['phase'] ?? 'work').toString();
+          }
+        } catch (_) {}
+        notify(
+          phase == 'break' ? '休息结束，准备开始下一轮专注！' : '完成一轮番茄专注！',
+          level: BannerLevel.success,
+        );
+      }
+      var parsedOk = false;
+      if (data.trim().isNotEmpty && name == 'focus') {
+        try {
+          final parsed = jsonDecode(data);
+          if (parsed is Map<String, dynamic> && parsed.containsKey('state')) {
+            focus = FocusState.fromJson(parsed);
+            parsedOk = true;
+          }
+        } catch (_) {}
+      }
+      if (!parsedOk) {
+        unawaited(
+          client
+              .getFocus()
+              .then((f) {
+                if (_disposed) return;
+                focus = f;
+              })
+              .catchError((_) {}),
+        );
+      }
+      return;
+    }
+    if (name == 'net_online' ||
+        name == 'net_offline' ||
+        name == 'wifi_connected' ||
+        name == 'wifi_failed') {
+      unawaited(pollStatus());
       return;
     }
   }
@@ -389,6 +523,9 @@ class AppController extends ChangeNotifier {
     _pollTimer?.cancel();
     _focusTickTimer?.cancel();
     _happyTimer?.cancel();
+    _todoAckTimer?.cancel();
+    focusNotifier.dispose();
+    client.dispose();
     super.dispose();
   }
 }

@@ -29,6 +29,7 @@ idf_component_register(
         word_service
         site_service
         sync_server
+        cloud_relay
         idle_face
         ai_service
         # voice_service: the AI page's microphone / speak buttons.

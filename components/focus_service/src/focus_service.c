@@ -48,6 +48,8 @@ static focus_snapshot_t s_snap;
 
 /** true = 内存里的统计比 NVS 新，等 worker 落盘。 */
 static volatile bool s_stats_dirty;
+/** true = 内存里的默认工作/休息时长比 NVS 新，等 worker 落盘。 */
+static volatile bool s_defaults_dirty;
 static TaskHandle_t s_save_task;
 
 /* ------------------------------------------------------------------------ */
@@ -133,7 +135,7 @@ static void focus_save_worker(void *arg)
     for (;;) {
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000)) == 0) {
             xSemaphoreTake(s_save_lock, portMAX_DELAY);
-            if (!s_stats_dirty && ulTaskNotifyTake(pdTRUE, 0) == 0) {
+            if (!s_stats_dirty && !s_defaults_dirty && ulTaskNotifyTake(pdTRUE, 0) == 0) {
                 s_save_task = NULL;
                 xSemaphoreGive(s_save_lock);
                 vTaskDelete(NULL);
@@ -145,44 +147,70 @@ static void focus_save_worker(void *arg)
         vTaskDelay(pdMS_TO_TICKS(FOCUS_SAVE_DEBOUNCE_MS));
         (void)ulTaskNotifyTake(pdTRUE, 0);
 
-        int32_t day;
-        int32_t sessions;
-        int32_t minutes;
-        int32_t total;
+        int32_t day = 0;
+        int32_t sessions = 0;
+        int32_t minutes = 0;
+        int32_t total = 0;
+        uint32_t work_min = 0;
+        uint32_t break_min = 0;
+        bool write_stats = false;
+        bool write_defaults = false;
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (!s_stats_dirty) {
-            xSemaphoreGive(s_lock);
-            continue;
+        if (s_stats_dirty) {
+            s_stats_dirty = false;
+            write_stats = true;
+            day = s_snap.day_key;
+            sessions = (int32_t)s_snap.today_sessions;
+            minutes = (int32_t)s_snap.today_minutes;
+            total = (int32_t)s_snap.total_sessions;
         }
-        /* 先清位：写盘期间再有变化会重新置位并再发一次通知，不会丢。 */
-        s_stats_dirty = false;
-        day = s_snap.day_key;
-        sessions = (int32_t)s_snap.today_sessions;
-        minutes = (int32_t)s_snap.today_minutes;
-        total = (int32_t)s_snap.total_sessions;
+        if (s_defaults_dirty) {
+            s_defaults_dirty = false;
+            write_defaults = true;
+            work_min = s_snap.work_min;
+            break_min = s_snap.break_min;
+        }
         xSemaphoreGive(s_lock);
 
-        esp_err_t err = ESP_OK;
-        if (day != 0) {
-            err = sys_config_set_i32(SYS_KEY_FOCUS_DAY, day);
-        }
-        if (err == ESP_OK) {
-            err = sys_config_set_i32(SYS_KEY_FOCUS_CNT, sessions);
-        }
-        if (err == ESP_OK) {
-            err = sys_config_set_i32(SYS_KEY_FOCUS_MIN, minutes);
-        }
-        if (err == ESP_OK) {
-            err = sys_config_set_i32(SYS_KEY_FOCUS_TOT, total);
+        if (!write_stats && !write_defaults) {
+            continue;
         }
 
-        if (err != ESP_OK) {
-            SYS_LOGW(TAG, "stats not persisted (%s); will retry", esp_err_to_name(err));
-            /* 数据还在内存里：重新置脏，下一次触发再写。 */
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_stats_dirty = true;
-            xSemaphoreGive(s_lock);
+        if (write_defaults) {
+            esp_err_t derr = sys_config_set_i32(SYS_KEY_FOCUS_WORK, (int32_t)work_min);
+            if (derr == ESP_OK) {
+                derr = sys_config_set_i32(SYS_KEY_FOCUS_BREAK, (int32_t)break_min);
+            }
+            if (derr != ESP_OK) {
+                SYS_LOGW(TAG, "defaults not persisted (%s); will retry", esp_err_to_name(derr));
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_defaults_dirty = true;
+                xSemaphoreGive(s_lock);
+            }
+        }
+
+        if (write_stats) {
+            esp_err_t err = ESP_OK;
+            if (day != 0) {
+                err = sys_config_set_i32(SYS_KEY_FOCUS_DAY, day);
+            }
+            if (err == ESP_OK) {
+                err = sys_config_set_i32(SYS_KEY_FOCUS_CNT, sessions);
+            }
+            if (err == ESP_OK) {
+                err = sys_config_set_i32(SYS_KEY_FOCUS_MIN, minutes);
+            }
+            if (err == ESP_OK) {
+                err = sys_config_set_i32(SYS_KEY_FOCUS_TOT, total);
+            }
+
+            if (err != ESP_OK) {
+                SYS_LOGW(TAG, "stats not persisted (%s); will retry", esp_err_to_name(err));
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_stats_dirty = true;
+                xSemaphoreGive(s_lock);
+            }
         }
     }
 }
@@ -515,9 +543,6 @@ esp_err_t focus_set_defaults(uint32_t work_min, uint32_t break_min)
     if (break_min < 1) break_min = 1;
     if (break_min > 60) break_min = 60;
 
-    (void)sys_config_set_i32(SYS_KEY_FOCUS_WORK, (int32_t)work_min);
-    (void)sys_config_set_i32(SYS_KEY_FOCUS_BREAK, (int32_t)break_min);
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_snap.work_min = work_min;
     s_snap.break_min = break_min;
@@ -525,7 +550,10 @@ esp_err_t focus_set_defaults(uint32_t work_min, uint32_t break_min)
         s_snap.total_sec = (s_snap.phase == FOCUS_PHASE_BREAK ? break_min : work_min) * 60;
         s_snap.remaining_sec = s_snap.total_sec;
     }
+    s_defaults_dirty = true;
     xSemaphoreGive(s_lock);
+
+    focus_save_request();
     return ESP_OK;
 }
 

@@ -325,6 +325,12 @@ int32_t ui_statusbar_height(void);
  */
 esp_err_t ui_statusbar_refresh(void);
 
+/**
+ * @brief Reload status bar display preferences (telemetry pill, clock seconds)
+ *        from NVS and trigger an immediate refresh.
+ */
+void ui_statusbar_reload_config(void);
+
 /** @brief Text shown when the wall clock has never been synchronised. */
 #define UI_STATUS_TIME_UNSYNCED "时间未同步"
 
