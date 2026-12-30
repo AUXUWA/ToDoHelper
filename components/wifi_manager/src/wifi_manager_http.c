@@ -17,6 +17,7 @@
  * | POST | /api/v1/wifi/scan       | starts an asynchronous scan |
  * | GET  | /api/v1/wifi/scan       | cached results of the last completed scan |
  * | POST | /api/v1/wifi/connect    | body: {"ssid":...,"password":...} |
+ * | POST | /api/v1/wifi/reconnect  | immediately retry active/saved network |
  * | POST | /api/v1/wifi/disconnect | |
  * | POST | /api/v1/wifi/config     | body: {"ssid","password","auto_connect"} |
  * | POST | /api/v1/wifi/forget     | clears the stored credentials |
@@ -201,6 +202,15 @@ static esp_err_t connect_post_handler(httpd_req_t *req)
     return http_reply_ok(req, data);
 }
 
+static esp_err_t reconnect_post_handler(httpd_req_t *req)
+{
+    esp_err_t err = wifi_manager_reconnect();
+    if (err != ESP_OK) {
+        return http_reply_esp_error(req, err, "reconnect");
+    }
+    return http_reply_ok(req, "{\"reconnecting\":true}");
+}
+
 static esp_err_t disconnect_post_handler(httpd_req_t *req)
 {
     esp_err_t err = wifi_manager_disconnect();
@@ -284,6 +294,7 @@ esp_err_t wifi_manager_register_http(void)
         { "/api/v1/wifi/scan", HTTP_GET, scan_get_handler },
         { "/api/v1/wifi/scan", HTTP_POST, scan_post_handler },
         { "/api/v1/wifi/connect", HTTP_POST, connect_post_handler },
+        { "/api/v1/wifi/reconnect", HTTP_POST, reconnect_post_handler },
         { "/api/v1/wifi/disconnect", HTTP_POST, disconnect_post_handler },
         { "/api/v1/wifi/config", HTTP_POST, config_post_handler },
         { "/api/v1/wifi/forget", HTTP_POST, forget_post_handler },

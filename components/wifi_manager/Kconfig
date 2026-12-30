@@ -8,12 +8,17 @@ menu "ToDoHelper: WiFi manager"
             wifi_manager_init() and connects automatically.
 
     config TODOHELPER_WIFI_RECONNECT_ATTEMPTS
-        int "Automatic reconnect attempts after an unexpected disconnect"
+        int "Fast reconnect attempts before notifying failure (background retry continues)"
         range 0 20
         default 5
+        help
+            Number of fast reconnect attempts after an unexpected disconnect
+            before posting WIFI_MGR_EVENT_FAILED. When > 0, background
+            exponential-backoff retries continue until connected or
+            disconnected explicitly. Set to 0 to disable automatic reconnect.
 
     config TODOHELPER_WIFI_RECONNECT_DELAY_MS
-        int "Delay between automatic reconnect attempts (ms)"
+        int "Base delay for automatic reconnect backoff (ms)"
         range 500 60000
         default 3000
 

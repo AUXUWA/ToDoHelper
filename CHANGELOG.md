@@ -12,6 +12,26 @@ NVS 键语义）；**MINOR** = 新增功能或页面；**PATCH** = 修 bug、调
 
 ---
 
+## [2.7.1] — 2026-12-30
+
+**修复与稳定性：重构 ESP32-S31 Wi-Fi 断线重连与链路自愈机制，彻底解决路由器/热点断开后无法自动恢复连接的问题。**
+（PATCH：无破坏性存储/API 变更，聚焦断网重连可靠性、驱动自愈与公网中转快速恢复）
+
+### Wi-Fi 断线重连与链路自愈（`components/wifi_manager/`）
+
+- **两阶段永不放弃退避重连**：修复此前仅尝试 5 次 × 3 s 后永久放弃的缺陷；快速阶段（1 s → 2 s → 3 s → 5 s → 8 s）后保留 `WIFI_MGR_EVENT_FAILED` / `wifi_failed` 反馈，后台继续按 15 s → 30 s → 60 s（带随机抖动）持续重连，路由器或热点断网数分钟至数小时后恢复均可自动连回。
+- **消除同步失败断链与扫描冲突**：统一由按需创建、空闲 15 s 自删的 `th_wifi_wrk` 工作线程（4 KB 内部栈）串行执行扫描、重连、驱动软复位与僵死恢复，避免在 `esp_timer` 回调中阻塞调用 Wi-Fi/LED API；`esp_wifi_connect()` 返回非 `ESP_OK` 时必定重调度重试；扫描与重连互斥协商并在 `SCAN_DONE` 后自动续接被推迟的重连。
+- **定期 Wi-Fi 驱动软复位**：连续重连失败每满 6 次自动执行 `disconnect → stop → start → set_ps(WIFI_PS_NONE) → set_config → connect`，清除僵死的 PHY/信道/PMKSA 缓存状态。
+- **全链路状态与看门狗**：新增 `IP_EVENT_STA_LOST_IP` 监听、20 s 连接/DHCP 超时看门狗（L2 已关联但未拿到 IP 时先自动重启 DHCP 客户端，仍失败则断开重连）及 30 s 周期巡检隐性掉线兜底；仅在拿到有效 IPv4（`GOT_IP`）后才将状态置为 `WIFI_MGR_CONNECTED / online`。
+- **驱动参数与可观测性**：启用 `WIFI_ALL_CHANNEL_SCAN`、`WIFI_CONNECT_AP_BY_SIGNAL` 与 `failure_retry_cnt = 3`；在 `sdkconfig.defaults` 关闭 `CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n` 防止断线期反复启停 PHY；断线日志输出可读原因名；新增 `wifi_manager_reconnect()` 及 `POST /api/v1/wifi/reconnect`。
+
+### 联动体验增强
+
+- **公网中转快速恢复（`components/cloud_relay/`）**：初始化时同步已有 `sys_status.online` 状态，并在 Wi-Fi 重新上线时立即唤醒退避睡眠，缩短断网恢复耗时。
+- **Wi-Fi 设置页一键重连（`components/ui_pages/src/page_wifi.c`）**：断线或重连失败时左侧底部按钮切换为可点击的「立即重连」，后台异步发起重连且无需重新输入密码。
+
+---
+
 ## [2.7.0] — 2026-12-29
 
 **功能与质量：三端（ESP32 固件 / Flutter 手机 App / 内嵌网页上位机）全维度审计整改，补齐协议与功能对齐、消除跨端性能瓶颈并加固鉴权安全。**

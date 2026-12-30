@@ -805,7 +805,7 @@ static void relay_task(void *arg)
             continue;
         }
         if (!s_online) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            vTaskDelay(pdMS_TO_TICKS(500));
             backoff_ms = 2000;
             continue;
         }
@@ -819,8 +819,13 @@ static void relay_task(void *arg)
         } else {
             backoff_ms = (backoff_ms < 15000) ? (backoff_ms * 2) : 15000;
         }
-        if (!s_reconnect_req) {
-            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+        /* Sleep in short slices so a WiFi reconnect wakes the tunnel right away
+         * instead of waiting out the full backoff window. */
+        uint32_t waited = 0;
+        while (!s_reconnect_req && waited < backoff_ms) {
+            const uint32_t step = (backoff_ms - waited > 250) ? 250 : (backoff_ms - waited);
+            vTaskDelay(pdMS_TO_TICKS(step));
+            waited += step;
         }
     }
 }
@@ -833,7 +838,13 @@ static void on_connectivity(void *arg, esp_event_base_t base, int32_t id, void *
 {
     (void)arg; (void)base; (void)id;
     const bool *online = (const bool *)data;
-    s_online = (online != NULL && *online);
+    const bool now = (online != NULL && *online);
+    const bool came_up = (now && !s_online);
+    s_online = now;
+    if (came_up) {
+        /* Wake relay_task out of any backoff sleep as soon as WiFi regains IP. */
+        s_reconnect_req = true;
+    }
 }
 
 static void on_sys_notify(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -945,6 +956,12 @@ esp_err_t cloud_relay_init(void)
 
     (void)sys_event_subscribe(SYS_EVENT, SYS_EVENT_CONNECTIVITY, on_connectivity, NULL, NULL);
     (void)sys_notify_subscribe(on_sys_notify, NULL, NULL);
+
+    /* Sync initial connectivity in case WiFi already obtained an IP before init. */
+    sys_status_t st;
+    if (sys_status_get(&st) == ESP_OK && st.online) {
+        s_online = true;
+    }
 
     (void)http_router_register("/api/v1/relay/status", HTTP_GET, relay_status_handler);
     (void)http_router_register("/api/v1/relay/config", HTTP_POST, relay_config_handler);

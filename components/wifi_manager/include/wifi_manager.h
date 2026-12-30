@@ -94,13 +94,21 @@ esp_err_t wifi_manager_scan(wifi_ap_info_t *aps, size_t max, size_t *count);
  */
 esp_err_t wifi_manager_get_scan_result(wifi_ap_info_t *aps, size_t max, size_t *count);
 
-/**
- * @brief Connect to @p ssid. Returns as soon as the attempt is started.
+/** @brief Connect to @p ssid. Returns as soon as the attempt is started.
  *
  * On success the credentials are persisted (requirement FR1: remember the
  * network and reconnect on boot).
  */
 esp_err_t wifi_manager_connect(const char *ssid, const char *password);
+
+/**
+ * @brief Immediately retry connecting to the active or saved network.
+ *
+ * Resets the reconnect backoff timer and failure counter so the station tries
+ * again right away without re-entering credentials. Returns ESP_ERR_NOT_FOUND
+ * when no network credentials exist.
+ */
+esp_err_t wifi_manager_reconnect(void);
 
 /** @brief Disconnect and stop auto-reconnect until the next explicit connect. */
 esp_err_t wifi_manager_disconnect(void);

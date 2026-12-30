@@ -74,6 +74,7 @@ static lv_obj_t *s_kv_rssi;
 static lv_obj_t *s_kv_mac;
 static lv_obj_t *s_kv_host;
 static lv_obj_t *s_disc_btn;
+static lv_obj_t *s_disc_btn_label;
 static lv_obj_t *s_dhcp_btn;
 
 /* Right column: scan list card */
@@ -120,6 +121,7 @@ static char s_cached_ssid[WIFI_MANAGER_SSID_MAX + 1];
 /* Async worker guards */
 static volatile bool s_connect_busy;
 static volatile bool s_dhcp_busy;
+static bool s_cached_can_reconnect;
 
 /* Forward declarations */
 static void refresh_status(void);
@@ -239,6 +241,31 @@ static void dhcp_done_async(void *arg)
     if (s_visible) {
         refresh_status();
     }
+}
+
+static void reconnect_done_async(void *arg)
+{
+    const esp_err_t err = (esp_err_t)(intptr_t)arg;
+    if (err == ESP_ERR_NOT_FOUND) {
+        ui_toast("没有已保存的网络，请从右侧列表选择");
+    } else if (err != ESP_OK) {
+        ui_toast("重连启动失败：%s", esp_err_to_name(err));
+    } else {
+        ui_toast("正在重新连接…");
+    }
+    if (s_visible) {
+        refresh_status();
+        refresh_scan_hint();
+    }
+}
+
+static void wifi_reconnect_task(void *arg)
+{
+    (void)arg;
+    const esp_err_t err = wifi_manager_reconnect();
+    s_connect_busy = false;
+    (void)ui_run_async(reconnect_done_async, (void *)(intptr_t)err);
+    vTaskDelete(NULL);
 }
 
 static void wifi_dhcp_task(void *arg)
@@ -814,10 +841,26 @@ static void pass_overlay_open(const char *ssid)
 static void disconnect_clicked_cb(lv_event_t *e)
 {
     (void)e;
-    if (wifi_manager_disconnect() == ESP_OK) {
-        ui_toast("已断开连接");
-        refresh_status();
-        refresh_scan_hint();
+    wifi_mgr_state_t state = WIFI_MGR_DISCONNECTED;
+    (void)wifi_manager_get_state(&state);
+
+    if (state == WIFI_MGR_CONNECTED || state == WIFI_MGR_CONNECTING) {
+        if (wifi_manager_disconnect() == ESP_OK) {
+            ui_toast("已断开连接");
+            refresh_status();
+            refresh_scan_hint();
+        }
+        return;
+    }
+
+    if (s_connect_busy) {
+        ui_toast("正在启动连接，请稍候");
+        return;
+    }
+    s_connect_busy = true;
+    if (xTaskCreate(wifi_reconnect_task, "wifi_reconn", 4096, NULL, 4, NULL) != pdPASS) {
+        s_connect_busy = false;
+        ui_toast("重连任务启动失败");
     }
 }
 
@@ -857,8 +900,11 @@ static void refresh_status(void)
     (void)wifi_manager_get_ssid(ssid, sizeof(ssid));
     const int8_t rssi = wifi_manager_get_rssi();
 
-    if ((int)state != s_cached_state) {
+    const bool can_reconnect = (ssid[0] != '\0');
+
+    if ((int)state != s_cached_state || can_reconnect != s_cached_can_reconnect) {
         s_cached_state = (int)state;
+        s_cached_can_reconnect = can_reconnect;
         lv_color_t dot_c = UI_COLOR_TEXT_MUTED;
         if (state == WIFI_MGR_CONNECTED) {
             dot_c = UI_COLOR_SUCCESS;
@@ -877,9 +923,18 @@ static void refresh_status(void)
         }
         if (s_disc_btn != NULL) {
             if (connected || state == WIFI_MGR_CONNECTING) {
+                label_set_if_diff(s_disc_btn_label, "断开连接");
+                page_style_button(s_disc_btn, UI_COLOR_DANGER, UI_COLOR_DANGER, true);
+                lv_obj_remove_state(s_disc_btn, LV_STATE_DISABLED);
+                lv_obj_set_style_opa(s_disc_btn, LV_OPA_COVER, 0);
+            } else if (can_reconnect) {
+                label_set_if_diff(s_disc_btn_label, "立即重连");
+                page_style_button(s_disc_btn, UI_COLOR_PRIMARY, UI_COLOR_ON_PRIMARY, true);
                 lv_obj_remove_state(s_disc_btn, LV_STATE_DISABLED);
                 lv_obj_set_style_opa(s_disc_btn, LV_OPA_COVER, 0);
             } else {
+                label_set_if_diff(s_disc_btn_label, "断开连接");
+                page_style_button(s_disc_btn, UI_COLOR_DANGER, UI_COLOR_DANGER, true);
                 lv_obj_add_state(s_disc_btn, LV_STATE_DISABLED);
                 lv_obj_set_style_opa(s_disc_btn, LV_OPA_40, 0);
             }
@@ -946,7 +1001,7 @@ static void refresh_scan_hint(void)
     } else if (state == WIFI_MGR_CONNECTING) {
         label_set_if_diff(s_scan_status, "正在连接网络…");
     } else if (state == WIFI_MGR_FAILED) {
-        label_set_if_diff(s_scan_status, "上次连接失败，请点击重试");
+        label_set_if_diff(s_scan_status, "重连中 · 可点左侧立即重连或重选网络");
     } else {
         label_set_if_diff(s_scan_status, "附近网络 · 点击连接");
     }
@@ -1096,10 +1151,10 @@ static esp_err_t build_left_card(lv_obj_t *split)
     s_disc_btn = lv_button_create(actions);
     lv_obj_set_width(s_disc_btn, LV_PCT(100));
     lv_obj_set_height(s_disc_btn, 40);
-    lv_obj_t *disc_lbl = lv_label_create(s_disc_btn);
-    lv_label_set_text(disc_lbl, "断开连接");
-    lv_obj_set_style_text_font(disc_lbl, ui_font(UI_FONT_BODY), 0);
-    lv_obj_center(disc_lbl);
+    s_disc_btn_label = lv_label_create(s_disc_btn);
+    lv_label_set_text(s_disc_btn_label, "断开连接");
+    lv_obj_set_style_text_font(s_disc_btn_label, ui_font(UI_FONT_BODY), 0);
+    lv_obj_center(s_disc_btn_label);
     page_style_button(s_disc_btn, UI_COLOR_DANGER, UI_COLOR_DANGER, true);
     lv_obj_add_event_cb(s_disc_btn, disconnect_clicked_cb, LV_EVENT_CLICKED, NULL);
 

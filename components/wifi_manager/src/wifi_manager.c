@@ -10,8 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
@@ -22,7 +24,6 @@
 #include "lwip/ip_addr.h"
 
 #include "th_bsp.h"
-#include "esp_attr.h"
 
 static const char *TAG = "wifi";
 
@@ -38,56 +39,76 @@ ESP_EVENT_DEFINE_BASE(WIFI_MGR_EVENT);
 #define CONFIG_TODOHELPER_WIFI_SCAN_MAX_APS 24
 #endif
 
-#define WIFI_SCAN_CACHE_MAX  CONFIG_TODOHELPER_WIFI_SCAN_MAX_APS
+#define WIFI_SCAN_CACHE_MAX           CONFIG_TODOHELPER_WIFI_SCAN_MAX_APS
 #define WIFI_BLOCKING_SCAN_TIMEOUT_MS 15000
-#define WIFI_SCAN_TASK_STACK  (4 * 1024)
-#define WIFI_SCAN_TASK_PRIO   5
+#define WIFI_WORKER_TASK_STACK        (4 * 1024)
+#define WIFI_WORKER_TASK_PRIO         5
+#define WIFI_WORKER_IDLE_EXIT_MS      15000
+#define WIFI_CONNECT_TIMEOUT_MS       20000
+#define WIFI_DHCP_RETRY_TIMEOUT_MS    15000
+#define WIFI_HEALTH_PERIOD_US         (30ULL * 1000ULL * 1000ULL)
+#define WIFI_RECONNECT_MAX_DELAY_MS   60000U
+#define WIFI_RECONNECT_JITTER_MS      500U
+/** Soft-reset the WiFi driver every N consecutive failures to clear wedged PHY/PMKSA state. */
+#define WIFI_SOFT_RESET_EVERY         6U
+/** Internal driver retries per esp_wifi_connect() before reporting disconnect. */
+#define WIFI_STA_FAILURE_RETRY_CNT    3
 
-static void scan_worker(void *arg);
+static void wifi_worker(void *arg);
 static void push_status(void);
+static void apply_address_config(void);
+static void schedule_reconnect(uint32_t delay_ms);
+static void arm_connect_timer(uint32_t timeout_ms);
+static void disarm_connect_timer(void);
+static void disarm_reconnect_timer(void);
 
 static bool s_initialized;
 static esp_netif_t *s_netif;
+
 /**
- * Scan plumbing.
+ * Worker plumbing.
  *
- * All of this exists because the WiFi event handler runs on the shared `sys_evt`
- * task, whose stack is only ~2.8 KB. Copying scan results there (see
- * scan_collect()) used ~2.7 KB of local array on top of the WiFi logging path and
- * overflowed the stack:
+ * All slow or stack-heavy WiFi operations (scan result collection, automatic
+ * reconnect, driver soft-reset, DHCP stall recovery) run on an on-demand worker
+ * task with a 4 KB internal-RAM stack that exits after 15 s of idle time.
  *
- *     Guru Meditation Error: Core 0 panic'ed (Stack protection fault).
- *     Detected in task "sys_evt"
- *     ... esp_wifi_scan_get_ap_num <- wifi_event_handler (wifi_manager.c:288)
- *
- * So the handler now only signals, and a dedicated worker with a real stack does
- * the copying.
+ * This keeps:
+ *  - `sys_evt` (~4 KB shared stack) fast and safe from stack overflow;
+ *  - `esp_timer` free of blocking WiFi / LED / delay calls;
+ *  - internal RAM free once the link settles (no permanently resident thread);
+ *  - scan / reconnect / soft-reset strictly serialized against each other.
  */
-static SemaphoreHandle_t s_scan_done;      /* scan worker -> whoever waited */
-static QueueHandle_t s_scan_cmd;           /* commands for the scan worker */
-static TaskHandle_t s_scan_task;
-static StaticSemaphore_t s_scan_lock_buf;
-static SemaphoreHandle_t s_scan_lock;
+static SemaphoreHandle_t s_scan_done;      /* worker -> blocking scan waiter */
+static QueueHandle_t s_worker_cmd;         /* commands for wifi_worker */
+static TaskHandle_t s_worker_task;
+static StaticSemaphore_t s_worker_lock_buf;
+static SemaphoreHandle_t s_worker_lock;
+static StaticSemaphore_t s_state_lock_buf;
+static SemaphoreHandle_t s_state_lock;
+static StaticSemaphore_t s_op_lock_buf;
+static SemaphoreHandle_t s_op_lock;
+
 static esp_timer_handle_t s_prescan_timer;
 static esp_timer_handle_t s_reconnect_timer;
+static esp_timer_handle_t s_connect_timer;
 static esp_timer_handle_t s_health_timer;
 
-/** Work the scan worker performs. */
 typedef enum {
-    SCAN_CMD_START,     /**< ask the radio to scan */
-    SCAN_CMD_COLLECT,   /**< a scan finished, copy the results into the cache */
-} scan_cmd_t;
+    WIFI_CMD_SCAN_START,     /**< ask the radio to start an async scan */
+    WIFI_CMD_SCAN_COLLECT,   /**< copy scan results and run deferred reconnect if any */
+    WIFI_CMD_RECONNECT,      /**< attempt automatic reconnect (with periodic soft reset) */
+    WIFI_CMD_CHECK_STALL,    /**< recover stalled connect / missing DHCP / silent drop */
+} wifi_cmd_t;
 
 static wifi_mgr_state_t s_state = WIFI_MGR_DISCONNECTED;
 static char s_ssid[WIFI_MANAGER_SSID_MAX + 1];
+static char s_pass[WIFI_MANAGER_PASS_MAX + 1];
 
 /*
  * A static address for the station (empty = DHCP).
  *
- * Why: the address the user types into the browser is handed out by DHCP, and
- * it changes with every lease - on this bench it changed three times in one
- * afternoon (192.168.1.50 -> .119 -> .138). With a static address the web
- * console's URL never changes.
+ * The gateway and netmask are learned from the last DHCP lease so the user only
+ * has to supply the static IP address.
  */
 static char s_static_ip[16];
 static char s_static_gw[16];
@@ -96,33 +117,463 @@ static char s_static_dns[16];
 static char s_ip[16] = "0.0.0.0";
 static int8_t s_rssi;
 static uint8_t s_last_reason;
-static int s_reconnect_left;
+
+/* Reconnect & link-health state (protected by s_state_lock). */
 static bool s_allow_reconnect;
+static bool s_associated;
+static bool s_has_ip;
+static bool s_scanning;
+static bool s_connect_deferred;
+static bool s_connecting_in_flight;
+static bool s_reconnect_scheduled;
+static bool s_suppress_disconnect;
+static bool s_failed_notified;
+static bool s_dhcp_retried;
+static uint32_t s_reconnect_attempts;
+static uint32_t s_conn_gen;
+static uint8_t s_health_miss;
 
 static EXT_RAM_BSS_ATTR wifi_ap_info_t s_scan_cache[WIFI_SCAN_CACHE_MAX];
 static size_t s_scan_count;
 
 /* ------------------------------------------------------------------------- */
-/* Scan worker                                                               */
+/* Small helpers                                                             */
 /* ------------------------------------------------------------------------- */
 
+static inline void state_lock(void)
+{
+    if (s_state_lock != NULL) {
+        (void)xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    }
+}
+
+static inline void state_unlock(void)
+{
+    if (s_state_lock != NULL) {
+        (void)xSemaphoreGive(s_state_lock);
+    }
+}
+
+static inline void op_lock(void)
+{
+    if (s_op_lock != NULL) {
+        (void)xSemaphoreTake(s_op_lock, portMAX_DELAY);
+    }
+}
+
+static inline void op_unlock(void)
+{
+    if (s_op_lock != NULL) {
+        (void)xSemaphoreGive(s_op_lock);
+    }
+}
+
+const char *wifi_manager_state_name(wifi_mgr_state_t state)
+{
+    switch (state) {
+    case WIFI_MGR_DISCONNECTED:
+        return "disconnected";
+    case WIFI_MGR_CONNECTING:
+        return "connecting";
+    case WIFI_MGR_CONNECTED:
+        return "connected";
+    case WIFI_MGR_FAILED:
+        return "failed";
+    default:
+        return "unknown";
+    }
+}
+
+static const char *disconnect_reason_name(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_UNSPECIFIED:              return "UNSPECIFIED";
+    case WIFI_REASON_AUTH_EXPIRE:              return "AUTH_EXPIRE";
+    case WIFI_REASON_AUTH_LEAVE:               return "AUTH_LEAVE";
+    case WIFI_REASON_DISASSOC_DUE_TO_INACTIVITY: return "INACTIVITY";
+    case WIFI_REASON_ASSOC_TOOMANY:            return "ASSOC_TOOMANY";
+    case WIFI_REASON_CLASS2_FRAME_FROM_NONAUTH_STA:  return "NOT_AUTHED";
+    case WIFI_REASON_CLASS3_FRAME_FROM_NONASSOC_STA: return "NOT_ASSOCED";
+    case WIFI_REASON_ASSOC_LEAVE:              return "ASSOC_LEAVE";
+    case WIFI_REASON_MIC_FAILURE:              return "MIC_FAILURE";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:   return "4WAY_HANDSHAKE_TIMEOUT";
+    case WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT: return "GROUP_KEY_TIMEOUT";
+    case WIFI_REASON_BEACON_TIMEOUT:           return "BEACON_TIMEOUT";
+    case WIFI_REASON_NO_AP_FOUND:              return "NO_AP_FOUND";
+    case WIFI_REASON_AUTH_FAIL:                return "AUTH_FAIL";
+    case WIFI_REASON_ASSOC_FAIL:               return "ASSOC_FAIL";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:        return "HANDSHAKE_TIMEOUT";
+    case WIFI_REASON_CONNECTION_FAIL:          return "CONNECTION_FAIL";
+    case WIFI_REASON_AP_TSF_RESET:             return "AP_TSF_RESET";
+    case WIFI_REASON_ROAMING:                  return "ROAMING";
+    default:                                   return "OTHER";
+    }
+}
+
+static bool is_auth_failure_reason(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_MIC_FAILURE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /**
- * Pull the completed scan's results into the cache.
+ * Exponential backoff delay for reconnect attempts.
  *
- * Runs on the scan worker's own stack (4 KB). The records array is
- * WIFI_SCAN_CACHE_MAX * sizeof(wifi_ap_record_t) - about 2.7 KB with the
- * default of 24 - which is why it must not live in the WiFi event handler
- * (~2.8 KB stack, the original stack-overflow bug).
- *
- * It must not live on this stack either (R15): 2.7 KB of locals on a 4 KB
- * task leaves almost nothing for esp_wifi_scan_get_ap_records()'s own call
- * chain. So it is heap-allocated per scan (PSRAM first, then internal) and
- * freed before returning. Deliberately **not** a global static: that would
- * keep 2.7 KB resident for a scan that happens a few times per boot.
- *
- * If the allocation fails the previous cache is left untouched - a stale scan
- * list is better than an empty one, and the caller still gets SCAN_DONE.
+ * Fast phase recovers brief router glitches in ~1-8 s; persistent slow phase
+ * backs off up to 60 s and never gives up so outages of minutes or hours still
+ * self-heal without user intervention.
  */
+static uint32_t compute_reconnect_delay_ms(uint32_t attempt_index, uint8_t reason,
+                                           bool failed_notified)
+{
+    if (failed_notified && is_auth_failure_reason(reason)) {
+        return WIFI_RECONNECT_MAX_DELAY_MS + (esp_random() % WIFI_RECONNECT_JITTER_MS);
+    }
+
+    const uint32_t base = (uint32_t)CONFIG_TODOHELPER_WIFI_RECONNECT_DELAY_MS;
+    uint32_t delay_ms;
+
+    switch (attempt_index) {
+    case 0:
+        delay_ms = (base < 1000U) ? base : 1000U;
+        break;
+    case 1:
+        delay_ms = (base < 2000U) ? base : 2000U;
+        break;
+    case 2:
+        delay_ms = base;
+        break;
+    case 3:
+        delay_ms = (base > 5000U) ? base : 5000U;
+        break;
+    case 4:
+        delay_ms = (base > 8000U) ? base : 8000U;
+        break;
+    case 5:
+        delay_ms = 15000U;
+        break;
+    case 6:
+        delay_ms = 30000U;
+        break;
+    default:
+        delay_ms = WIFI_RECONNECT_MAX_DELAY_MS;
+        break;
+    }
+
+    if (delay_ms > WIFI_RECONNECT_MAX_DELAY_MS) {
+        delay_ms = WIFI_RECONNECT_MAX_DELAY_MS;
+    }
+    return delay_ms + (esp_random() % WIFI_RECONNECT_JITTER_MS);
+}
+
+static void build_sta_config(wifi_config_t *cfg, const char *ssid, const char *password)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    strlcpy((char *)cfg->sta.ssid, ssid, sizeof(cfg->sta.ssid));
+    if (password != NULL && password[0] != '\0') {
+        strlcpy((char *)cfg->sta.password, password, sizeof(cfg->sta.password));
+        cfg->sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
+    } else {
+        cfg->sta.threshold.authmode = WIFI_AUTH_OPEN;
+    }
+    /* Full-channel scan sorted by RSSI avoids getting stuck on a stale channel
+     * or weak Mesh node after a router reboot / channel hop. */
+    cfg->sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg->sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    cfg->sta.failure_retry_cnt = WIFI_STA_FAILURE_RETRY_CNT;
+    cfg->sta.pmf_cfg.capable = true;
+    cfg->sta.pmf_cfg.required = false;
+}
+
+static bool netif_has_ipv4(void)
+{
+    if (s_netif == NULL) {
+        return false;
+    }
+    esp_netif_ip_info_t info = { 0 };
+    return (esp_netif_get_ip_info(s_netif, &info) == ESP_OK && info.ip.addr != 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* sys_status publication                                                    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    wifi_mgr_state_t state;
+    char ip[16];
+    char ssid[WIFI_MANAGER_SSID_MAX + 1];
+    int8_t rssi;
+    bool online;
+} status_push_t;
+
+static void status_mutator(sys_status_t *st, void *arg)
+{
+    const status_push_t *push = (const status_push_t *)arg;
+    st->wifi_connected = (push->state == WIFI_MGR_CONNECTED);
+    st->wifi_connecting = (push->state == WIFI_MGR_CONNECTING);
+    st->online = push->online;
+    st->wifi_rssi = push->rssi;
+    strlcpy(st->wifi_ssid, push->ssid, sizeof(st->wifi_ssid));
+    strlcpy(st->wifi_ip, push->ip, sizeof(st->wifi_ip));
+}
+
+static void push_status(void)
+{
+    status_push_t push;
+    state_lock();
+    push.state = s_state;
+    strlcpy(push.ip, s_ip, sizeof(push.ip));
+    strlcpy(push.ssid, s_ssid, sizeof(push.ssid));
+    push.rssi = s_rssi;
+    push.online = (s_state == WIFI_MGR_CONNECTED && s_has_ip);
+    state_unlock();
+
+    (void)sys_status_update(status_mutator, &push);
+}
+
+static void set_state(wifi_mgr_state_t state)
+{
+    state_lock();
+    const bool changed = (s_state != state);
+    s_state = state;
+    state_unlock();
+
+    if (!changed) {
+        return;
+    }
+    SYS_LOGI(TAG, "state -> %s", wifi_manager_state_name(state));
+
+    switch (state) {
+    case WIFI_MGR_CONNECTING:
+    case WIFI_MGR_CONNECTED:
+        (void)th_bsp_led_set_base(TH_BSP_LED_WIFI);
+        break;
+    case WIFI_MGR_FAILED:
+        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
+        (void)th_bsp_led_set(TH_BSP_LED_ERROR);
+        break;
+    case WIFI_MGR_DISCONNECTED:
+    default:
+        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
+        (void)th_bsp_led_set(TH_BSP_LED_OFF);
+        break;
+    }
+
+    push_status();
+}
+
+static void update_rssi(void)
+{
+    wifi_ap_record_t ap = { 0 };
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        state_lock();
+        s_rssi = ap.rssi;
+        state_unlock();
+    }
+}
+
+static bool stored_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+    ssid[0] = '\0';
+    pass[0] = '\0';
+
+    if (sys_config_get_str(SYS_KEY_WIFI_SSID, ssid, ssid_len) != ESP_OK || ssid[0] == '\0') {
+        return false;
+    }
+    /* An open network legitimately has no stored password. */
+    (void)sys_config_get_str_or(SYS_KEY_WIFI_PASS, pass, pass_len, "");
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Worker dispatch & timers                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void worker_enqueue(wifi_cmd_t cmd)
+{
+    if (s_worker_cmd == NULL) {
+        return;
+    }
+    if (xQueueSend(s_worker_cmd, &cmd, 0) != pdTRUE) {
+        SYS_LOGW(TAG, "worker queue full, dropping cmd %d", (int)cmd);
+        return;
+    }
+    if (s_worker_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_worker_lock, portMAX_DELAY);
+    if (s_worker_task == NULL) {
+        if (xTaskCreate(wifi_worker, "th_wifi_wrk",
+                        WIFI_WORKER_TASK_STACK, NULL,
+                        WIFI_WORKER_TASK_PRIO, &s_worker_task) != pdPASS) {
+            s_worker_task = NULL;
+            SYS_LOGW(TAG, "cannot create wifi worker");
+        }
+    }
+    xSemaphoreGive(s_worker_lock);
+}
+
+static void disarm_reconnect_timer(void)
+{
+    if (s_reconnect_timer != NULL) {
+        (void)esp_timer_stop(s_reconnect_timer);
+    }
+    state_lock();
+    s_reconnect_scheduled = false;
+    state_unlock();
+}
+
+static void disarm_connect_timer(void)
+{
+    if (s_connect_timer != NULL) {
+        (void)esp_timer_stop(s_connect_timer);
+    }
+}
+
+static void arm_connect_timer(uint32_t timeout_ms)
+{
+    if (s_connect_timer == NULL) {
+        return;
+    }
+    (void)esp_timer_stop(s_connect_timer);
+    (void)esp_timer_start_once(s_connect_timer, (uint64_t)timeout_ms * 1000ULL);
+}
+
+static void schedule_reconnect(uint32_t delay_ms)
+{
+    state_lock();
+    const bool allow = s_allow_reconnect;
+    state_unlock();
+
+    if (!allow || s_reconnect_timer == NULL) {
+        return;
+    }
+    if (delay_ms < 250U) {
+        delay_ms = 250U;
+    }
+
+    (void)esp_timer_stop(s_reconnect_timer);
+    const esp_err_t err = esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000ULL);
+    if (err == ESP_OK) {
+        state_lock();
+        s_reconnect_scheduled = true;
+        state_unlock();
+    } else {
+        SYS_LOGW(TAG, "cannot start reconnect timer: %s", esp_err_to_name(err));
+    }
+}
+
+static void prescan_timer_cb(void *arg)
+{
+    (void)arg;
+    worker_enqueue(WIFI_CMD_SCAN_START);
+}
+
+static void reconnect_timer_cb(void *arg)
+{
+    (void)arg;
+    state_lock();
+    s_reconnect_scheduled = false;
+    const bool allow = s_allow_reconnect;
+    const bool has_ip = s_has_ip;
+    state_unlock();
+
+    if (!allow || has_ip) {
+        return;
+    }
+    worker_enqueue(WIFI_CMD_RECONNECT);
+}
+
+static void connect_timeout_cb(void *arg)
+{
+    (void)arg;
+    state_lock();
+    const bool allow = s_allow_reconnect;
+    const bool has_ip = s_has_ip;
+    state_unlock();
+
+    if (!allow || has_ip) {
+        return;
+    }
+    worker_enqueue(WIFI_CMD_CHECK_STALL);
+}
+
+/**
+ * Periodic link monitor and self-healing safety net.
+ *
+ * Runs on esp_timer every 30 s:
+ *  - refreshes RSSI into sys_status while connected;
+ *  - catches silent AP drops where no DISCONNECTED event arrived;
+ *  - catches any edge case where auto-reconnect is armed without an active
+ *    timer, scan, or in-flight connect attempt.
+ */
+static void health_timer_cb(void *arg)
+{
+    (void)arg;
+
+    wifi_ap_record_t ap = { 0 };
+    const esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+
+    bool need_check_stall = false;
+    bool need_kick_reconnect = false;
+    wifi_mgr_state_t cur_state;
+    char ip_copy[16];
+    int8_t rssi_copy;
+
+    state_lock();
+    if (err == ESP_OK) {
+        s_rssi = ap.rssi;
+        s_health_miss = 0;
+    } else if (s_state == WIFI_MGR_CONNECTED) {
+        s_health_miss++;
+        if (s_health_miss >= 2) {
+            need_check_stall = true;
+            s_health_miss = 0;
+        }
+    }
+
+    if (s_state == WIFI_MGR_CONNECTED && !netif_has_ipv4()) {
+        need_check_stall = true;
+    }
+
+    if (s_allow_reconnect && !s_has_ip &&
+        !s_reconnect_scheduled && !s_connecting_in_flight && !s_scanning) {
+        need_kick_reconnect = true;
+    }
+
+    cur_state = s_state;
+    strlcpy(ip_copy, s_ip, sizeof(ip_copy));
+    rssi_copy = s_rssi;
+    state_unlock();
+
+    SYS_LOGI(TAG, "link: state=%s ap_info=%s rssi=%d ip=%s uptime=%llu s",
+             wifi_manager_state_name(cur_state), esp_err_to_name(err),
+             (int)rssi_copy, ip_copy, (unsigned long long)(sys_time_ms() / 1000));
+
+    if (cur_state == WIFI_MGR_CONNECTED) {
+        push_status();
+    }
+
+    if (need_check_stall) {
+        SYS_LOGW(TAG, "health check detected silent link/IP loss, triggering recovery");
+        worker_enqueue(WIFI_CMD_CHECK_STALL);
+    } else if (need_kick_reconnect) {
+        SYS_LOGW(TAG, "health check found idle reconnect loop, kicking reconnect");
+        worker_enqueue(WIFI_CMD_RECONNECT);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scan collection & worker actions                                          */
+/* ------------------------------------------------------------------------- */
+
 static void scan_collect(void)
 {
     uint16_t num = 0;
@@ -151,7 +602,7 @@ static void scan_collect(void)
     }
 
     uint16_t got = num;
-    const esp_err_t err = (got > 0) ? esp_wifi_scan_get_ap_records(&got, records) : ESP_OK;
+    const esp_err_t err = esp_wifi_scan_get_ap_records(&got, records);
     if (err == ESP_OK) {
         if (got > WIFI_SCAN_CACHE_MAX) {
             got = WIFI_SCAN_CACHE_MAX;
@@ -176,230 +627,392 @@ static void scan_collect(void)
 }
 
 /**
- * Ask the scan worker to start a scan.
- *
- * All scanning goes through the worker so that no WiFi API is ever driven from
- * the WiFi event handler (~2.8 KB stack) or from an HTTP handler task. In
- * particular, starting a scan straight after esp_wifi_start() returned ESP_OK but
- * never produced SCAN_DONE - the radio was not up yet - which is why the
- * boot-time pre-scan goes through a short timer instead.
+ * Soft-reset the WiFi driver to recover from wedged PHY/channel/PMKSA state.
+ * Must be called with s_op_lock held from wifi_worker (never from esp_timer or
+ * sys_evt).
  */
-static void scan_worker_enqueue(scan_cmd_t cmd)
+static esp_err_t soft_reset_wifi_locked(const char *ssid, const char *pass)
 {
-    if (s_scan_cmd == NULL) {
-        return;
+    SYS_LOGW(TAG, "soft-resetting WiFi driver to clear stale radio/PMKSA state");
+
+    state_lock();
+    s_suppress_disconnect = true;
+    s_associated = false;
+    s_has_ip = false;
+    s_connecting_in_flight = false;
+    state_unlock();
+
+    disarm_connect_timer();
+    (void)esp_wifi_disconnect();
+    (void)esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(250));
+
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+        SYS_LOGE(TAG, "esp_wifi_start failed during soft reset: %s", esp_err_to_name(err));
+        state_lock();
+        s_suppress_disconnect = false;
+        state_unlock();
+        return err;
     }
-    (void)xQueueSend(s_scan_cmd, &cmd, 0);
-    if (s_scan_lock == NULL) {
-        return;
-    }
-    xSemaphoreTake(s_scan_lock, portMAX_DELAY);
-    if (s_scan_task == NULL) {
-        if (xTaskCreate(scan_worker, "th_wifi_scan",
-                        WIFI_SCAN_TASK_STACK, NULL,
-                        WIFI_SCAN_TASK_PRIO, &s_scan_task) != pdPASS) {
-            s_scan_task = NULL;
-            SYS_LOGW(TAG, "cannot create the scan worker");
+
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+
+    if (ssid[0] != '\0') {
+        wifi_config_t cfg;
+        build_sta_config(&cfg, ssid, pass);
+        err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        if (err != ESP_OK) {
+            SYS_LOGE(TAG, "set_config failed after soft reset: %s", esp_err_to_name(err));
         }
     }
-    xSemaphoreGive(s_scan_lock);
+    apply_address_config();
+
+    state_lock();
+    s_suppress_disconnect = false;
+    state_unlock();
+
+    return err;
 }
 
-static void scan_request(void)
+static void worker_do_scan_start(void)
 {
-    scan_worker_enqueue(SCAN_CMD_START);
-}
+    op_lock();
 
-static void prescan_timer_cb(void *arg)
-{
-    (void)arg;
-    scan_request();
-}
+    state_lock();
+    const bool already_scanning = s_scanning;
+    const bool in_flight = s_connecting_in_flight;
+    const bool associated = s_associated;
+    const bool allow_reconn = s_allow_reconnect;
+    state_unlock();
 
-/**
- * Print the link state periodically, independent of the screen.
- *
- * The device once stopped answering ping and HTTP after the screen went idle
- * while logging nothing at all, which made "is the link down, or did the AP drop
- * us, or is the app wedged?" unanswerable. This makes it answerable.
- */
-static void health_timer_cb(void *arg)
-{
-    (void)arg;
+    if (already_scanning) {
+        op_unlock();
+        return;
+    }
 
-    wifi_ap_record_t ap = { 0 };
-    const esp_err_t err = esp_wifi_sta_get_ap_info(&ap);
+    esp_err_t err = esp_wifi_scan_start(NULL, false);
+    if (err == ESP_ERR_WIFI_STATE && !associated && (in_flight || allow_reconn)) {
+        /* A background reconnect attempt is currently scanning channels for its
+         * target AP. Pause it briefly so the user's explicit scan succeeds, and
+         * resume reconnect immediately when SCAN_DONE arrives. */
+        SYS_LOGI(TAG, "pausing background reconnect for scan");
+        disarm_connect_timer();
+        state_lock();
+        s_suppress_disconnect = true;
+        s_connecting_in_flight = false;
+        s_connect_deferred = allow_reconn;
+        state_unlock();
+
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(50));
+
+        state_lock();
+        s_suppress_disconnect = false;
+        state_unlock();
+
+        err = esp_wifi_scan_start(NULL, false);
+    }
+
     if (err == ESP_OK) {
-        s_rssi = ap.rssi;
+        state_lock();
+        s_scanning = true;
+        state_unlock();
+        SYS_LOGD(TAG, "scan requested");
+    } else {
+        SYS_LOGW(TAG, "scan start failed: %s", esp_err_to_name(err));
+        /* If we paused a reconnect for this scan and scan still failed, resume. */
+        state_lock();
+        const bool resume = s_connect_deferred && s_allow_reconnect && !s_has_ip;
+        s_connect_deferred = false;
+        state_unlock();
+        if (resume) {
+            schedule_reconnect(1000);
+        }
     }
 
-    sys_status_t st;
-    const bool have_st = (sys_status_get(&st) == ESP_OK);
-
-    SYS_LOGI(TAG, "link: state=%s ap_info=%s rssi=%d ip=%s uptime=%llu s",
-             wifi_manager_state_name(s_state), esp_err_to_name(err),
-             (int)s_rssi, s_ip, (unsigned long long)(sys_time_ms() / 1000));
-
-    /* Keep sys_status fresh so the UI never shows a stale dBm (see the GOT_IP
-     * path: set_state() early-returns when the state is unchanged). */
-    if (have_st && st.wifi_connected) {
-        push_status();
-    }
+    op_unlock();
 }
 
-static void scan_worker(void *arg)
+static void worker_do_reconnect(void)
+{
+    op_lock();
+
+    char ssid[WIFI_MANAGER_SSID_MAX + 1];
+    char pass[WIFI_MANAGER_PASS_MAX + 1];
+
+    state_lock();
+    const bool allow = s_allow_reconnect;
+    const bool has_ip = s_has_ip;
+    const bool scanning = s_scanning;
+    const bool failed_notified = s_failed_notified;
+    const uint32_t attempts = s_reconnect_attempts;
+    const uint8_t last_reason = s_last_reason;
+    const uint32_t gen = s_conn_gen;
+    strlcpy(ssid, s_ssid, sizeof(ssid));
+    strlcpy(pass, s_pass, sizeof(pass));
+    state_unlock();
+
+    if (!allow || has_ip || ssid[0] == '\0') {
+        op_unlock();
+        return;
+    }
+
+    if (scanning) {
+        /* Let the active scan finish; SCAN_DONE will re-trigger reconnect. */
+        state_lock();
+        s_connect_deferred = true;
+        state_unlock();
+        SYS_LOGD(TAG, "reconnect deferred until active scan completes");
+        /* Safety net in case SCAN_DONE is somehow missed. */
+        schedule_reconnect(5000);
+        op_unlock();
+        return;
+    }
+
+    /* Periodically soft-reset the radio after repeated consecutive failures. */
+    if (attempts > 0 && (attempts % WIFI_SOFT_RESET_EVERY) == 0) {
+        if (soft_reset_wifi_locked(ssid, pass) != ESP_OK) {
+            const uint32_t next_ms = compute_reconnect_delay_ms(attempts, last_reason,
+                                                                failed_notified);
+            schedule_reconnect(next_ms);
+            op_unlock();
+            return;
+        }
+    }
+
+    /* Re-check after possible soft-reset delay in case the user disconnected. */
+    state_lock();
+    const bool aborted = (!s_allow_reconnect || s_has_ip || s_conn_gen != gen);
+    state_unlock();
+    if (aborted) {
+        op_unlock();
+        return;
+    }
+
+    if (!failed_notified) {
+        set_state(WIFI_MGR_CONNECTING);
+    }
+
+    SYS_LOGI(TAG, "reconnecting to '%s' (attempt #%lu)",
+             ssid, (unsigned long)(attempts + 1));
+
+    apply_address_config();
+    const esp_err_t err = esp_wifi_connect();
+    if (err == ESP_OK) {
+        state_lock();
+        s_connecting_in_flight = true;
+        s_connect_deferred = false;
+        state_unlock();
+        arm_connect_timer(WIFI_CONNECT_TIMEOUT_MS);
+    } else {
+        SYS_LOGW(TAG, "reconnect esp_wifi_connect failed: %s", esp_err_to_name(err));
+        state_lock();
+        s_connecting_in_flight = false;
+        s_reconnect_attempts++;
+        const uint32_t next_attempts = s_reconnect_attempts;
+        if (err == ESP_ERR_WIFI_STATE && s_scanning) {
+            s_connect_deferred = true;
+        }
+        state_unlock();
+
+        const uint32_t next_ms = compute_reconnect_delay_ms(next_attempts, last_reason,
+                                                            failed_notified);
+        schedule_reconnect(next_ms);
+    }
+
+    op_unlock();
+}
+
+static void worker_do_check_stall(void)
+{
+    op_lock();
+
+    state_lock();
+    const bool allow = s_allow_reconnect;
+    const bool associated = s_associated;
+    const bool has_ip = s_has_ip;
+    const bool in_flight = s_connecting_in_flight;
+    const bool dhcp_retried = s_dhcp_retried;
+    const bool failed_notified = s_failed_notified;
+    const uint32_t attempts = s_reconnect_attempts;
+    const uint8_t last_reason = s_last_reason;
+    const bool is_static = (s_static_ip[0] != '\0');
+    state_unlock();
+
+    if (!allow) {
+        op_unlock();
+        return;
+    }
+
+    /* Case 1: Reported connected, but health check found silent L2/L3 loss. */
+    if (has_ip) {
+        wifi_ap_record_t ap = { 0 };
+        const bool link_up = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+        const bool ip_up = netif_has_ipv4();
+        if (link_up && ip_up) {
+            op_unlock();
+            return;
+        }
+        SYS_LOGW(TAG, "silent link loss confirmed (link=%d ip=%d), forcing reconnect",
+                 (int)link_up, (int)ip_up);
+        state_lock();
+        s_has_ip = false;
+        s_associated = false;
+        s_connecting_in_flight = false;
+        strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
+        s_rssi = 0;
+        s_reconnect_attempts++;
+        state_unlock();
+
+        set_state(WIFI_MGR_CONNECTING);
+        bool online = false;
+        (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
+
+        if (link_up) {
+            /* Trigger normal disconnect -> reconnect chain. */
+            if (esp_wifi_disconnect() != ESP_OK) {
+                schedule_reconnect(1000);
+            }
+        } else {
+            schedule_reconnect(1000);
+        }
+        op_unlock();
+        return;
+    }
+
+    /* Case 2: Associated at L2, but IP/DHCP did not complete in time. */
+    if (associated && !has_ip) {
+        if (netif_has_ipv4()) {
+            /* IP actually arrived just before we acquired the lock. */
+            op_unlock();
+            return;
+        }
+
+        if (!dhcp_retried) {
+            state_lock();
+            s_dhcp_retried = true;
+            state_unlock();
+
+            if (is_static) {
+                SYS_LOGW(TAG, "associated without static IP after %d ms, re-applying",
+                         WIFI_CONNECT_TIMEOUT_MS);
+                apply_address_config();
+            } else if (s_netif != NULL) {
+                SYS_LOGW(TAG, "associated without DHCP lease after %d ms, restarting DHCP client",
+                         WIFI_CONNECT_TIMEOUT_MS);
+                (void)esp_netif_dhcpc_stop(s_netif);
+                vTaskDelay(pdMS_TO_TICKS(100));
+                (void)esp_netif_dhcpc_start(s_netif);
+            }
+            arm_connect_timer(WIFI_DHCP_RETRY_TIMEOUT_MS);
+            op_unlock();
+            return;
+        }
+
+        SYS_LOGW(TAG, "DHCP/IP still missing after retry, disconnecting to re-associate");
+        state_lock();
+        s_dhcp_retried = false;
+        s_associated = false;
+        s_connecting_in_flight = false;
+        state_unlock();
+
+        if (esp_wifi_disconnect() != ESP_OK) {
+            const uint32_t next_ms = compute_reconnect_delay_ms(attempts, last_reason,
+                                                                failed_notified);
+            schedule_reconnect(next_ms);
+        }
+        op_unlock();
+        return;
+    }
+
+    /* Case 3: esp_wifi_connect() stayed silent past timeout without event. */
+    if (in_flight) {
+        SYS_LOGW(TAG, "connect attempt timed out after %d ms without driver event",
+                 WIFI_CONNECT_TIMEOUT_MS);
+        state_lock();
+        s_suppress_disconnect = true;
+        s_connecting_in_flight = false;
+        s_reconnect_attempts++;
+        const uint32_t next_attempts = s_reconnect_attempts;
+        state_unlock();
+
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(50));
+
+        state_lock();
+        s_suppress_disconnect = false;
+        state_unlock();
+
+        const uint32_t next_ms = compute_reconnect_delay_ms(next_attempts, last_reason,
+                                                            failed_notified);
+        schedule_reconnect(next_ms);
+    }
+
+    op_unlock();
+}
+
+static void wifi_worker(void *arg)
 {
     (void)arg;
 
-    scan_cmd_t cmd;
+    wifi_cmd_t cmd;
     for (;;) {
-        if (xQueueReceive(s_scan_cmd, &cmd, pdMS_TO_TICKS(15000)) != pdTRUE) {
-            xSemaphoreTake(s_scan_lock, portMAX_DELAY);
-            if (xQueueReceive(s_scan_cmd, &cmd, 0) != pdTRUE) {
-                s_scan_task = NULL;
-                xSemaphoreGive(s_scan_lock);
+        if (xQueueReceive(s_worker_cmd, &cmd, pdMS_TO_TICKS(WIFI_WORKER_IDLE_EXIT_MS)) != pdTRUE) {
+            xSemaphoreTake(s_worker_lock, portMAX_DELAY);
+            if (xQueueReceive(s_worker_cmd, &cmd, 0) != pdTRUE) {
+                s_worker_task = NULL;
+                xSemaphoreGive(s_worker_lock);
                 vTaskDelete(NULL);
             }
-            xSemaphoreGive(s_scan_lock);
+            xSemaphoreGive(s_worker_lock);
         }
 
-        if (cmd == SCAN_CMD_START) {
-            const esp_err_t err = esp_wifi_scan_start(NULL, false);
-            if (err != ESP_OK) {
-                SYS_LOGW(TAG, "scan start failed: %s", esp_err_to_name(err));
-            } else {
-                SYS_LOGD(TAG, "scan requested");
+        switch (cmd) {
+        case WIFI_CMD_SCAN_START:
+            worker_do_scan_start();
+            break;
+
+        case WIFI_CMD_SCAN_COLLECT: {
+            scan_collect();
+            /* Released last so a waiter that wakes up sees a filled cache. */
+            if (s_scan_done != NULL) {
+                xSemaphoreGive(s_scan_done);
             }
-            continue;
+            (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_SCAN_DONE, NULL, 0);
+
+            /* If reconnect was waiting for this scan to finish, kick it now. */
+            state_lock();
+            const bool run_deferred = s_connect_deferred && s_allow_reconnect && !s_has_ip;
+            s_connect_deferred = false;
+            state_unlock();
+            if (run_deferred) {
+                disarm_reconnect_timer();
+                worker_do_reconnect();
+            }
+            break;
         }
 
-        scan_collect();
-        /* Released last so a waiter that wakes up sees a filled cache. */
-        if (s_scan_done != NULL) {
-            xSemaphoreGive(s_scan_done);
+        case WIFI_CMD_RECONNECT:
+            worker_do_reconnect();
+            break;
+
+        case WIFI_CMD_CHECK_STALL:
+            worker_do_check_stall();
+            break;
+
+        default:
+            break;
         }
-        (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_SCAN_DONE, NULL, 0);
     }
 }
 
 /* ------------------------------------------------------------------------- */
-/* Helpers                                                                   */
-/* ------------------------------------------------------------------------- */
-
-const char *wifi_manager_state_name(wifi_mgr_state_t state)
-{
-    switch (state) {
-    case WIFI_MGR_DISCONNECTED:
-        return "disconnected";
-    case WIFI_MGR_CONNECTING:
-        return "connecting";
-    case WIFI_MGR_CONNECTED:
-        return "connected";
-    case WIFI_MGR_FAILED:
-        return "failed";
-    default:
-        return "unknown";
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* sys_status publication                                                    */
-/* ------------------------------------------------------------------------- */
-
-typedef struct {
-    wifi_mgr_state_t state;
-    const char *ip;
-    const char *ssid;
-    int8_t rssi;
-    bool online;
-} status_push_t;
-
-static void status_mutator(sys_status_t *st, void *arg)
-{
-    const status_push_t *push = (const status_push_t *)arg;
-    st->wifi_connected = (push->state == WIFI_MGR_CONNECTED);
-    st->wifi_connecting = (push->state == WIFI_MGR_CONNECTING);
-    st->online = push->online;
-    st->wifi_rssi = push->rssi;
-
-    if (push->ssid != NULL) {
-        strlcpy(st->wifi_ssid, push->ssid, sizeof(st->wifi_ssid));
-    }
-    if (push->ip != NULL) {
-        strlcpy(st->wifi_ip, push->ip, sizeof(st->wifi_ip));
-    }
-}
-
-static void push_status(void)
-{
-    const status_push_t push = {
-        .state = s_state,
-        .ip = s_ip,
-        .ssid = s_ssid,
-        .rssi = s_rssi,
-        .online = (s_state == WIFI_MGR_CONNECTED),
-    };
-    (void)sys_status_update(status_mutator, (void *)&push);
-}
-
-static void set_state(wifi_mgr_state_t state)
-{
-    if (s_state == state) {
-        return;
-    }
-    s_state = state;
-    SYS_LOGI(TAG, "state -> %s", wifi_manager_state_name(state));
-
-    switch (state) {
-    case WIFI_MGR_CONNECTING:
-    case WIFI_MGR_CONNECTED:
-        (void)th_bsp_led_set_base(TH_BSP_LED_WIFI);
-        break;
-    case WIFI_MGR_FAILED:
-        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
-        (void)th_bsp_led_set(TH_BSP_LED_ERROR);
-        break;
-    case WIFI_MGR_DISCONNECTED:
-    default:
-        (void)th_bsp_led_set_base(TH_BSP_LED_STANDBY);
-        (void)th_bsp_led_set(TH_BSP_LED_OFF);
-        break;
-    }
-
-    push_status();
-}
-
-static void update_rssi(void)
-{
-    wifi_ap_record_t ap = { 0 };
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        s_rssi = ap.rssi;
-    }
-}
-
-static bool stored_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
-{
-    ssid[0] = '\0';
-    pass[0] = '\0';
-
-    if (sys_config_get_str(SYS_KEY_WIFI_SSID, ssid, ssid_len) != ESP_OK || ssid[0] == '\0') {
-        return false;
-    }
-    /* An open network legitimately has no stored password. */
-    (void)sys_config_get_str_or(SYS_KEY_WIFI_PASS, pass, pass_len, "");
-    return true;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Connect                                                                   */
+/* Address & connect                                                         */
 /* ------------------------------------------------------------------------- */
 
 /**
  * Switch the station to the configured static address (or back to DHCP).
- *
- * The gateway and the netmask are not asked of the user: they are taken from
- * the last DHCP lease this device saw (a hotspot or a home router gives the
- * same parameters to everyone), so the user only types the address.
  */
 static void apply_address_config(void)
 {
@@ -421,7 +1034,6 @@ static void apply_address_config(void)
     const esp_err_t err = esp_netif_set_ip_info(s_netif, &info);
     if (err != ESP_OK) {
         SYS_LOGW(TAG, "static address %s refused: %s", s_static_ip, esp_err_to_name(err));
-        /* Fall back to DHCP rather than being left without an address. */
         (void)esp_netif_dhcpc_start(s_netif);
     } else {
         SYS_LOGI(TAG, "static address %s (gw %s, mask %s)", s_static_ip,
@@ -429,22 +1041,6 @@ static void apply_address_config(void)
                  s_static_mask[0] ? s_static_mask : "255.255.255.0");
     }
 
-    /*
-     * The DNS server has to be set by hand once the address is static.
-     *
-     * With DHCP the name server comes with the lease; stop the client and
-     * lwIP is left with **no resolver at all** - every name lookup fails
-     * (getaddrinfo returns 202) and the device cannot reach anything that is
-     * not an IP address. That is not just "the weather API stops working":
-     * the NTP server is a *name* ("ntp.aliyun.com"), so the clock never
-     * syncs either, and the calendar shows "时间未同步" forever.
-     *
-     * The order of preference:
-     *   1. what the user typed (POST /api/v1/wifi/config {"dns":...});
-     *   2. the DNS of the last DHCP lease (remembered like the gateway);
-     *   3. the gateway - that is where the resolver usually lives
-     *      (a home router, or the Windows hotspot's DNS proxy).
-     */
     const char *dns_text = s_static_dns[0] ? s_static_dns : (s_static_gw[0] ? s_static_gw : "");
     if (dns_text[0] != 0) {
         const uint32_t parsed = ipaddr_addr(dns_text);
@@ -480,19 +1076,50 @@ static esp_err_t connect_with(const char *ssid, const char *password, bool remem
         return ESP_ERR_INVALID_STATE;
     }
 
-    wifi_config_t cfg = { 0 };
-    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
-    if (password != NULL && password[0] != '\0') {
-        strlcpy((char *)cfg.sta.password, password, sizeof(cfg.sta.password));
+    op_lock();
+
+    disarm_reconnect_timer();
+    disarm_connect_timer();
+
+    state_lock();
+    const bool was_scanning = s_scanning;
+    const bool need_disc = (s_associated || s_has_ip || s_connecting_in_flight);
+    s_conn_gen++;
+    s_suppress_disconnect = need_disc;
+    s_scanning = false;
+    s_connect_deferred = false;
+    s_associated = false;
+    s_has_ip = false;
+    s_connecting_in_flight = false;
+    s_dhcp_retried = false;
+    s_reconnect_attempts = 0;
+    s_failed_notified = false;
+    s_health_miss = 0;
+    s_last_reason = 0;
+    strlcpy(s_ssid, ssid, sizeof(s_ssid));
+    strlcpy(s_pass, (password != NULL) ? password : "", sizeof(s_pass));
+    strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
+    s_rssi = 0;
+    s_allow_reconnect = true;
+    state_unlock();
+
+    if (was_scanning) {
+        (void)esp_wifi_scan_stop();
     }
-    cfg.sta.threshold.authmode = (password != NULL && password[0] != '\0')
-                                     ? WIFI_AUTH_WPA_PSK
-                                     : WIFI_AUTH_OPEN;
-    cfg.sta.pmf_cfg.capable = true;
-    cfg.sta.pmf_cfg.required = false;
+    if (need_disc) {
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    wifi_config_t cfg;
+    build_sta_config(&cfg, ssid, password);
 
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (err != ESP_OK) {
+        state_lock();
+        s_suppress_disconnect = false;
+        state_unlock();
+        op_unlock();
         SYS_LOGE(TAG, "set_config failed: %s", esp_err_to_name(err));
         return err;
     }
@@ -501,57 +1128,32 @@ static esp_err_t connect_with(const char *ssid, const char *password, bool remem
         (void)wifi_manager_save_config(ssid, password);
     }
 
-    strlcpy(s_ssid, ssid, sizeof(s_ssid));
-    s_reconnect_left = CONFIG_TODOHELPER_WIFI_RECONNECT_ATTEMPTS;
-    s_allow_reconnect = true;
+    state_lock();
+    s_suppress_disconnect = false;
+    state_unlock();
+
     set_state(WIFI_MGR_CONNECTING);
+    push_status();
     (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_CONNECTING, NULL, 0);
 
-    /* The address has to be in place before the association, otherwise the
-     * lease would overwrite it. */
+    /* Address config must be applied before association. */
     apply_address_config();
 
-    /* esp_wifi_connect() can fail immediately (e.g. still scanning); retrying it
-     * is exactly what the reconnect timer is for. */
     err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        SYS_LOGW(TAG, "connect start failed: %s", esp_err_to_name(err));
+    if (err == ESP_OK) {
+        state_lock();
+        s_connecting_in_flight = true;
+        state_unlock();
+        arm_connect_timer(WIFI_CONNECT_TIMEOUT_MS);
+    } else {
+        /* esp_wifi_connect() failed synchronously so no DISCONNECTED event will
+         * arrive: always schedule a retry so the reconnect chain never stalls. */
+        SYS_LOGW(TAG, "connect start failed (%s), scheduling retry", esp_err_to_name(err));
+        schedule_reconnect(1000);
     }
+
+    op_unlock();
     return ESP_OK;
-}
-
-static void reconnect_timer_cb(void *arg)
-{
-    (void)arg;
-    if (!s_allow_reconnect) {
-        return;
-    }
-    if (s_reconnect_left <= 0) {
-        SYS_LOGE(TAG, "giving up after %d attempts (last reason %u)",
-                 CONFIG_TODOHELPER_WIFI_RECONNECT_ATTEMPTS, (unsigned)s_last_reason);
-        set_state(WIFI_MGR_FAILED);
-        (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_FAILED,
-                                &s_last_reason, sizeof(s_last_reason));
-        (void)sys_notify("wifi_failed", NULL);
-        return;
-    }
-
-    s_reconnect_left--;
-    SYS_LOGI(TAG, "reconnecting (%d attempts left)", s_reconnect_left);
-    esp_err_t err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        SYS_LOGW(TAG, "reconnect failed: %s", esp_err_to_name(err));
-    }
-}
-
-static void schedule_reconnect(void)
-{
-    if (!s_allow_reconnect || s_reconnect_timer == NULL) {
-        return;
-    }
-    (void)esp_timer_stop(s_reconnect_timer);
-    (void)esp_timer_start_once(s_reconnect_timer,
-                               (uint64_t)CONFIG_TODOHELPER_WIFI_RECONNECT_DELAY_MS * 1000);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -563,20 +1165,41 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
     (void)arg;
     (void)base;
 
+    if (id == IP_EVENT_STA_LOST_IP) {
+        SYS_LOGW(TAG, "lost IPv4 address");
+        state_lock();
+        const bool was_online = s_has_ip;
+        const bool allow = s_allow_reconnect;
+        s_has_ip = false;
+        strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
+        state_unlock();
+
+        if (allow) {
+            set_state(WIFI_MGR_CONNECTING);
+            push_status();
+            /* Give DHCP client a chance to renew; recover automatically if stalled. */
+            arm_connect_timer(WIFI_DHCP_RETRY_TIMEOUT_MS);
+        } else {
+            set_state(WIFI_MGR_DISCONNECTED);
+            push_status();
+        }
+
+        if (was_online) {
+            bool online = false;
+            (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
+        }
+        return;
+    }
+
     if (id != IP_EVENT_STA_GOT_IP) {
         return;
     }
 
     const ip_event_got_ip_t *evt = (const ip_event_got_ip_t *)data;
-    snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&evt->ip_info.ip));
+    char new_ip[16] = "0.0.0.0";
+    snprintf(new_ip, sizeof(new_ip), IPSTR, IP2STR(&evt->ip_info.ip));
 
-    /*
-     * Remember the network's gateway and netmask.
-     *
-     * A static address needs them, and the user should not have to type all
-     * three: a hotspot or a home router hands the same ones to everyone, so
-     * the last lease is a good source.
-     */
+    /* Remember the network's gateway, netmask and DNS for static-IP fallback. */
     if (evt->ip_info.gw.addr != 0) {
         char buf[16] = { 0 };
         snprintf(buf, sizeof(buf), IPSTR, IP2STR(&evt->ip_info.gw));
@@ -593,12 +1216,6 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             (void)sys_config_set_str(SYS_KEY_WIFI_MASK, s_static_mask);
         }
     }
-    /*
-     * Remember the DNS server as well - it is the third thing a static
-     * address needs, and the one that is easiest to forget: without a
-     * resolver the device cannot even look up an NTP server, so its clock
-     * would never sync (this is what v1.13.2 fixed).
-     */
     if (s_static_dns[0] == 0) {
         esp_netif_dns_info_t dns_info = { 0 };
         if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &dns_info) == ESP_OK &&
@@ -613,38 +1230,36 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             }
         }
     }
+
+    disarm_reconnect_timer();
+    disarm_connect_timer();
     update_rssi();
+
+    char ssid_copy[WIFI_MANAGER_SSID_MAX + 1];
+    int8_t rssi_copy;
+    state_lock();
+    strlcpy(s_ip, new_ip, sizeof(s_ip));
+    s_associated = true;
+    s_has_ip = true;
+    s_connecting_in_flight = false;
+    s_connect_deferred = false;
+    s_dhcp_retried = false;
+    s_reconnect_attempts = 0;
+    s_failed_notified = false;
+    s_health_miss = 0;
     s_last_reason = 0;
-    /* A successful association resets the retry budget for the next outage. */
-    s_reconnect_left = CONFIG_TODOHELPER_WIFI_RECONNECT_ATTEMPTS;
+    strlcpy(ssid_copy, s_ssid, sizeof(ssid_copy));
+    rssi_copy = s_rssi;
+    state_unlock();
 
     set_state(WIFI_MGR_CONNECTED);
-    /*
-     * push_status() explicitly, because set_state() early-returns when the state
-     * is unchanged - and WIFI_EVENT_STA_CONNECTED already moved us to CONNECTED
-     * (link up, before DHCP). Without this the IP and RSSI gathered just above
-     * never reach sys_status, and the UI shows the values from association time
-     * forever: the status bar read "WiFi 0 dBm" and the API reported 0.0.0.0
-     * while s_rssi was -35 and s_ip still held the stale address.
-     */
     push_status();
 
-    SYS_LOGI(TAG, "got ip %s (ssid '%s', %d dBm)", s_ip, s_ssid, (int)s_rssi);
-
-    /* Read back what actually landed in sys_status - the first thing to check if
-     * the UI shows stale network state again. */
-    sys_status_t st_check;
-    if (sys_status_get(&st_check) == ESP_OK) {
-        SYS_LOGD(TAG, "status: connected=%d rssi=%d ssid='%s' ip='%s'",
-                 (int)st_check.wifi_connected, (int)st_check.wifi_rssi,
-                 st_check.wifi_ssid, st_check.wifi_ip);
-    }
+    SYS_LOGI(TAG, "got ip %s (ssid '%s', %d dBm)", new_ip, ssid_copy, (int)rssi_copy);
 
     (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_GOT_IP, NULL, 0);
     bool online = true;
     (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
-    /* L0 notification so the idle face can celebrate without wifi_manager
-     * knowing it exists (see idle_face's trigger table). */
     (void)sys_notify("wifi_connected", NULL);
 }
 
@@ -655,11 +1270,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 
     switch (id) {
     case WIFI_EVENT_SCAN_DONE: {
-        /* Signal the worker and return immediately.  This handler runs on the
-         * shared ~2.8 KB `sys_evt` stack, so it must not copy scan records or
-         * call anything that walks the WiFi logging path - doing that used to
-         * overflow the stack and reset the device. */
-        scan_worker_enqueue(SCAN_CMD_COLLECT);
+        state_lock();
+        s_scanning = false;
+        state_unlock();
+        worker_enqueue(WIFI_CMD_SCAN_COLLECT);
         break;
     }
 
@@ -668,28 +1282,96 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         break;
 
     case WIFI_EVENT_STA_CONNECTED:
-        set_state(WIFI_MGR_CONNECTED);
+        /* L2 is associated, but we wait for IP_EVENT_STA_GOT_IP before marking
+         * WIFI_MGR_CONNECTED / online=true so HTTP/SNTP/UI never act on 0.0.0.0. */
+        state_lock();
+        s_associated = true;
+        s_connecting_in_flight = false;
+        s_dhcp_retried = false;
+        state_unlock();
+
+        arm_connect_timer(WIFI_CONNECT_TIMEOUT_MS);
+        SYS_LOGI(TAG, "associated with AP, waiting for IP");
         (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_CONNECTED, NULL, 0);
         break;
 
     case WIFI_EVENT_STA_DISCONNECTED: {
         const wifi_event_sta_disconnected_t *evt =
             (const wifi_event_sta_disconnected_t *)data;
-        s_last_reason = evt ? evt->reason : 0;
-        s_ip[0] = '\0';
+        const uint8_t reason = evt ? evt->reason : 0;
+
+        state_lock();
+        if (s_suppress_disconnect) {
+            state_unlock();
+            SYS_LOGD(TAG, "ignoring expected disconnect during transition (reason %u: %s)",
+                     (unsigned)reason, disconnect_reason_name(reason));
+            break;
+        }
+
+        const bool was_online = s_has_ip;
+        const bool allow = s_allow_reconnect && (CONFIG_TODOHELPER_WIFI_RECONNECT_ATTEMPTS > 0);
+        s_last_reason = reason;
+        s_associated = false;
+        s_has_ip = false;
+        s_connecting_in_flight = false;
+        s_dhcp_retried = false;
+        s_health_miss = 0;
         strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
         s_rssi = 0;
 
-        set_state(WIFI_MGR_DISCONNECTED);
-        SYS_LOGW(TAG, "disconnected (reason %u)", (unsigned)s_last_reason);
+        uint32_t attempts = 0;
+        bool notify_failed = false;
+        bool failed_already = s_failed_notified;
+        if (allow) {
+            s_reconnect_attempts++;
+            attempts = s_reconnect_attempts;
+            if (!s_failed_notified &&
+                attempts >= (uint32_t)CONFIG_TODOHELPER_WIFI_RECONNECT_ATTEMPTS) {
+                s_failed_notified = true;
+                notify_failed = true;
+                failed_already = true;
+            }
+        }
+        state_unlock();
+
+        disarm_connect_timer();
+
+        SYS_LOGW(TAG, "disconnected (reason %u: %s, attempt %lu)",
+                 (unsigned)reason, disconnect_reason_name(reason), (unsigned long)attempts);
+
+        if (allow) {
+            if (notify_failed) {
+                SYS_LOGE(TAG, "fast reconnect exhausted after %lu attempts (last reason %u: %s); "
+                              "continuing background backoff",
+                         (unsigned long)attempts, (unsigned)reason,
+                         disconnect_reason_name(reason));
+                set_state(WIFI_MGR_FAILED);
+                (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_FAILED,
+                                        &reason, sizeof(reason));
+                (void)sys_notify("wifi_failed", NULL);
+            } else if (!failed_already) {
+                set_state(WIFI_MGR_CONNECTING);
+                push_status();
+            } else {
+                push_status();
+            }
+        } else {
+            set_state(WIFI_MGR_DISCONNECTED);
+            push_status();
+        }
 
         (void)sys_event_post_to(WIFI_MGR_EVENT, WIFI_MGR_EVENT_DISCONNECTED,
-                                &s_last_reason, sizeof(s_last_reason));
-        bool online = false;
-        (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
+                                &reason, sizeof(reason));
+        if (was_online) {
+            bool online = false;
+            (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
+        }
 
-        if (s_allow_reconnect) {
-            schedule_reconnect();
+        if (allow) {
+            const uint32_t delay_ms = compute_reconnect_delay_ms(
+                (attempts > 0) ? (attempts - 1U) : 0U, reason, failed_already);
+            SYS_LOGI(TAG, "scheduling reconnect in %lu ms", (unsigned long)delay_ms);
+            schedule_reconnect(delay_ms);
         }
         break;
     }
@@ -715,8 +1397,6 @@ esp_err_t wifi_manager_init(void)
         return err;
     }
 
-    /* A missing default event loop is fine: this component only uses the
-     * project loop from sys_utils. */
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         SYS_LOGE(TAG, "event loop create failed: %s", esp_err_to_name(err));
@@ -729,14 +1409,20 @@ esp_err_t wifi_manager_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    if (s_scan_cmd == NULL) {
-        s_scan_cmd = xQueueCreate(4, sizeof(scan_cmd_t));
-        if (s_scan_cmd == NULL) {
+    if (s_worker_cmd == NULL) {
+        s_worker_cmd = xQueueCreate(8, sizeof(wifi_cmd_t));
+        if (s_worker_cmd == NULL) {
             return ESP_ERR_NO_MEM;
         }
     }
-    if (s_scan_lock == NULL) {
-        s_scan_lock = xSemaphoreCreateMutexStatic(&s_scan_lock_buf);
+    if (s_worker_lock == NULL) {
+        s_worker_lock = xSemaphoreCreateMutexStatic(&s_worker_lock_buf);
+    }
+    if (s_state_lock == NULL) {
+        s_state_lock = xSemaphoreCreateMutexStatic(&s_state_lock_buf);
+    }
+    if (s_op_lock == NULL) {
+        s_op_lock = xSemaphoreCreateMutexStatic(&s_op_lock_buf);
     }
 
     s_netif = esp_netif_create_default_wifi_sta();
@@ -757,36 +1443,23 @@ esp_err_t wifi_manager_init(void)
                                                        wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                        ip_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
+                                                       ip_event_handler, NULL, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
-    /*
-     * After esp_wifi_start(), not before.
-     *
-     * With the default power save the PHY is powered down and re-enabled around
-     * radio activity, and that re-enable path (pm_wake_up -> esp_phy_enable ->
-     * phy_track_pll_init -> esp_timer_create) needs internal RAM - which is the
-     * scarcest resource here, so that allocation failed with ESP_ERR_NO_MEM and
-     * aborted the device:
-     *
-     *   ESP_ERROR_CHECK failed: esp_err_t 0x101 (ESP_ERR_NO_MEM)
-     *     at phy_track_pll_init (phy_common.c:126)
-     *
-     * Setting the policy before esp_wifi_start() is not reliable - start applies
-     * its own default - so it is done here. This is a mains-powered desktop
-     * device: modem sleep buys nothing and costs both internal-RAM churn and
-     * latency, and it risks the AP dropping us while the screen is idle.
-     */
+    /* Mains-powered desktop device: keep PHY awake to avoid internal-RAM churn
+     * and AP idle drops (re-applied after every driver soft reset as well). */
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
-    const esp_timer_create_args_t timer_args = {
-        .callback = reconnect_timer_cb,
-        .arg = NULL,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "wifi_reconn",
-    };
     if (s_reconnect_timer == NULL) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = reconnect_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wifi_reconn",
+        };
         err = esp_timer_create(&timer_args, &s_reconnect_timer);
         if (err != ESP_OK) {
             SYS_LOGW(TAG, "reconnect timer unavailable: %s", esp_err_to_name(err));
@@ -794,15 +1467,29 @@ esp_err_t wifi_manager_init(void)
         }
     }
 
-    /* The static address (if any) is read before the first connection, so the
-     * association never gets a DHCP lease in the first place. */
+    if (s_connect_timer == NULL) {
+        const esp_timer_create_args_t conn_args = {
+            .callback = connect_timeout_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wifi_connto",
+        };
+        err = esp_timer_create(&conn_args, &s_connect_timer);
+        if (err != ESP_OK) {
+            SYS_LOGW(TAG, "connect timeout timer unavailable: %s", esp_err_to_name(err));
+            s_connect_timer = NULL;
+        }
+    }
+
     (void)sys_config_get_str_or(SYS_KEY_WIFI_IP, s_static_ip, sizeof(s_static_ip), "");
     (void)sys_config_get_str_or(SYS_KEY_WIFI_GW, s_static_gw, sizeof(s_static_gw), "");
     (void)sys_config_get_str_or(SYS_KEY_WIFI_MASK, s_static_mask, sizeof(s_static_mask), "");
     (void)sys_config_get_str_or(SYS_KEY_WIFI_DNS, s_static_dns, sizeof(s_static_dns), "");
 
     s_initialized = true;
+    state_lock();
     s_allow_reconnect = false;
+    state_unlock();
     push_status();
 
     char mac[18] = { 0 };
@@ -814,14 +1501,6 @@ esp_err_t wifi_manager_init(void)
         SYS_LOGW(TAG, "HTTP routes unavailable: %s", esp_err_to_name(http_err));
     }
 
-    /*
-     * Periodic link report.
-     *
-     * Added because the device stopped answering ping/HTTP after the screen went
-     * idle (~30 s in) while still logging nothing, so we could not tell whether
-     * the link was actually down or the AP had dropped us. This prints the truth
-     * every 30 s regardless of screen state.
-     */
     const esp_timer_create_args_t health_args = {
         .callback = health_timer_cb,
         .arg = NULL,
@@ -829,20 +1508,13 @@ esp_err_t wifi_manager_init(void)
         .name = "wifi_health",
     };
     if (s_health_timer == NULL && esp_timer_create(&health_args, &s_health_timer) == ESP_OK) {
-        (void)esp_timer_start_periodic(s_health_timer, 30 * 1000 * 1000);
+        (void)esp_timer_start_periodic(s_health_timer, WIFI_HEALTH_PERIOD_US);
     }
 
 #if CONFIG_TODOHELPER_WIFI_AUTO_CONNECT
     esp_err_t auto_err = wifi_manager_auto_connect();
     if (auto_err == ESP_ERR_NOT_FOUND) {
         SYS_LOGI(TAG, "no saved network yet");
-        /* Nothing to connect to, and the user's first action will be to pick a
-         * network - so populate the list before they open the page.
-         *
-         * Deferred by a timer on purpose: starting a scan immediately after
-         * esp_wifi_start() returns ESP_OK but never delivers SCAN_DONE because
-         * the radio is still coming up, which left the list permanently empty.
-         */
         if (s_prescan_timer == NULL) {
             const esp_timer_create_args_t prescan_args = {
                 .callback = prescan_timer_cb,
@@ -851,7 +1523,7 @@ esp_err_t wifi_manager_init(void)
                 .name = "wifi_prescan",
             };
             if (esp_timer_create(&prescan_args, &s_prescan_timer) == ESP_OK) {
-                esp_timer_start_once(s_prescan_timer, 2000 * 1000);
+                (void)esp_timer_start_once(s_prescan_timer, 2000 * 1000);
                 SYS_LOGI(TAG, "pre-scanning for available networks in 2 s");
             } else {
                 SYS_LOGW(TAG, "cannot schedule the pre-scan");
@@ -872,12 +1544,9 @@ esp_err_t wifi_manager_start_scan(void)
         return ESP_ERR_INVALID_STATE;
     }
     if (s_scan_done != NULL) {
-        /* Drop a stale completion so the next wait cannot return early. */
         (void)xSemaphoreTake(s_scan_done, 0);
     }
-    /* Handed to the worker: see scan_request() for why the radio is not driven
-     * from the caller's task. */
-    scan_request();
+    worker_enqueue(WIFI_CMD_SCAN_START);
     return ESP_OK;
 }
 
@@ -891,15 +1560,19 @@ esp_err_t wifi_manager_scan(wifi_ap_info_t *aps, size_t max, size_t *count)
         (void)xSemaphoreTake(s_scan_done, 0);
     }
 
+    state_lock();
+    s_scanning = true;
+    state_unlock();
+
     esp_err_t err = esp_wifi_scan_start(NULL, true);
     if (err != ESP_OK) {
+        state_lock();
+        s_scanning = false;
+        state_unlock();
         SYS_LOGW(TAG, "blocking scan failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    /* esp_wifi_scan_start(block=true) returns once SCAN_DONE has been handled, but
-     * the handler only *signals* the worker - the cache is filled asynchronously,
-     * so wait for the worker before reading it. */
     if (s_scan_done != NULL) {
         if (xSemaphoreTake(s_scan_done, pdMS_TO_TICKS(WIFI_BLOCKING_SCAN_TIMEOUT_MS)) != pdTRUE) {
             SYS_LOGW(TAG, "timed out waiting for the scan worker");
@@ -932,16 +1605,58 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password)
     return connect_with(ssid, password, true);
 }
 
+esp_err_t wifi_manager_reconnect(void)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    char ssid[WIFI_MANAGER_SSID_MAX + 1] = { 0 };
+    char pass[WIFI_MANAGER_PASS_MAX + 1] = { 0 };
+
+    state_lock();
+    strlcpy(ssid, s_ssid, sizeof(ssid));
+    strlcpy(pass, s_pass, sizeof(pass));
+    state_unlock();
+
+    if (ssid[0] == '\0') {
+        if (!stored_credentials(ssid, sizeof(ssid), pass, sizeof(pass))) {
+            return ESP_ERR_NOT_FOUND;
+        }
+    }
+
+    SYS_LOGI(TAG, "manual reconnect requested for '%s'", ssid);
+    const esp_err_t err = connect_with(ssid, pass, false);
+    memset(pass, 0, sizeof(pass));
+    return err;
+}
+
 esp_err_t wifi_manager_disconnect(void)
 {
     if (!s_initialized) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    op_lock();
+
+    disarm_reconnect_timer();
+    disarm_connect_timer();
+
+    state_lock();
+    const bool was_online = s_has_ip;
+    s_conn_gen++;
     s_allow_reconnect = false;
-    if (s_reconnect_timer != NULL) {
-        (void)esp_timer_stop(s_reconnect_timer);
-    }
+    s_connect_deferred = false;
+    s_connecting_in_flight = false;
+    s_associated = false;
+    s_has_ip = false;
+    s_dhcp_retried = false;
+    s_reconnect_attempts = 0;
+    s_failed_notified = false;
+    s_health_miss = 0;
+    strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
+    s_rssi = 0;
+    state_unlock();
 
     esp_err_t err = esp_wifi_disconnect();
     if (err == ESP_ERR_WIFI_NOT_CONNECT) {
@@ -949,9 +1664,13 @@ esp_err_t wifi_manager_disconnect(void)
     }
 
     set_state(WIFI_MGR_DISCONNECTED);
-    s_ip[0] = '\0';
-    strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
     push_status();
+    if (was_online) {
+        bool online = false;
+        (void)sys_event_post_to(SYS_EVENT, SYS_EVENT_CONNECTIVITY, &online, sizeof(online));
+    }
+
+    op_unlock();
     return err;
 }
 
@@ -960,7 +1679,9 @@ esp_err_t wifi_manager_get_state(wifi_mgr_state_t *state)
     if (state == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    state_lock();
     *state = s_state;
+    state_unlock();
     return ESP_OK;
 }
 
@@ -973,7 +1694,9 @@ esp_err_t wifi_manager_get_ip(char *ip, size_t len)
         esp_netif_ip_info_t info = { 0 };
         if (esp_netif_get_ip_info(s_netif, &info) == ESP_OK && info.ip.addr != 0) {
             snprintf(ip, len, IPSTR, IP2STR(&info.ip));
+            state_lock();
             strlcpy(s_ip, ip, sizeof(s_ip));
+            state_unlock();
             return ESP_OK;
         }
     }
@@ -1002,20 +1725,24 @@ esp_err_t wifi_manager_get_ssid(char *ssid, size_t len)
     if (ssid == NULL || len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
+    state_lock();
     strlcpy(ssid, s_ssid, len);
+    state_unlock();
     return ESP_OK;
 }
 
 int8_t wifi_manager_get_rssi(void)
 {
     update_rssi();
-    return s_rssi;
+    state_lock();
+    const int8_t rssi = s_rssi;
+    state_unlock();
+    return rssi;
 }
 
 esp_err_t wifi_manager_set_static_ip(const char *ip)
 {
     if (ip != NULL && ip[0] != 0) {
-        /* A sanity check: it has to look like an address. */
         const uint32_t parsed = ipaddr_addr(ip);
         if (parsed == 0 || parsed == IPADDR_NONE) {
             SYS_LOGW(TAG, "static address '%s' is not a valid IPv4 address", ip);
@@ -1030,8 +1757,6 @@ esp_err_t wifi_manager_set_static_ip(const char *ip)
         SYS_LOGI(TAG, "static address cleared (back to DHCP)");
     }
 
-    /* Take effect now: the address has to be in place before the next
-     * association. */
     apply_address_config();
     return ESP_OK;
 }
@@ -1058,8 +1783,6 @@ esp_err_t wifi_manager_set_static_dns(const char *dns)
         SYS_LOGI(TAG, "DNS server cleared (fall back to the gateway)");
     }
 
-    /* Take effect now, not at the next association: the user is usually
-     * staring at a broken clock and wants it fixed without a reboot. */
     apply_address_config();
     return ESP_OK;
 }
@@ -1092,6 +1815,9 @@ esp_err_t wifi_manager_clear_config(void)
 {
     (void)sys_config_erase(SYS_KEY_WIFI_SSID);
     (void)sys_config_erase(SYS_KEY_WIFI_PASS);
+    state_lock();
+    memset(s_pass, 0, sizeof(s_pass));
+    state_unlock();
     SYS_LOGI(TAG, "stored credentials cleared");
     return ESP_OK;
 }
@@ -1114,10 +1840,15 @@ esp_err_t wifi_manager_auto_connect(void)
     }
 
     SYS_LOGI(TAG, "auto connecting to stored network '%s'", ssid);
-    return connect_with(ssid, pass, false);
+    const esp_err_t err = connect_with(ssid, pass, false);
+    memset(pass, 0, sizeof(pass));
+    return err;
 }
 
 bool wifi_manager_is_connected(void)
 {
-    return s_state == WIFI_MGR_CONNECTED;
+    state_lock();
+    const bool ok = (s_state == WIFI_MGR_CONNECTED && s_has_ip);
+    state_unlock();
+    return ok;
 }
